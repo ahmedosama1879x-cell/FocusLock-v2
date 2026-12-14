@@ -18,8 +18,9 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
 
+        val appContext = context.applicationContext
         val hasPermission = ContextCompat.checkSelfPermission(
-            context,
+            appContext,
             Manifest.permission.WRITE_SECURE_SETTINGS
         ) == PackageManager.PERMISSION_GRANTED
 
@@ -28,10 +29,10 @@ class BootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val guarded = WatchdogPreferences.getGuardedServicesOnce(context.applicationContext)
+                val guarded = WatchdogPreferences.getGuardedServicesOnce(appContext)
                 if (guarded.isNotEmpty()) {
-                    val serviceIntent = Intent(context, AccessibilityWatchdogService::class.java)
-                    ContextCompat.startForegroundService(context, serviceIntent)
+                    val serviceIntent = Intent(appContext, AccessibilityWatchdogService::class.java)
+                    ContextCompat.startForegroundService(appContext, serviceIntent)
                 }
             } catch (e: Exception) {
                 Log.e("FocusLockBoot", "Failed to start watchdog from $action", e)

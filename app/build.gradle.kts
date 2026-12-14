@@ -12,13 +12,20 @@ android {
         applicationId = "com.focuslock.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1-M1"
+        versionCode = 3
+        versionName = "0.2.1-M2"
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            // Signed with debug keystore for frictionless sideload testing
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

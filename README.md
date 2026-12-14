@@ -1,16 +1,11 @@
-# FocusLock — Milestone 1 (M1)
+# FocusLock — Milestone 2 (M2 v2 Audited)
 
-Minimal Device Owner base + `WRITE_SECURE_SETTINGS` Accessibility Watchdog with an in-app service picker.
+R8-optimized Release build + lag-free scrolling + Surgical App Suspension (`DevicePolicyManager.setPackagesSuspended`).
 
-## Build via GitHub Actions
-1. Upload all files in this archive to a new GitHub repository.
-2. Open the **Actions** tab and wait for **Build FocusLock M1 APK** to finish.
-3. Download **FocusLock-M1-Debug-APK** from the workflow artifacts and install `app-debug.apk`.
-
-## Test Milestone 1 (No Need to Remove OwnDroid Yet)
-1. Grant `WRITE_SECURE_SETTINGS` via ADB:
-   ```bash
-   adb shell pm grant com.focuslock.app android.permission.WRITE_SECURE_SETTINGS
-   ```
-2. Open **FocusLock**, check the Accessibility services you want locked **ON**, and tap **Start Watchdog**.
-3. Open **Settings → Accessibility → Installed apps** and try turning a checked service **OFF** — it should snap right back **ON**.
+## Audit Hardening in v2
+- Serialized `Channel(Channel.CONFLATED)` watchdog worker on `Dispatchers.IO` (zero main-thread IPC or lock contention).
+- Safe `startForegroundSafely()` guard to prevent Android 14/15 boot crash loops.
+- Dynamic protection against accidentally suspending your active Home launcher or dialer.
+- Eliminated duplicate launch refreshes and stale state overwrite races.
+- Forced dark system bar icons (`SystemBarStyle.dark`) for One UI Light Mode compatibility + `imePadding()` for keyboard scrolling.
+- Resilient DataStore `IOException` recovery.
