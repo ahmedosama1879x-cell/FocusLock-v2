@@ -524,8 +524,7 @@ private fun SuspendAppsTab(
         if (!isDeviceOwner) {
             InfoBanner(
                 title = "Device Owner Required for App Suspension",
-                body = "Read-only preview. When ready to switch from OwnDroid:
-adb shell dpm set-device-owner $packageName/.DeviceOwnerReceiver",
+                body = "Read-only preview. When ready to switch from OwnDroid:\nadb shell dpm set-device-owner $packageName/.DeviceOwnerReceiver",
                 accentColor = AccentAmber
             )
         }
