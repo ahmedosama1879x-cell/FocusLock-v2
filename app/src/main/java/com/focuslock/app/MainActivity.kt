@@ -19,6 +19,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,7 +29,9 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -49,6 +52,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +78,12 @@ data class InstalledAccessibilityItem(
     val label: String,
     val componentString: String
 )
+
+private class AsyncJobHolder {
+    var refreshJob: Job? = null
+    var appsRefreshJob: Job? = null
+    var appsRequestId: Long = 0L
+}
 
 private val BgCanvas = Color(0xFF0E0F14)
 private val BgSurface = Color(0xFF171923)
@@ -109,8 +119,9 @@ private fun loadInstalledAccessibilityServices(context: Context): List<Installed
         .mapNotNull { info ->
             val serviceInfo = info.resolveInfo?.serviceInfo ?: return@mapNotNull null
             val component = ComponentName(serviceInfo.packageName, serviceInfo.name)
-            val label = serviceInfo.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
-                ?: serviceInfo.packageName
+            val label = runCatching { serviceInfo.loadLabel(pm)?.toString()?.trim() }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() } ?: serviceInfo.packageName
             InstalledAccessibilityItem(
                 label = label,
                 componentString = component.flattenToString()
@@ -126,6 +137,7 @@ private fun FocusLockApp() {
     val appContext = remember(context) { context.applicationContext }
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val jobHolder = remember { AsyncJobHolder() }
 
     fun checkWriteSecureSettings(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -145,17 +157,24 @@ private fun FocusLockApp() {
         }
     }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showSystemApps by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var showSuspendedOnly by rememberSaveable { mutableStateOf(false) }
+
     var isDeviceOwner by remember { mutableStateOf(AppSuspensionManager.isDeviceOwner(appContext)) }
     var hasSecureSettings by remember { mutableStateOf(checkWriteSecureSettings()) }
     var hasNotifications by remember { mutableStateOf(checkNotificationPermission()) }
 
     var installedServices by remember { mutableStateOf<List<InstalledAccessibilityItem>>(emptyList()) }
     var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
-    var isLoadingApps by remember { mutableStateOf(true) }
+    var hasLoadedAppsOnce by remember { mutableStateOf(false) }
+    var isRefreshingApps by remember { mutableStateOf(false) }
     var busyPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    var lockState by remember { mutableStateOf(DeviceLockState()) }
+    var isLockBusy by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var refreshJob by remember { mutableStateOf<Job?>(null) }
 
     val isWatchdogRunning by AccessibilityWatchdogService.isRunning.collectAsState()
     val guardedServices by WatchdogPreferences.guardedServicesFlow(appContext)
@@ -167,19 +186,37 @@ private fun FocusLockApp() {
         hasNotifications = granted
     }
 
+    fun triggerAppsRefresh(includeSystem: Boolean) {
+        jobHolder.appsRefreshJob?.cancel()
+        val requestId = ++jobHolder.appsRequestId
+        isRefreshingApps = true
+        jobHolder.appsRefreshJob = scope.launch {
+            val apps = withContext(Dispatchers.IO) {
+                AppSuspensionManager.loadApps(appContext, includeSystem = includeSystem)
+            }
+            if (requestId == jobHolder.appsRequestId) {
+                installedApps = apps
+                hasLoadedAppsOnce = true
+                isRefreshingApps = false
+            }
+        }
+    }
+
     fun triggerRefresh() {
-        refreshJob?.cancel()
-        refreshJob = scope.launch {
+        jobHolder.refreshJob?.cancel()
+        jobHolder.refreshJob = scope.launch {
             val services = withContext(Dispatchers.IO) {
                 loadInstalledAccessibilityServices(appContext)
             }
             installedServices = services
 
-            val apps = withContext(Dispatchers.IO) {
-                AppSuspensionManager.loadLaunchableApps(appContext)
+            val currentLocks = withContext(Dispatchers.IO) {
+                AppSuspensionManager.getLockState(appContext)
             }
-            installedApps = apps
-            isLoadingApps = false
+            lockState = currentLocks
+        }
+        if (busyPackages.isEmpty()) {
+            triggerAppsRefresh(showSystemApps)
         }
     }
 
@@ -195,7 +232,8 @@ private fun FocusLockApp() {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            refreshJob?.cancel()
+            jobHolder.refreshJob?.cancel()
+            jobHolder.appsRefreshJob?.cancel()
         }
     }
 
@@ -213,7 +251,7 @@ private fun FocusLockApp() {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "FOCUSLOCK // M2",
+                text = "FOCUSLOCK // M3",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
@@ -238,12 +276,21 @@ private fun FocusLockApp() {
                     }
                 )
                 TabButton(
-                    label = "SUSPEND APPS",
+                    label = "SUSPEND",
                     selected = selectedTab == 1,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         errorMessage = null
                         selectedTab = 1
+                    }
+                )
+                TabButton(
+                    label = "LOCKS",
+                    selected = selectedTab == 2,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        errorMessage = null
+                        selectedTab = 2
                     }
                 )
             }
@@ -257,8 +304,8 @@ private fun FocusLockApp() {
                 )
             }
 
-            if (selectedTab == 0) {
-                WatchdogTab(
+            when (selectedTab) {
+                0 -> WatchdogTab(
                     isDeviceOwner = isDeviceOwner,
                     hasSecureSettings = hasSecureSettings,
                     hasNotifications = hasNotifications,
@@ -291,17 +338,33 @@ private fun FocusLockApp() {
                     },
                     modifier = Modifier.weight(1f)
                 )
-            } else {
-                SuspendAppsTab(
+
+                1 -> SuspendAppsTab(
                     isDeviceOwner = isDeviceOwner,
-                    isLoading = isLoadingApps,
+                    isInitialLoading = !hasLoadedAppsOnce && isRefreshingApps,
+                    isRefreshing = isRefreshingApps,
+                    showSystemApps = showSystemApps,
+                    searchQuery = searchQuery,
+                    showSuspendedOnly = showSuspendedOnly,
                     packageName = appContext.packageName,
                     apps = installedApps,
                     busyPackages = busyPackages,
+                    onSearchQueryChange = { searchQuery = it },
+                    onToggleShowSuspendedOnly = { showSuspendedOnly = !showSuspendedOnly },
+                    onToggleShowSystem = {
+                        if (busyPackages.isNotEmpty()) return@SuspendAppsTab
+                        errorMessage = null
+                        val nextShowSystem = !showSystemApps
+                        showSystemApps = nextShowSystem
+                        triggerAppsRefresh(nextShowSystem)
+                    },
                     onToggleSuspend = { appItem, shouldSuspend ->
                         if (busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
                         errorMessage = null
-                        refreshJob?.cancel()
+                        // Cancel any in-flight refresh and advance requestId so stale results cannot clobber this toggle
+                        jobHolder.appsRefreshJob?.cancel()
+                        jobHolder.appsRequestId++
+                        isRefreshingApps = false
                         busyPackages = busyPackages + appItem.packageName
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
@@ -320,9 +383,54 @@ private fun FocusLockApp() {
                                     }
                                 }
                             }.onFailure { err ->
+                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
                                 errorMessage = err.localizedMessage ?: "Suspension update failed"
                             }
                             busyPackages = busyPackages - appItem.packageName
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+
+                else -> LocksTab(
+                    isDeviceOwner = isDeviceOwner,
+                    isBusy = isLockBusy,
+                    packageName = appContext.packageName,
+                    lockState = lockState,
+                    onToggleInstallLock = { shouldLock ->
+                        if (isLockBusy) return@LocksTab
+                        errorMessage = null
+                        isLockBusy = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                AppSuspensionManager.setInstallLocked(appContext, shouldLock)
+                            }
+                            result.onFailure { err ->
+                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                errorMessage = err.localizedMessage ?: "Install lock update failed"
+                            }
+                            lockState = withContext(Dispatchers.IO) {
+                                AppSuspensionManager.getLockState(appContext)
+                            }
+                            isLockBusy = false
+                        }
+                    },
+                    onToggleUninstallLock = { shouldLock ->
+                        if (isLockBusy) return@LocksTab
+                        errorMessage = null
+                        isLockBusy = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                AppSuspensionManager.setUninstallLocked(appContext, shouldLock)
+                            }
+                            result.onFailure { err ->
+                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                errorMessage = err.localizedMessage ?: "Uninstall lock update failed"
+                            }
+                            lockState = withContext(Dispatchers.IO) {
+                                AppSuspensionManager.getLockState(appContext)
+                            }
+                            isLockBusy = false
                         }
                     },
                     modifier = Modifier.weight(1f)
@@ -350,9 +458,11 @@ private fun TabButton(
         Text(
             text = label,
             color = if (selected) TextPrimary else TextMuted,
-            fontSize = 12.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -429,7 +539,8 @@ private fun WatchdogTab(
 
         LazyColumn(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            contentPadding = PaddingValues(bottom = 12.dp)
         ) {
             items(
                 items = installedServices,
@@ -490,16 +601,20 @@ private fun AccessibilityServiceRow(
 @Composable
 private fun SuspendAppsTab(
     isDeviceOwner: Boolean,
-    isLoading: Boolean,
+    isInitialLoading: Boolean,
+    isRefreshing: Boolean,
+    showSystemApps: Boolean,
+    searchQuery: String,
+    showSuspendedOnly: Boolean,
     packageName: String,
     apps: List<InstalledAppItem>,
     busyPackages: Set<String>,
+    onSearchQueryChange: (String) -> Unit,
+    onToggleShowSuspendedOnly: () -> Unit,
+    onToggleShowSystem: () -> Unit,
     onToggleSuspend: (InstalledAppItem, Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var searchQuery by remember { mutableStateOf("") }
-    var showSuspendedOnly by remember { mutableStateOf(false) }
-
     val suspendedCount by remember(apps) {
         derivedStateOf { apps.count { it.isSuspended } }
     }
@@ -531,11 +646,31 @@ private fun SuspendAppsTab(
 
         OutlinedTextField(
             value = searchQuery,
-            onValueChange = { searchQuery = it },
+            onValueChange = onSearchQueryChange,
             placeholder = { Text("Search apps or package name...", fontSize = 13.sp) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterPill(
+                label = if (showSystemApps) "SYSTEM APPS: ON" else "SYSTEM APPS: OFF",
+                active = showSystemApps,
+                enabled = busyPackages.isEmpty(),
+                modifier = Modifier.weight(1f),
+                onClick = onToggleShowSystem
+            )
+            FilterPill(
+                label = if (showSuspendedOnly) "FILTER: SUSPENDED" else "FILTER: ALL",
+                active = showSuspendedOnly,
+                enabled = true,
+                modifier = Modifier.weight(1f),
+                onClick = onToggleShowSuspendedOnly
+            )
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -547,25 +682,25 @@ private fun SuspendAppsTab(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
-                color = TextSecondary
+                color = TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-
-            Text(
-                text = if (showSuspendedOnly) "SHOWING: SUSPENDED" else "SHOWING: ALL",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = AccentAmber,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { showSuspendedOnly = !showSuspendedOnly }
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            )
+            if (isRefreshing) {
+                Text(
+                    text = "REFRESHING...",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = AccentAmber,
+                    maxLines = 1
+                )
+            }
         }
 
-        if (isLoading) {
+        if (isInitialLoading) {
             Text(
-                text = "Loading installed apps...",
+                text = if (showSystemApps) "Loading installed & system packages..." else "Loading installed apps...",
                 color = TextMuted,
                 fontSize = 13.sp,
                 modifier = Modifier.padding(top = 12.dp)
@@ -573,7 +708,8 @@ private fun SuspendAppsTab(
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 12.dp)
             ) {
                 items(
                     items = filteredApps,
@@ -583,6 +719,7 @@ private fun SuspendAppsTab(
                     val isBusy = busyPackages.contains(app.packageName)
                     AppSuspendRow(
                         item = app,
+                        showSystemBadge = showSystemApps && app.isSystemApp,
                         enabled = isDeviceOwner && !isBusy,
                         onToggle = { shouldSuspend -> onToggleSuspend(app, shouldSuspend) }
                     )
@@ -593,8 +730,41 @@ private fun SuspendAppsTab(
 }
 
 @Composable
+private fun FilterPill(
+    label: String,
+    active: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (active) Color(0xFF332615) else BgSurface)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            color = when {
+                !enabled -> TextMuted
+                active -> AccentAmber
+                else -> TextSecondary
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun AppSuspendRow(
     item: InstalledAppItem,
+    showSystemBadge: Boolean,
     enabled: Boolean,
     onToggle: (Boolean) -> Unit
 ) {
@@ -612,14 +782,33 @@ private fun AppSuspendRow(
                 .weight(1f)
                 .padding(end = 10.dp)
         ) {
-            Text(
-                text = item.label,
-                color = if (item.isSuspended) AccentRed else TextPrimary,
-                fontWeight = FontWeight.Medium,
-                fontSize = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = item.label,
+                    color = if (item.isSuspended) AccentRed else TextPrimary,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (showSystemBadge) {
+                    Text(
+                        text = "SYS",
+                        color = AccentAmber,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFF2B2418))
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
+            }
             Text(
                 text = item.packageName,
                 color = TextMuted,
@@ -632,6 +821,103 @@ private fun AppSuspendRow(
 
         Switch(
             checked = item.isSuspended,
+            onCheckedChange = onToggle,
+            enabled = enabled
+        )
+    }
+}
+
+@Composable
+private fun LocksTab(
+    isDeviceOwner: Boolean,
+    isBusy: Boolean,
+    packageName: String,
+    lockState: DeviceLockState,
+    onToggleInstallLock: (Boolean) -> Unit,
+    onToggleUninstallLock: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        StatusRow(label = "Device Owner", active = isDeviceOwner)
+
+        if (!isDeviceOwner) {
+            InfoBanner(
+                title = "Device Owner Required for App Locks",
+                body = "Switch Device Owner to FocusLock before enabling global restrictions:\nadb shell dpm set-device-owner $packageName/.DeviceOwnerReceiver",
+                accentColor = AccentAmber
+            )
+        }
+
+        LockControlRow(
+            title = "Global Install Lock",
+            subtitle = "Blocks Play Store downloads and sideloaded APK installs (DISALLOW_INSTALL_APPS).",
+            checked = lockState.installLocked,
+            enabled = isDeviceOwner && !isBusy,
+            onToggle = onToggleInstallLock
+        )
+
+        if (lockState.installLocked) {
+            InfoBanner(
+                title = "ADB Update Reminder",
+                body = "Install Lock also blocks adb install updates for FocusLock itself. Switch Global Install Lock OFF before pushing your next Milestone APK.",
+                accentColor = AccentAmber
+            )
+        }
+
+        LockControlRow(
+            title = "Global Uninstall Lock",
+            subtitle = "Blocks uninstalling FocusLock and all other apps from Settings or the launcher (DISALLOW_UNINSTALL_APPS + self-lock).",
+            checked = lockState.uninstallLocked,
+            enabled = isDeviceOwner && !isBusy,
+            onToggle = onToggleUninstallLock
+        )
+    }
+}
+
+@Composable
+private fun LockControlRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RowShape)
+            .background(if (checked) Color(0xFF26171C) else BgSurface)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        ) {
+            Text(
+                text = title,
+                color = if (checked) AccentRed else TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp
+            )
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = subtitle,
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+        }
+
+        Switch(
+            checked = checked,
             onCheckedChange = onToggle,
             enabled = enabled
         )
