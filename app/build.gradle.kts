@@ -12,8 +12,8 @@ android {
         applicationId = "com.focuslock.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.3.0-M3"
+        versionCode = 5
+        versionName = "0.4.0-M4A"
     }
 
 signingConfigs {
