@@ -1,4 +1,4 @@
-name: Build FocusLock M3 Release APK
+name: Build FocusLock M4A Release APK
 
 on:
   push:
@@ -40,5 +40,5 @@ jobs:
       - name: Upload Release APK
         uses: actions/upload-artifact@v7
         with:
-          name: FocusLock-M3-Release-APK
+          name: FocusLock-M4A-Release-APK
           path: app/build/outputs/apk/release/app-release.apk
