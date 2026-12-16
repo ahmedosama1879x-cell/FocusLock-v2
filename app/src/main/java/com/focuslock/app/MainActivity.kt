@@ -251,7 +251,7 @@ private fun FocusLockApp() {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "FOCUSLOCK // M3",
+                text = "FOCUSLOCK // M4A",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
