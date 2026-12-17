@@ -729,6 +729,7 @@ private fun FocusLockApp(
 
     var lockState by remember { mutableStateOf(DeviceLockState()) }
     var isLockBusy by remember { mutableStateOf(false) }
+    var isUnhidingAll by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     val isWatchdogRunning by AccessibilityWatchdogService.isRunning.collectAsState()
@@ -736,6 +737,8 @@ private fun FocusLockApp(
         .collectAsState(initial = emptySet())
     val bootShieldEnabled by WatchdogPreferences.bootShieldEnabledFlow(appContext)
         .collectAsState(initial = false)
+    val hiddenPackages by WatchdogPreferences.hiddenPackagesFlow(appContext)
+        .collectAsState(initial = emptySet())
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -912,18 +915,20 @@ private fun FocusLockApp(
                     showSuspendedOnly = showSuspendedOnly,
                     packageName = appContext.packageName,
                     apps = installedApps,
+                    hiddenPackages = hiddenPackages,
                     busyPackages = busyPackages,
+                    isUnhidingAll = isUnhidingAll,
                     onSearchQueryChange = { searchQuery = it },
                     onToggleShowSuspendedOnly = { showSuspendedOnly = !showSuspendedOnly },
                     onToggleShowSystem = {
-                        if (busyPackages.isNotEmpty()) return@SuspendAppsTab
+                        if (busyPackages.isNotEmpty() || isUnhidingAll) return@SuspendAppsTab
                         errorMessage = null
                         val nextShowSystem = !showSystemApps
                         showSystemApps = nextShowSystem
                         triggerAppsRefresh(nextShowSystem)
                     },
                     onToggleSuspend = { appItem, shouldSuspend ->
-                        if (busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
+                        if (isUnhidingAll || busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
                         errorMessage = null
                         // Cancel any in-flight refresh and advance requestId so stale results cannot clobber this toggle
                         jobHolder.appsRefreshJob?.cancel()
@@ -951,6 +956,71 @@ private fun FocusLockApp(
                                 errorMessage = err.localizedMessage ?: "Suspension update failed"
                             }
                             busyPackages = busyPackages - appItem.packageName
+                        }
+                    },
+                    onToggleFreeze = { appItem, shouldHide ->
+                        if (isUnhidingAll || busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
+                        errorMessage = null
+                        jobHolder.appsRefreshJob?.cancel()
+                        jobHolder.appsRequestId++
+                        isRefreshingApps = false
+                        busyPackages = busyPackages + appItem.packageName
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                AppSuspensionManager.setPackageHiddenGuarded(
+                                    context = appContext,
+                                    packageName = appItem.packageName,
+                                    hidden = shouldHide,
+                                    allowSystemApp = false
+                                )
+                            }
+                            result.onSuccess {
+                                installedApps = installedApps.map { existing ->
+                                    if (existing.packageName == appItem.packageName) {
+                                        existing.copy(isHidden = shouldHide)
+                                    } else {
+                                        existing
+                                    }
+                                }
+                            }.onFailure { err ->
+                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                errorMessage = err.localizedMessage ?: "Freeze update failed"
+                            }
+                            busyPackages = busyPackages - appItem.packageName
+                        }
+                    },
+                    onUnhideAllFrozen = {
+                        if (isUnhidingAll || busyPackages.isNotEmpty()) return@SuspendAppsTab
+                        errorMessage = null
+                        jobHolder.appsRefreshJob?.cancel()
+                        jobHolder.appsRequestId++
+                        isRefreshingApps = false
+                        isUnhidingAll = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                AppSuspensionManager.unhideAllTrackedPackages(appContext)
+                            }
+                            result.onSuccess { summary ->
+                                val restoredSet = summary.restoredPackages.toSet()
+                                if (restoredSet.isNotEmpty()) {
+                                    installedApps = installedApps.map { existing ->
+                                        if (restoredSet.contains(existing.packageName)) {
+                                            existing.copy(isHidden = false)
+                                        } else {
+                                            existing
+                                        }
+                                    }
+                                }
+                                if (summary.failedPackages.isNotEmpty()) {
+                                    errorMessage =
+                                        "Unhid ${summary.restoredPackages.size} app(s); failed: ${summary.failedPackages.joinToString(", ")}"
+                                }
+                                triggerAppsRefresh(showSystemApps)
+                            }.onFailure { err ->
+                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                errorMessage = err.localizedMessage ?: "Failed to unhide frozen apps"
+                            }
+                            isUnhidingAll = false
                         }
                     },
                     modifier = Modifier.weight(1f)
@@ -1193,11 +1263,15 @@ private fun SuspendAppsTab(
     showSuspendedOnly: Boolean,
     packageName: String,
     apps: List<InstalledAppItem>,
+    hiddenPackages: Set<String>,
     busyPackages: Set<String>,
+    isUnhidingAll: Boolean,
     onSearchQueryChange: (String) -> Unit,
     onToggleShowSuspendedOnly: () -> Unit,
     onToggleShowSystem: () -> Unit,
     onToggleSuspend: (InstalledAppItem, Boolean) -> Unit,
+    onToggleFreeze: (InstalledAppItem, Boolean) -> Unit,
+    onUnhideAllFrozen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val suspendedCount by remember(apps) {
@@ -1208,7 +1282,7 @@ private fun SuspendAppsTab(
         derivedStateOf {
             val q = searchQuery.trim().lowercase()
             apps.filter { app ->
-                val matchesFilter = !showSuspendedOnly || app.isSuspended
+                val matchesFilter = !showSuspendedOnly || app.isSuspended || app.isHidden
                 val matchesQuery = q.isEmpty() ||
                     app.label.lowercase().contains(q) ||
                     app.packageName.lowercase().contains(q)
@@ -1244,7 +1318,7 @@ private fun SuspendAppsTab(
             FilterPill(
                 label = if (showSystemApps) "SYSTEM APPS: ON" else "SYSTEM APPS: OFF",
                 active = showSystemApps,
-                enabled = busyPackages.isEmpty(),
+                enabled = busyPackages.isEmpty() && !isUnhidingAll,
                 modifier = Modifier.weight(1f),
                 onClick = onToggleShowSystem
             )
@@ -1263,13 +1337,14 @@ private fun SuspendAppsTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "SUSPENDED: $suspendedCount / ${apps.size}",
+                text = "SUSPENDED: $suspendedCount / ${apps.size}  |  Frozen apps: ${hiddenPackages.size}",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
-                color = TextSecondary,
+                color = if (hiddenPackages.isNotEmpty()) AccentAmber else TextSecondary,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             if (isRefreshing) {
                 Text(
@@ -1279,6 +1354,23 @@ private fun SuspendAppsTab(
                     fontFamily = FontFamily.Monospace,
                     color = AccentAmber,
                     maxLines = 1
+                )
+            }
+        }
+
+        if (hiddenPackages.isNotEmpty()) {
+            Button(
+                onClick = onUnhideAllFrozen,
+                enabled = isDeviceOwner && !isUnhidingAll && busyPackages.isEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+            ) {
+                Text(
+                    if (isUnhidingAll) {
+                        "Unhiding Frozen Apps..."
+                    } else {
+                        "Unhide All Frozen Apps (${hiddenPackages.size})"
+                    }
                 )
             }
         }
@@ -1305,8 +1397,9 @@ private fun SuspendAppsTab(
                     AppSuspendRow(
                         item = app,
                         showSystemBadge = showSystemApps && app.isSystemApp,
-                        enabled = isDeviceOwner && !isBusy,
-                        onToggle = { shouldSuspend -> onToggleSuspend(app, shouldSuspend) }
+                        enabled = isDeviceOwner && !isBusy && !isUnhidingAll,
+                        onToggle = { shouldSuspend -> onToggleSuspend(app, shouldSuspend) },
+                        onToggleFreeze = { shouldHide -> onToggleFreeze(app, shouldHide) }
                     )
                 }
             }
@@ -1351,13 +1444,22 @@ private fun AppSuspendRow(
     item: InstalledAppItem,
     showSystemBadge: Boolean,
     enabled: Boolean,
-    onToggle: (Boolean) -> Unit
+    onToggle: (Boolean) -> Unit,
+    onToggleFreeze: (Boolean) -> Unit
 ) {
+    val canTriggerFreeze = enabled && (item.isHidden || (!item.isProtectedFromFreeze && !item.isSystemApp))
+    val freezeLabel = when {
+        item.isHidden -> "Unfreeze"
+        item.isProtectedFromFreeze -> "Protected"
+        item.isSystemApp -> "System"
+        else -> "Freeze"
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RowShape)
-            .background(if (item.isSuspended) Color(0xFF26171C) else BgSurface)
+            .background(if (item.isHidden || item.isSuspended) Color(0xFF26171C) else BgSurface)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -1373,13 +1475,26 @@ private fun AppSuspendRow(
             ) {
                 Text(
                     text = item.label,
-                    color = if (item.isSuspended) AccentRed else TextPrimary,
+                    color = if (item.isHidden || item.isSuspended) AccentRed else TextPrimary,
                     fontWeight = FontWeight.Medium,
                     fontSize = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
+                if (item.isHidden) {
+                    Text(
+                        text = "FROZEN",
+                        color = AccentRed,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFF3A1A20))
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
                 if (showSystemBadge) {
                     Text(
                         text = "SYS",
@@ -1390,6 +1505,19 @@ private fun AppSuspendRow(
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
                             .background(Color(0xFF2B2418))
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
+                if (item.isProtectedFromFreeze && !item.isHidden) {
+                    Text(
+                        text = "Protected",
+                        color = TextSecondary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(BgSurfaceAlt)
                             .padding(horizontal = 5.dp, vertical = 2.dp)
                     )
                 }
@@ -1404,11 +1532,47 @@ private fun AppSuspendRow(
             )
         }
 
-        Switch(
-            checked = item.isSuspended,
-            onCheckedChange = onToggle,
-            enabled = enabled
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(
+                        when {
+                            item.isHidden -> Color(0xFF2E7D32)
+                            canTriggerFreeze -> Color(0xFF283044)
+                            else -> BgSurfaceAlt
+                        }
+                    )
+                    .clickable(enabled = canTriggerFreeze) {
+                        onToggleFreeze(!item.isHidden)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = freezeLabel,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = when {
+                        item.isHidden && canTriggerFreeze -> TextPrimary
+                        canTriggerFreeze -> AccentAmber
+                        else -> TextMuted
+                    },
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            Switch(
+                checked = item.isSuspended,
+                onCheckedChange = onToggle,
+                enabled = enabled
+            )
+        }
     }
 }
 

@@ -29,6 +29,7 @@ object WatchdogPreferences {
     private const val DE_KEY_MIGRATED_V1 = "migrated_from_datastore_v1"
     private const val DE_KEY_BOOT_SHIELD_ENABLED = "boot_shield_enabled"
     private const val DE_KEY_LAST_SHIELDED_BOOT_COUNT = "last_shielded_boot_count"
+    private const val DE_KEY_HIDDEN_PACKAGES = "hidden_packages"
 
     const val BOOT_COUNT_UNSET = -1
 
@@ -38,12 +39,16 @@ object WatchdogPreferences {
     private val migrationMutex = Mutex()
     private val guardedStateFlow = MutableStateFlow<Set<String>>(emptySet())
     private val bootShieldEnabledStateFlow = MutableStateFlow(false)
+    private val hiddenPackagesStateFlow = MutableStateFlow<Set<String>>(emptySet())
 
     @Volatile
     private var loadedFromDisk = false
 
     @Volatile
     private var bootShieldLoadedFromDisk = false
+
+    @Volatile
+    private var hiddenPackagesLoadedFromDisk = false
 
     @Volatile
     private var cachedDeContext: Context? = null
@@ -258,6 +263,81 @@ object WatchdogPreferences {
                 .commit()
             if (!committed) {
                 Log.e(SHIELD_TAG, "Failed to persist lastShieldedBootCount=$bootCount to DE storage")
+            }
+            return committed
+        }
+    }
+
+    private fun readHiddenPackagesLocked(context: Context): Set<String> {
+        val dePrefs = getDeviceProtectedContext(context)
+            .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+        // Copy into an immutable Set to avoid Android's SharedPreferences mutable-reference quirk
+        return dePrefs.getStringSet(DE_KEY_HIDDEN_PACKAGES, null)?.toSet() ?: emptySet()
+    }
+
+    fun getHiddenPackagesDirectBoot(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val current = readHiddenPackagesLocked(appContext)
+            hiddenPackagesStateFlow.value = current
+            hiddenPackagesLoadedFromDisk = true
+            return current
+        }
+    }
+
+    fun hiddenPackagesFlow(context: Context): Flow<Set<String>> {
+        val appContext = context.applicationContext
+        return hiddenPackagesStateFlow.onStart {
+            withContext(Dispatchers.IO) {
+                if (!hiddenPackagesLoadedFromDisk) {
+                    getHiddenPackagesDirectBoot(appContext)
+                }
+            }
+        }
+    }
+
+    fun addHiddenPackageDirectBoot(context: Context, packageName: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val updated = readHiddenPackagesLocked(appContext).toMutableSet()
+            updated.add(packageName)
+            val immutable = updated.toSet()
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putStringSet(DE_KEY_HIDDEN_PACKAGES, HashSet(immutable))
+                .commit()
+            if (committed) {
+                hiddenPackagesStateFlow.value = immutable
+                hiddenPackagesLoadedFromDisk = true
+            } else {
+                Log.e(SHIELD_TAG, "Failed to add $packageName to hiddenPackages in DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun removeHiddenPackageDirectBoot(context: Context, packageName: String): Boolean {
+        return removeHiddenPackagesDirectBoot(context, listOf(packageName))
+    }
+
+    fun removeHiddenPackagesDirectBoot(context: Context, packagesToRemove: Collection<String>): Boolean {
+        if (packagesToRemove.isEmpty()) return true
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val updated = readHiddenPackagesLocked(appContext).toMutableSet()
+            updated.removeAll(packagesToRemove.toSet())
+            val immutable = updated.toSet()
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putStringSet(DE_KEY_HIDDEN_PACKAGES, HashSet(immutable))
+                .commit()
+            if (committed) {
+                hiddenPackagesStateFlow.value = immutable
+                hiddenPackagesLoadedFromDisk = true
+            } else {
+                Log.e(SHIELD_TAG, "Failed to remove ${packagesToRemove.size} package(s) from hiddenPackages in DE storage")
             }
             return committed
         }
