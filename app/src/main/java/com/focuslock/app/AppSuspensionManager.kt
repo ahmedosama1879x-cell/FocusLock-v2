@@ -11,6 +11,7 @@ import android.os.UserManager
 import android.provider.Settings
 import android.provider.Telephony
 import android.telecom.TelecomManager
+import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.runtime.Immutable
 
@@ -29,6 +30,8 @@ data class DeviceLockState(
 )
 
 object AppSuspensionManager {
+
+    private const val TAG = "FocusLock"
 
     private val STATIC_PROTECTED_PACKAGES = setOf(
         "android",
@@ -72,6 +75,40 @@ object AppSuspensionManager {
         val appContext = context.applicationContext
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
         return dpm?.isDeviceOwnerApp(appContext.packageName) == true
+    }
+
+    fun isLockTaskPermitted(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return false
+        return try {
+            dpm.isLockTaskPermitted(appContext.packageName)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to query isLockTaskPermitted for ${appContext.packageName}", e)
+            false
+        }
+    }
+
+    fun ensureLockTaskAllowlisted(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            Log.w(TAG, "ensureLockTaskAllowlisted: DevicePolicyManager unavailable")
+            return false
+        }
+        if (!isDeviceOwner(appContext)) {
+            Log.w(TAG, "ensureLockTaskAllowlisted: FocusLock is not Device Owner")
+            return false
+        }
+        return try {
+            val admin = getAdminComponent(appContext)
+            dpm.setLockTaskPackages(admin, arrayOf(appContext.packageName))
+            val permitted = dpm.isLockTaskPermitted(appContext.packageName)
+            Log.i(TAG, "ensureLockTaskAllowlisted: setLockTaskPackages complete, permitted=$permitted")
+            permitted
+        } catch (e: Exception) {
+            Log.e(TAG, "ensureLockTaskAllowlisted failed for ${appContext.packageName}", e)
+            false
+        }
     }
 
     fun getLockState(context: Context): DeviceLockState {

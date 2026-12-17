@@ -1,12 +1,17 @@
 package com.focuslock.app
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -68,6 +73,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -97,6 +103,54 @@ private val TextMuted = Color(0xFF64748B)
 private val RowShape = RoundedCornerShape(10.dp)
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private const val TAG = "FocusLock"
+        private const val LOCK_TASK_TEST_SECONDS = 10
+        private const val LOCK_TASK_TEST_DURATION_MS = LOCK_TASK_TEST_SECONDS * 1_000L
+        private const val LOCK_TASK_TICK_INTERVAL_MS = 250L
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var lockTaskDeadlineElapsedMs = 0L
+
+    private var isLockTaskActive by mutableStateOf(false)
+    private var isLockTaskStarting by mutableStateOf(false)
+    private var lockTaskRemainingSeconds by mutableIntStateOf(0)
+    private var lockTaskStatusMessage by mutableStateOf<String?>(null)
+
+    private val lockTaskFailsafeRunnable = Runnable {
+        if (isLockTaskActive || isInSystemLockTaskMode()) {
+            Log.i(TAG, "LockTask 10s failsafe timer fired; exiting Lock Task")
+            exitLockTask(
+                reason = "failsafe_timeout_10s",
+                statusMessage = "Lock Task exited automatically after ${LOCK_TASK_TEST_SECONDS}s failsafe."
+            )
+        }
+    }
+
+    private val lockTaskCountdownRunnable = object : Runnable {
+        override fun run() {
+            if (!isLockTaskActive) return
+            val remainingMs = lockTaskDeadlineElapsedMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0L) {
+                lockTaskRemainingSeconds = 0
+                Log.i(TAG, "LockTask countdown reached 0s; exiting Lock Task")
+                exitLockTask(
+                    reason = "countdown_zero",
+                    statusMessage = "Lock Task exited automatically after ${LOCK_TASK_TEST_SECONDS}s failsafe."
+                )
+                return
+            }
+            val nextSeconds = ((remainingMs + 999L) / 1_000L)
+                .toInt()
+                .coerceIn(1, LOCK_TASK_TEST_SECONDS)
+            if (lockTaskRemainingSeconds != nextSeconds) {
+                lockTaskRemainingSeconds = nextSeconds
+            }
+            mainHandler.postDelayed(this, LOCK_TASK_TICK_INTERVAL_MS)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -105,7 +159,166 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                FocusLockApp()
+                FocusLockApp(
+                    isLockTaskActive = isLockTaskActive,
+                    isLockTaskStarting = isLockTaskStarting,
+                    lockTaskRemainingSeconds = lockTaskRemainingSeconds,
+                    lockTaskStatusMessage = lockTaskStatusMessage,
+                    onStartLockTaskTest = ::startLockTaskTest,
+                    onExitLockTask = {
+                        exitLockTask(
+                            reason = "manual_exit",
+                            statusMessage = "Lock Task exited manually."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (
+            isLockTaskActive &&
+            lockTaskDeadlineElapsedMs > 0L &&
+            SystemClock.elapsedRealtime() >= lockTaskDeadlineElapsedMs
+        ) {
+            Log.i(TAG, "LockTask deadline elapsed before resume; exiting Lock Task")
+            exitLockTask(
+                reason = "deadline_elapsed_on_resume",
+                statusMessage = "Lock Task exited automatically after ${LOCK_TASK_TEST_SECONDS}s failsafe."
+            )
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (isFinishing && (isLockTaskActive || isInSystemLockTaskMode())) {
+            Log.i(TAG, "LockTask activity finishing in onPause; releasing Lock Task")
+            exitLockTask(reason = "activity_finishing", statusMessage = null)
+        }
+    }
+
+    override fun onDestroy() {
+        cancelLockTaskTimers()
+        if (isLockTaskActive || isInSystemLockTaskMode()) {
+            Log.i(TAG, "LockTask activity destroying; releasing Lock Task")
+            exitLockTask(reason = "activity_destroyed", statusMessage = null)
+        }
+        super.onDestroy()
+    }
+
+    private fun isInSystemLockTaskMode(): Boolean {
+        return try {
+            val am = getSystemService(ActivityManager::class.java)
+            am != null && am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun scheduleLockTaskTimers(deadlineElapsedMs: Long) {
+        cancelLockTaskTimers()
+        lockTaskDeadlineElapsedMs = deadlineElapsedMs
+        mainHandler.postDelayed(lockTaskFailsafeRunnable, LOCK_TASK_TEST_DURATION_MS)
+        mainHandler.postDelayed(lockTaskCountdownRunnable, LOCK_TASK_TICK_INTERVAL_MS)
+    }
+
+    private fun cancelLockTaskTimers() {
+        mainHandler.removeCallbacks(lockTaskFailsafeRunnable)
+        mainHandler.removeCallbacks(lockTaskCountdownRunnable)
+        lockTaskDeadlineElapsedMs = 0L
+    }
+
+    private fun startLockTaskTest() {
+        if (isLockTaskActive || isLockTaskStarting) return
+        isLockTaskStarting = true
+        lockTaskStatusMessage = "Verifying Lock Task allowlist..."
+        Log.i(TAG, "LockTask test requested")
+
+        lifecycleScope.launch {
+            try {
+                val (allowlisted, permitted, ownerActive) = withContext(Dispatchers.IO) {
+                    val isOwner = AppSuspensionManager.isDeviceOwner(applicationContext)
+                    val ensured = AppSuspensionManager.ensureLockTaskAllowlisted(applicationContext)
+                    val isPermitted = AppSuspensionManager.isLockTaskPermitted(applicationContext)
+                    Triple(ensured, isPermitted, isOwner)
+                }
+
+                if (isFinishing || isDestroyed) {
+                    Log.w(TAG, "LockTask aborted: activity finishing or destroyed before startLockTask()")
+                    return@launch
+                }
+
+                if (!allowlisted || !permitted) {
+                    Log.w(
+                        TAG,
+                        "LockTask not permitted: isDeviceOwner=$ownerActive, allowlisted=$allowlisted, permitted=$permitted"
+                    )
+                    lockTaskStatusMessage = if (!ownerActive) {
+                        "Lock Task not permitted: FocusLock is not set as Device Owner."
+                    } else {
+                        "Lock Task not permitted: $packageName is not allowlisted by DevicePolicyManager."
+                    }
+                    return@launch
+                }
+
+                val deadlineMs = SystemClock.elapsedRealtime() + LOCK_TASK_TEST_DURATION_MS
+                isLockTaskActive = true
+                lockTaskRemainingSeconds = LOCK_TASK_TEST_SECONDS
+                lockTaskStatusMessage = "Lock Task active — auto-exiting in ${LOCK_TASK_TEST_SECONDS}s."
+                scheduleLockTaskTimers(deadlineMs)
+
+                try {
+                    Log.i(TAG, "LockTask entering via startLockTask() (failsafe=${LOCK_TASK_TEST_SECONDS}s)")
+                    startLockTask()
+                    Log.i(TAG, "LockTask started")
+                } catch (e: IllegalStateException) {
+                    Log.e(TAG, "startLockTask() failed with IllegalStateException", e)
+                    cancelLockTaskTimers()
+                    isLockTaskActive = false
+                    lockTaskRemainingSeconds = 0
+                    lockTaskStatusMessage = "Failed to start Lock Task: ${e.localizedMessage ?: "IllegalStateException"}"
+                } catch (e: SecurityException) {
+                    Log.e(TAG, "startLockTask() failed with SecurityException", e)
+                    cancelLockTaskTimers()
+                    isLockTaskActive = false
+                    lockTaskRemainingSeconds = 0
+                    lockTaskStatusMessage = "Lock Task denied: ${e.localizedMessage ?: "SecurityException"}"
+                }
+            } finally {
+                isLockTaskStarting = false
+            }
+        }
+    }
+
+    private fun exitLockTask(reason: String, statusMessage: String?) {
+        cancelLockTaskTimers()
+        val wasActive = isLockTaskActive
+        val inSystemLockTask = isInSystemLockTaskMode()
+        isLockTaskActive = false
+        lockTaskRemainingSeconds = 0
+
+        if (!wasActive && !inSystemLockTask) {
+            return
+        }
+
+        try {
+            Log.i(TAG, "LockTask exiting via stopLockTask() (reason=$reason)")
+            stopLockTask()
+            Log.i(TAG, "LockTask exited cleanly (reason=$reason)")
+            if (statusMessage != null) {
+                lockTaskStatusMessage = statusMessage
+            }
+        } catch (e: IllegalStateException) {
+            Log.e(TAG, "stopLockTask() failed with IllegalStateException (reason=$reason)", e)
+            if (statusMessage != null) {
+                lockTaskStatusMessage = "Failed to exit Lock Task: ${e.localizedMessage ?: "IllegalStateException"}"
+            }
+        } catch (e: SecurityException) {
+            Log.e(TAG, "stopLockTask() failed with SecurityException (reason=$reason)", e)
+            if (statusMessage != null) {
+                lockTaskStatusMessage = "Lock Task exit denied: ${e.localizedMessage ?: "SecurityException"}"
             }
         }
     }
@@ -132,7 +345,14 @@ private fun loadInstalledAccessibilityServices(context: Context): List<Installed
 }
 
 @Composable
-private fun FocusLockApp() {
+private fun FocusLockApp(
+    isLockTaskActive: Boolean,
+    isLockTaskStarting: Boolean,
+    lockTaskRemainingSeconds: Int,
+    lockTaskStatusMessage: String?,
+    onStartLockTaskTest: () -> Unit,
+    onExitLockTask: () -> Unit
+) {
     val context = LocalContext.current
     val appContext = remember(context) { context.applicationContext }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -304,6 +524,13 @@ private fun FocusLockApp() {
                 )
             }
 
+            if (isLockTaskActive && selectedTab != 2) {
+                LockTaskActiveBanner(
+                    remainingSeconds = lockTaskRemainingSeconds,
+                    onExitLockTask = onExitLockTask
+                )
+            }
+
             when (selectedTab) {
                 0 -> WatchdogTab(
                     isDeviceOwner = isDeviceOwner,
@@ -397,6 +624,12 @@ private fun FocusLockApp() {
                     isBusy = isLockBusy,
                     packageName = appContext.packageName,
                     lockState = lockState,
+                    isLockTaskActive = isLockTaskActive,
+                    isLockTaskStarting = isLockTaskStarting,
+                    lockTaskRemainingSeconds = lockTaskRemainingSeconds,
+                    lockTaskStatusMessage = lockTaskStatusMessage,
+                    onStartLockTaskTest = onStartLockTaskTest,
+                    onExitLockTask = onExitLockTask,
                     onToggleInstallLock = { shouldLock ->
                         if (isLockBusy) return@LocksTab
                         errorMessage = null
@@ -833,6 +1066,12 @@ private fun LocksTab(
     isBusy: Boolean,
     packageName: String,
     lockState: DeviceLockState,
+    isLockTaskActive: Boolean,
+    isLockTaskStarting: Boolean,
+    lockTaskRemainingSeconds: Int,
+    lockTaskStatusMessage: String?,
+    onStartLockTaskTest: () -> Unit,
+    onExitLockTask: () -> Unit,
     onToggleInstallLock: (Boolean) -> Unit,
     onToggleUninstallLock: (Boolean) -> Unit,
     modifier: Modifier = Modifier
@@ -877,6 +1116,110 @@ private fun LocksTab(
             enabled = isDeviceOwner && !isBusy,
             onToggle = onToggleUninstallLock
         )
+
+        LockTaskTestCard(
+            isLockTaskActive = isLockTaskActive,
+            isLockTaskStarting = isLockTaskStarting,
+            remainingSeconds = lockTaskRemainingSeconds,
+            statusMessage = lockTaskStatusMessage,
+            onStartTest = onStartLockTaskTest,
+            onExitLockTask = onExitLockTask
+        )
+    }
+}
+
+@Composable
+private fun LockTaskTestCard(
+    isLockTaskActive: Boolean,
+    isLockTaskStarting: Boolean,
+    remainingSeconds: Int,
+    statusMessage: String?,
+    onStartTest: () -> Unit,
+    onExitLockTask: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RowShape)
+            .background(if (isLockTaskActive) Color(0xFF26171C) else BgSurface)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Boot Shield — Lock Task Test",
+            color = if (isLockTaskActive) AccentAmber else TextPrimary,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 14.sp
+        )
+        Text(
+            text = "Manual-only Lock Task check with a hard 10s auto-exit failsafe.",
+            color = TextSecondary,
+            fontSize = 11.sp
+        )
+
+        if (isLockTaskActive) {
+            Text(
+                text = "LOCK TASK ACTIVE — AUTO-EXIT IN ${remainingSeconds}s",
+                color = AccentAmber,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp
+            )
+            Button(
+                onClick = onExitLockTask,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+            ) {
+                Text("Exit Lock Task Now")
+            }
+        } else {
+            OutlinedButton(
+                onClick = onStartTest,
+                enabled = !isLockTaskStarting,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (isLockTaskStarting) "Checking Lock Task..." else "Test Lock Task (10s)")
+            }
+        }
+
+        if (!statusMessage.isNullOrBlank()) {
+            Text(
+                text = statusMessage,
+                color = if (isLockTaskActive) AccentAmber else TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+    }
+}
+
+@Composable
+private fun LockTaskActiveBanner(
+    remainingSeconds: Int,
+    onExitLockTask: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RowShape)
+            .background(Color(0xFF26171C))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "LOCK TASK ACTIVE — AUTO-EXIT IN ${remainingSeconds}s",
+            color = AccentAmber,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp
+        )
+        Button(
+            onClick = onExitLockTask,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+        ) {
+            Text("Exit Lock Task Now")
+        }
     }
 }
 
