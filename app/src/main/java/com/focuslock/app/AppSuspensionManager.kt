@@ -13,6 +13,7 @@ import android.provider.Telephony
 import android.telecom.TelecomManager
 import android.util.Log
 import android.view.inputmethod.InputMethodManager
+import android.webkit.WebView
 import androidx.compose.runtime.Immutable
 
 @Immutable
@@ -20,7 +21,9 @@ data class InstalledAppItem(
     val label: String,
     val packageName: String,
     val isSuspended: Boolean,
-    val isSystemApp: Boolean = false
+    val isSystemApp: Boolean = false,
+    val isHidden: Boolean = false,
+    val isProtectedFromFreeze: Boolean = false
 )
 
 @Immutable
@@ -29,9 +32,23 @@ data class DeviceLockState(
     val uninstallLocked: Boolean = false
 )
 
+@Immutable
+data class UnhideAllSummary(
+    val restoredPackages: List<String> = emptyList(),
+    val failedPackages: List<String> = emptyList()
+)
+
 object AppSuspensionManager {
 
     private const val TAG = "FocusLock"
+    private const val ACTION_EMERGENCY_DIAL = "com.android.phone.EmergencyDialer.DIAL"
+
+    private val FREEZE_EXTRA_STATIC_PROTECTED_PACKAGES = setOf(
+        "com.focuslock.app",
+        "com.google.android.gms",
+        "com.android.vending",
+        "com.sec.android.emergencylauncher"
+    )
 
     private val STATIC_PROTECTED_PACKAGES = setOf(
         "android",
@@ -256,6 +273,216 @@ object AppSuspensionManager {
         return getProtectedPackages(context).contains(packageName)
     }
 
+    private fun queryActivityPackages(
+        pm: PackageManager,
+        intent: Intent,
+        flags: Int
+    ): Set<String> {
+        return runCatching {
+            val infos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(flags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, flags)
+            }
+            infos.mapNotNull { info ->
+                info.activityInfo?.packageName?.takeIf { it.isNotBlank() }
+            }.toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    fun getProtectedFromFreezePackages(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        val pm = appContext.packageManager
+        val protected = HashSet<String>(getProtectedPackages(appContext))
+        protected.addAll(FREEZE_EXTRA_STATIC_PROTECTED_PACKAGES)
+        protected.add(appContext.packageName)
+
+        // All HOME launchers resolved dynamically (MATCH_ALL + MATCH_DEFAULT_ONLY)
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+        }
+        protected.addAll(queryActivityPackages(pm, homeIntent, PackageManager.MATCH_ALL))
+        protected.addAll(queryActivityPackages(pm, homeIntent, PackageManager.MATCH_DEFAULT_ONLY))
+
+        // Phone, telecom, and emergency dialers resolved dynamically
+        val dialIntent = Intent(Intent.ACTION_DIAL)
+        protected.addAll(queryActivityPackages(pm, dialIntent, PackageManager.MATCH_ALL))
+        protected.addAll(queryActivityPackages(pm, dialIntent, PackageManager.MATCH_DEFAULT_ONLY))
+
+        val emergencyDialIntent = Intent(ACTION_EMERGENCY_DIAL)
+        protected.addAll(queryActivityPackages(pm, emergencyDialIntent, PackageManager.MATCH_ALL))
+        protected.addAll(queryActivityPackages(pm, emergencyDialIntent, PackageManager.MATCH_DEFAULT_ONLY))
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                appContext.getSystemService(TelecomManager::class.java)?.systemDialerPackage
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { protected.add(it) }
+        }
+
+        // Active WebView provider (GEMINI.md hard invariant)
+        runCatching {
+            WebView.getCurrentWebViewPackage()?.packageName
+        }.getOrNull()?.takeIf { it.isNotBlank() }?.let { protected.add(it) }
+
+        // Packages required by AccessibilityWatchdogService (GEMINI.md hard invariant)
+        runCatching {
+            WatchdogPreferences.getGuardedServicesDirectBoot(appContext).forEach { flattened ->
+                ComponentName.unflattenFromString(flattened.trim())
+                    ?.packageName
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { protected.add(it) }
+            }
+        }
+
+        return protected
+    }
+
+    fun isProtectedFromFreeze(
+        context: Context,
+        packageName: String,
+        protectedSet: Set<String> = getProtectedFromFreezePackages(context)
+    ): Boolean {
+        return packageName.startsWith("com.sec.android.") || protectedSet.contains(packageName)
+    }
+
+    private fun isSystemPackage(pm: PackageManager, packageName: String): Boolean {
+        return try {
+            val flags = PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.MATCH_DISABLED_COMPONENTS
+            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(
+                    packageName,
+                    PackageManager.ApplicationInfoFlags.of(flags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, flags)
+            }
+            (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+        } catch (e: Exception) {
+            // Fail closed when verifying system-app guard before hiding
+            Log.w(TAG, "isSystemPackage($packageName) failed; treating as system app for safety", e)
+            true
+        }
+    }
+
+    fun setPackageHiddenGuarded(
+        context: Context,
+        packageName: String,
+        hidden: Boolean,
+        allowSystemApp: Boolean = false
+    ): Result<Unit> {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return Result.failure(IllegalStateException("DevicePolicyManager unavailable"))
+
+        if (!isDeviceOwner(appContext)) {
+            Log.w(TAG, "setPackageHiddenGuarded($packageName, hidden=$hidden): FocusLock is not Device Owner")
+            return Result.failure(IllegalStateException("FocusLock is not set as Device Owner"))
+        }
+
+        if (hidden) {
+            if (isProtectedFromFreeze(appContext, packageName)) {
+                val msg = "Protected system, launcher, keyboard, dialer, WebView, or watchdog package cannot be frozen: $packageName"
+                Log.w(TAG, "setPackageHiddenGuarded refused: $msg")
+                return Result.failure(IllegalArgumentException(msg))
+            }
+            if (!allowSystemApp && isSystemPackage(appContext.packageManager, packageName)) {
+                val msg = "System apps cannot be frozen in Step 1: $packageName"
+                Log.w(TAG, "setPackageHiddenGuarded refused: $msg")
+                return Result.failure(IllegalArgumentException(msg))
+            }
+        }
+        // When hidden == false: NEVER block unhiding (even if protected/system) so recovery always succeeds.
+
+        val admin = getAdminComponent(appContext)
+        return try {
+            val callReturned = dpm.setApplicationHidden(admin, packageName, hidden)
+            val verifiedHidden = dpm.isApplicationHidden(admin, packageName)
+            Log.i(
+                TAG,
+                "setPackageHiddenGuarded($packageName, hidden=$hidden): returned=$callReturned, verifiedHidden=$verifiedHidden"
+            )
+
+            if (hidden) {
+                if (verifiedHidden) {
+                    WatchdogPreferences.addHiddenPackageDirectBoot(appContext, packageName)
+                    Result.success(Unit)
+                } else {
+                    val msg = "Android refused to hide $packageName (returned=$callReturned, verifiedHidden=false)"
+                    Log.w(TAG, "setPackageHiddenGuarded: $msg")
+                    Result.failure(IllegalStateException(msg))
+                }
+            } else {
+                if (!verifiedHidden) {
+                    WatchdogPreferences.removeHiddenPackageDirectBoot(appContext, packageName)
+                    Result.success(Unit)
+                } else {
+                    val msg = "Android refused to unhide $packageName (returned=$callReturned, verifiedHidden=true)"
+                    Log.w(TAG, "setPackageHiddenGuarded: $msg")
+                    Result.failure(IllegalStateException(msg))
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "setPackageHiddenGuarded($packageName, hidden=$hidden) failed", e)
+            Result.failure(e)
+        }
+    }
+
+    fun unhideAllTrackedPackages(context: Context): Result<UnhideAllSummary> {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return Result.failure(IllegalStateException("DevicePolicyManager unavailable"))
+
+        if (!isDeviceOwner(appContext)) {
+            Log.w(TAG, "unhideAllTrackedPackages: FocusLock is not Device Owner")
+            return Result.failure(IllegalStateException("FocusLock is not set as Device Owner"))
+        }
+
+        val admin = getAdminComponent(appContext)
+        val snapshot = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext).toList()
+        if (snapshot.isEmpty()) {
+            Log.i(TAG, "unhideAllTrackedPackages: no tracked frozen packages")
+            return Result.success(UnhideAllSummary())
+        }
+
+        val restored = ArrayList<String>(snapshot.size)
+        val failed = ArrayList<String>()
+
+        for (pkg in snapshot) {
+            try {
+                val callReturned = dpm.setApplicationHidden(admin, pkg, false)
+                val verifiedHidden = dpm.isApplicationHidden(admin, pkg)
+                Log.i(
+                    TAG,
+                    "unhideAllTrackedPackages($pkg): returned=$callReturned, verifiedHidden=$verifiedHidden"
+                )
+                if (!verifiedHidden) {
+                    restored.add(pkg)
+                } else {
+                    failed.add(pkg)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "unhideAllTrackedPackages($pkg) failed", e)
+                failed.add(pkg)
+            }
+        }
+
+        if (restored.isNotEmpty()) {
+            WatchdogPreferences.removeHiddenPackagesDirectBoot(appContext, restored)
+        }
+
+        val summary = UnhideAllSummary(restoredPackages = restored, failedPackages = failed)
+        Log.i(
+            TAG,
+            "unhideAllTrackedPackages complete: restored=${restored.size}, failed=${failed.size}"
+        )
+        return Result.success(summary)
+    }
+
     fun setPackageSuspended(
         context: Context,
         packageName: String,
@@ -303,7 +530,9 @@ object AppSuspensionManager {
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
         val isOwner = dpm?.isDeviceOwnerApp(appContext.packageName) == true
         val admin = if (isOwner) getAdminComponent(appContext) else null
-        val protectedPackages = getProtectedPackages(appContext)
+        val protectedForSuspend = getProtectedPackages(appContext)
+        val protectedFromFreeze = getProtectedFromFreezePackages(appContext)
+        val trackedHiddenPackages = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
 
         fun querySuspended(pkg: String): Boolean {
             return if (isOwner && dpm != null && admin != null) {
@@ -317,27 +546,46 @@ object AppSuspensionManager {
             }
         }
 
+        fun queryHidden(pkg: String): Boolean {
+            return if (isOwner && dpm != null && admin != null) {
+                try {
+                    dpm.isApplicationHidden(admin, pkg)
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+
         val results = ArrayList<InstalledAppItem>()
+        val seen = HashSet<String>()
+        val hiddenQueryFlags =
+            PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.MATCH_DISABLED_COMPONENTS
 
         if (!includeSystem) {
             val launchIntent = Intent(Intent.ACTION_MAIN, null).apply {
                 addCategory(Intent.CATEGORY_LAUNCHER)
             }
             val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(launchIntent, PackageManager.ResolveInfoFlags.of(0L))
+                pm.queryIntentActivities(
+                    launchIntent,
+                    PackageManager.ResolveInfoFlags.of(hiddenQueryFlags.toLong())
+                )
             } else {
                 @Suppress("DEPRECATION")
-                pm.queryIntentActivities(launchIntent, 0)
+                pm.queryIntentActivities(launchIntent, hiddenQueryFlags)
             }
 
-            val seen = HashSet<String>(resolveInfos.size)
             for (info in resolveInfos) {
                 val pkg = info.activityInfo?.packageName ?: continue
-                if (protectedPackages.contains(pkg) || !seen.add(pkg)) continue
+                val hidden = queryHidden(pkg)
+                val appFlags = info.activityInfo?.applicationInfo?.flags ?: 0
+                if ((appFlags and ApplicationInfo.FLAG_INSTALLED) == 0 && !hidden) continue
+                if ((protectedForSuspend.contains(pkg) && !hidden) || !seen.add(pkg)) continue
 
-                val flags = info.activityInfo?.applicationInfo?.flags ?: 0
                 val isSystem =
-                    (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+                    (appFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
                 val label = runCatching { info.loadLabel(pm)?.toString()?.trim() }
                     .getOrNull()
                     ?.takeIf { it.isNotEmpty() } ?: pkg
@@ -347,29 +595,34 @@ object AppSuspensionManager {
                         label = label,
                         packageName = pkg,
                         isSuspended = querySuspended(pkg),
-                        isSystemApp = isSystem
+                        isSystemApp = isSystem,
+                        isHidden = hidden,
+                        isProtectedFromFreeze = isProtectedFromFreeze(appContext, pkg, protectedFromFreeze)
                     )
                 )
             }
         } else {
             val installedApps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+                pm.getInstalledApplications(
+                    PackageManager.ApplicationInfoFlags.of(hiddenQueryFlags.toLong())
+                )
             } else {
                 @Suppress("DEPRECATION")
-                pm.getInstalledApplications(0)
+                pm.getInstalledApplications(hiddenQueryFlags)
             }
 
-            val seen = HashSet<String>(installedApps.size)
             for (appInfo in installedApps) {
                 val pkg = appInfo.packageName ?: continue
-                if (protectedPackages.contains(pkg) || !seen.add(pkg)) continue
+                val hidden = queryHidden(pkg)
+                if ((appInfo.flags and ApplicationInfo.FLAG_INSTALLED) == 0 && !hidden) continue
+                if ((protectedForSuspend.contains(pkg) && !hidden) || !seen.add(pkg)) continue
 
-                // Skip resource-only overlays / RROs that contain no executable code
-                if ((appInfo.flags and ApplicationInfo.FLAG_HAS_CODE) == 0) continue
+                // Skip resource-only overlays / RROs that contain no executable code unless hidden
+                if ((appInfo.flags and ApplicationInfo.FLAG_HAS_CODE) == 0 && !hidden) continue
 
                 val suspended = querySuspended(pkg)
-                // Skip disabled system stubs unless already suspended
-                if (!appInfo.enabled && !suspended) continue
+                // Skip disabled system stubs unless already suspended or hidden
+                if (!appInfo.enabled && !suspended && !hidden) continue
 
                 val isSystem =
                     (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
@@ -382,14 +635,51 @@ object AppSuspensionManager {
                         label = label,
                         packageName = pkg,
                         isSuspended = suspended,
-                        isSystemApp = isSystem
+                        isSystemApp = isSystem,
+                        isHidden = hidden,
+                        isProtectedFromFreeze = isProtectedFromFreeze(appContext, pkg, protectedFromFreeze)
                     )
                 )
             }
         }
 
+        // Explicitly merge tracked hiddenPackages so frozen apps stay visible even if omitted by PM queries
+        for (trackedPkg in trackedHiddenPackages) {
+            if (!seen.add(trackedPkg)) continue
+            val hidden = queryHidden(trackedPkg)
+            val appInfo = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getApplicationInfo(
+                        trackedPkg,
+                        PackageManager.ApplicationInfoFlags.of(hiddenQueryFlags.toLong())
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getApplicationInfo(trackedPkg, hiddenQueryFlags)
+                }
+            }.getOrNull()
+            val flags = appInfo?.flags ?: 0
+            val isSystem =
+                (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+            val label = runCatching { appInfo?.loadLabel(pm)?.toString()?.trim() }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() } ?: trackedPkg
+
+            results.add(
+                InstalledAppItem(
+                    label = label,
+                    packageName = trackedPkg,
+                    isSuspended = querySuspended(trackedPkg),
+                    isSystemApp = isSystem,
+                    isHidden = hidden,
+                    isProtectedFromFreeze = isProtectedFromFreeze(appContext, trackedPkg, protectedFromFreeze)
+                )
+            )
+        }
+
         return results.sortedWith(
-            compareByDescending<InstalledAppItem> { it.isSuspended }
+            compareByDescending<InstalledAppItem> { it.isHidden }
+                .thenByDescending { it.isSuspended }
                 .thenBy { it.label.lowercase() }
         )
     }
