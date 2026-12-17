@@ -2,6 +2,7 @@ package com.focuslock.app
 
 import android.content.Context
 import android.os.UserManager
+import android.provider.Settings
 import android.util.Log
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -22,18 +23,27 @@ private val Context.legacyDataStore by preferencesDataStore(name = "focuslock_pr
 
 object WatchdogPreferences {
     private const val TAG = "FocusLockPrefs"
+    private const val SHIELD_TAG = "FocusLock"
     private const val DE_PREFS_NAME = "focuslock_watchdog_de"
     private const val DE_KEY_GUARDED_SERVICES = "guarded_services"
     private const val DE_KEY_MIGRATED_V1 = "migrated_from_datastore_v1"
+    private const val DE_KEY_BOOT_SHIELD_ENABLED = "boot_shield_enabled"
+    private const val DE_KEY_LAST_SHIELDED_BOOT_COUNT = "last_shielded_boot_count"
+
+    const val BOOT_COUNT_UNSET = -1
 
     private val LEGACY_GUARDED_SERVICES_KEY = stringSetPreferencesKey("guarded_services")
 
     private val prefsLock = Any()
     private val migrationMutex = Mutex()
     private val guardedStateFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val bootShieldEnabledStateFlow = MutableStateFlow(false)
 
     @Volatile
     private var loadedFromDisk = false
+
+    @Volatile
+    private var bootShieldLoadedFromDisk = false
 
     @Volatile
     private var cachedDeContext: Context? = null
@@ -170,6 +180,86 @@ object WatchdogPreferences {
                     Log.e(TAG, "Failed to persist toggled guarded service to DE storage")
                 }
             }
+        }
+    }
+
+    fun getCurrentBootCount(context: Context): Int {
+        return try {
+            Settings.Global.getInt(
+                context.applicationContext.contentResolver,
+                Settings.Global.BOOT_COUNT,
+                BOOT_COUNT_UNSET
+            )
+        } catch (e: Exception) {
+            Log.e(SHIELD_TAG, "Failed to read Settings.Global.BOOT_COUNT", e)
+            BOOT_COUNT_UNSET
+        }
+    }
+
+    fun isBootShieldEnabledDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = dePrefs.getBoolean(DE_KEY_BOOT_SHIELD_ENABLED, false)
+            bootShieldEnabledStateFlow.value = enabled
+            bootShieldLoadedFromDisk = true
+            return enabled
+        }
+    }
+
+    fun bootShieldEnabledFlow(context: Context): Flow<Boolean> {
+        val appContext = context.applicationContext
+        return bootShieldEnabledStateFlow.onStart {
+            withContext(Dispatchers.IO) {
+                if (!bootShieldLoadedFromDisk) {
+                    isBootShieldEnabledDirectBoot(appContext)
+                }
+            }
+        }
+    }
+
+    suspend fun setBootShieldEnabled(context: Context, enabled: Boolean) {
+        val appContext = context.applicationContext
+        withContext(Dispatchers.IO) {
+            synchronized(prefsLock) {
+                val dePrefs = getDeviceProtectedContext(appContext)
+                    .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+                val committed = dePrefs.edit()
+                    .putBoolean(DE_KEY_BOOT_SHIELD_ENABLED, enabled)
+                    .commit()
+                if (committed) {
+                    bootShieldEnabledStateFlow.value = enabled
+                    bootShieldLoadedFromDisk = true
+                    Log.i(SHIELD_TAG, "BootShield preference updated: enabled=$enabled")
+                } else {
+                    Log.e(SHIELD_TAG, "Failed to persist bootShieldEnabled=$enabled to DE storage")
+                }
+            }
+        }
+    }
+
+    fun getLastShieldedBootCountDirectBoot(context: Context): Int {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getInt(DE_KEY_LAST_SHIELDED_BOOT_COUNT, BOOT_COUNT_UNSET)
+        }
+    }
+
+    fun setLastShieldedBootCountDirectBoot(context: Context, bootCount: Int): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putInt(DE_KEY_LAST_SHIELDED_BOOT_COUNT, bootCount)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist lastShieldedBootCount=$bootCount to DE storage")
+            }
+            return committed
         }
     }
 }

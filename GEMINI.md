@@ -26,3 +26,8 @@ After editing, always output:
 1. Exact files modified (1-line reason each).
 2. Every `DevicePolicyManager`, `AccessibilityService`, or `BroadcastReceiver` call added or changed (or state "None").
 3. Exact manual test steps and the `adb logcat` tag to verify on the Galaxy A14.
+
+## Verified Baseline & Hardware Testing Rules
+- **Verified Baseline (M4B Step 1)**: Manual 10-second Lock Task (auto-release at 10s, cross-tab manual exit, and screen-off >10s safe release on unlock) is verified working on Samsung Galaxy A14 (SM-A145F) running Android 15 / One UI 7.0.
+- **PC/ADB Mandatory Pre-Flight Rule**: Any build modifying `BootReceiver.kt` or boot-triggered Lock Task MUST NOT be tested phone-only. It requires a PC with live `adb devices` confirmed before APK installation, and `adb shell am force-stop com.focuslock.app` ready as the USB escape hatch.
+
