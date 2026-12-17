@@ -108,11 +108,16 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_BOOT_SHIELD_TRIGGER = "com.focuslock.app.EXTRA_BOOT_SHIELD_TRIGGER"
         private const val LOCK_TASK_TEST_SECONDS = 10
         private const val LOCK_TASK_TEST_DURATION_MS = LOCK_TASK_TEST_SECONDS * 1_000L
+        private const val BOOT_SHIELD_SECONDS = 20
+        private const val BOOT_SHIELD_DURATION_MS = BOOT_SHIELD_SECONDS * 1_000L
+        private const val LOCK_TASK_MAX_DURATION_MS = BOOT_SHIELD_DURATION_MS
         private const val LOCK_TASK_TICK_INTERVAL_MS = 250L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lockTaskDeadlineElapsedMs = 0L
+    private var activeLockTaskDurationSeconds = LOCK_TASK_TEST_SECONDS
+    private var activeLockTaskModeLabel = "LockTask"
     private var pendingBootShieldTrigger = false
 
     private var isLockTaskActive by mutableStateOf(false)
@@ -122,10 +127,14 @@ class MainActivity : ComponentActivity() {
 
     private val lockTaskFailsafeRunnable = Runnable {
         if (isLockTaskActive || isInSystemLockTaskMode()) {
-            Log.i(TAG, "LockTask 10s failsafe timer fired; exiting Lock Task")
+            val durationSeconds = activeLockTaskDurationSeconds
+            Log.i(
+                TAG,
+                "$activeLockTaskModeLabel ${durationSeconds}s failsafe timer fired (elapsedMs=${SystemClock.elapsedRealtime()}); exiting Lock Task"
+            )
             exitLockTask(
-                reason = "failsafe_timeout_10s",
-                statusMessage = "Lock Task exited automatically after ${LOCK_TASK_TEST_SECONDS}s failsafe."
+                reason = "failsafe_timeout_${durationSeconds}s",
+                statusMessage = "Lock Task exited automatically after ${durationSeconds}s failsafe."
             )
         }
     }
@@ -134,18 +143,22 @@ class MainActivity : ComponentActivity() {
         override fun run() {
             if (!isLockTaskActive) return
             val remainingMs = lockTaskDeadlineElapsedMs - SystemClock.elapsedRealtime()
+            val durationSeconds = activeLockTaskDurationSeconds
             if (remainingMs <= 0L) {
                 lockTaskRemainingSeconds = 0
-                Log.i(TAG, "LockTask countdown reached 0s; exiting Lock Task")
+                Log.i(
+                    TAG,
+                    "$activeLockTaskModeLabel countdown reached 0s (elapsedMs=${SystemClock.elapsedRealtime()}); exiting Lock Task"
+                )
                 exitLockTask(
                     reason = "countdown_zero",
-                    statusMessage = "Lock Task exited automatically after ${LOCK_TASK_TEST_SECONDS}s failsafe."
+                    statusMessage = "Lock Task exited automatically after ${durationSeconds}s failsafe."
                 )
                 return
             }
             val nextSeconds = ((remainingMs + 999L) / 1_000L)
                 .toInt()
-                .coerceIn(1, LOCK_TASK_TEST_SECONDS)
+                .coerceIn(1, durationSeconds)
             if (lockTaskRemainingSeconds != nextSeconds) {
                 lockTaskRemainingSeconds = nextSeconds
             }
@@ -199,10 +212,14 @@ class MainActivity : ComponentActivity() {
             lockTaskDeadlineElapsedMs > 0L &&
             SystemClock.elapsedRealtime() >= lockTaskDeadlineElapsedMs
         ) {
-            Log.i(TAG, "LockTask deadline elapsed before resume; exiting Lock Task")
+            val durationSeconds = activeLockTaskDurationSeconds
+            Log.i(
+                TAG,
+                "$activeLockTaskModeLabel deadline elapsed before resume (elapsedMs=${SystemClock.elapsedRealtime()}); exiting Lock Task"
+            )
             exitLockTask(
                 reason = "deadline_elapsed_on_resume",
-                statusMessage = "Lock Task exited automatically after ${LOCK_TASK_TEST_SECONDS}s failsafe."
+                statusMessage = "Lock Task exited automatically after ${durationSeconds}s failsafe."
             )
         }
         consumePendingBootShieldTrigger()
@@ -246,14 +263,14 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        Log.i(TAG, "BootShield trigger received ($source)")
+        Log.i(TAG, "BootShield trigger received ($source, elapsedMs=${SystemClock.elapsedRealtime()})")
         pendingBootShieldTrigger = true
     }
 
     private fun consumePendingBootShieldTrigger() {
         if (!pendingBootShieldTrigger) return
         pendingBootShieldTrigger = false
-        startLockTaskSession(isBootShield = true)
+        startLockTaskSession(isBootShield = true, durationMs = BOOT_SHIELD_DURATION_MS)
     }
 
     private fun isInSystemLockTaskMode(): Boolean {
@@ -265,10 +282,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun scheduleLockTaskTimers(deadlineElapsedMs: Long) {
+    private fun scheduleLockTaskTimers(deadlineElapsedMs: Long, durationMs: Long) {
         cancelLockTaskTimers()
         lockTaskDeadlineElapsedMs = deadlineElapsedMs
-        mainHandler.postDelayed(lockTaskFailsafeRunnable, LOCK_TASK_TEST_DURATION_MS)
+        mainHandler.postDelayed(lockTaskFailsafeRunnable, durationMs)
         mainHandler.postDelayed(lockTaskCountdownRunnable, LOCK_TASK_TICK_INTERVAL_MS)
     }
 
@@ -279,11 +296,63 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startLockTaskTest() {
-        startLockTaskSession(isBootShield = false)
+        startLockTaskSession(isBootShield = false, durationMs = LOCK_TASK_TEST_DURATION_MS)
     }
 
-    private fun startLockTaskSession(isBootShield: Boolean) {
+    private fun enterLockTaskNow(
+        isBootShield: Boolean,
+        durationMs: Long,
+        path: String,
+        requestStartElapsedMs: Long
+    ) {
+        val modeLabel = if (isBootShield) "BootShield" else "LockTask"
+        val durationSeconds = ((durationMs + 999L) / 1_000L)
+            .toInt()
+            .coerceIn(1, BOOT_SHIELD_SECONDS)
+        val nowMs = SystemClock.elapsedRealtime()
+        val deadlineMs = nowMs + durationMs
+
+        activeLockTaskDurationSeconds = durationSeconds
+        activeLockTaskModeLabel = modeLabel
+        isLockTaskActive = true
+        lockTaskRemainingSeconds = durationSeconds
+        lockTaskStatusMessage = if (isBootShield) {
+            "Boot Shield active — auto-exiting in ${durationSeconds}s."
+        } else {
+            "Lock Task active — auto-exiting in ${durationSeconds}s."
+        }
+        scheduleLockTaskTimers(deadlineMs, durationMs)
+
+        try {
+            Log.i(
+                TAG,
+                "$modeLabel entering via startLockTask() (path=$path, failsafe=${durationSeconds}s, elapsedMs=$nowMs, dtMs=${nowMs - requestStartElapsedMs})"
+            )
+            startLockTask()
+            val startedMs = SystemClock.elapsedRealtime()
+            Log.i(
+                TAG,
+                "$modeLabel started (path=$path, elapsedMs=$startedMs, dtMs=${startedMs - requestStartElapsedMs})"
+            )
+        } catch (e: IllegalStateException) {
+            Log.e(TAG, "startLockTask() failed with IllegalStateException (path=$path)", e)
+            cancelLockTaskTimers()
+            isLockTaskActive = false
+            lockTaskRemainingSeconds = 0
+            lockTaskStatusMessage = "Failed to start Lock Task: ${e.localizedMessage ?: "IllegalStateException"}"
+        } catch (e: SecurityException) {
+            Log.e(TAG, "startLockTask() failed with SecurityException (path=$path)", e)
+            cancelLockTaskTimers()
+            isLockTaskActive = false
+            lockTaskRemainingSeconds = 0
+            lockTaskStatusMessage = "Lock Task denied: ${e.localizedMessage ?: "SecurityException"}"
+        }
+    }
+
+    private fun startLockTaskSession(isBootShield: Boolean, durationMs: Long) {
         if (isLockTaskActive || isLockTaskStarting) return
+        val clampedDurationMs = durationMs.coerceIn(1_000L, LOCK_TASK_MAX_DURATION_MS)
+        val requestStartElapsedMs = SystemClock.elapsedRealtime()
         isLockTaskStarting = true
         val modeLabel = if (isBootShield) "BootShield" else "LockTask"
         lockTaskStatusMessage = if (isBootShield) {
@@ -291,37 +360,152 @@ class MainActivity : ComponentActivity() {
         } else {
             "Verifying Lock Task allowlist..."
         }
-        Log.i(TAG, "$modeLabel start requested")
+        Log.i(TAG, "$modeLabel start requested (durationMs=$clampedDurationMs, elapsedMs=$requestStartElapsedMs)")
+
+        if (isBootShield) {
+            var launchedAsyncFallback = false
+            try {
+                val shieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(applicationContext)
+                if (!shieldEnabled) {
+                    Log.i(TAG, "BootShield aborted: bootShieldEnabled is false")
+                    lockTaskStatusMessage = null
+                    return
+                }
+                val ownerActive = AppSuspensionManager.isDeviceOwner(applicationContext)
+                if (!ownerActive) {
+                    Log.w(TAG, "BootShield not permitted: isDeviceOwner=false")
+                    lockTaskStatusMessage = "Lock Task not permitted: FocusLock is not set as Device Owner."
+                    return
+                }
+                val currentBootCount = WatchdogPreferences.getCurrentBootCount(applicationContext)
+                if (currentBootCount == WatchdogPreferences.BOOT_COUNT_UNSET) {
+                    Log.w(TAG, "BootShield aborted: Settings.Global.BOOT_COUNT unavailable")
+                    lockTaskStatusMessage = "Boot Shield skipped: boot count unavailable."
+                    return
+                }
+                val lastShieldedBootCount = WatchdogPreferences.getLastShieldedBootCountDirectBoot(applicationContext)
+                if (currentBootCount == lastShieldedBootCount) {
+                    Log.i(TAG, "BootShield aborted: already shielded for bootCount=$currentBootCount")
+                    lockTaskStatusMessage = null
+                    return
+                }
+                if (isFinishing || isDestroyed) {
+                    Log.w(TAG, "BootShield aborted: activity finishing or destroyed before startLockTask()")
+                    return
+                }
+
+                // FAST PATH: skip async allowlist round-trip when Lock Task is already permitted
+                if (AppSuspensionManager.isLockTaskPermitted(this)) {
+                    val fastCheckMs = SystemClock.elapsedRealtime()
+                    Log.i(
+                        TAG,
+                        "BootShield path=fast_path (bootCount=$currentBootCount, elapsedMs=$fastCheckMs, dtMs=${fastCheckMs - requestStartElapsedMs})"
+                    )
+                    // Persist lastShieldedBootCount synchronously BEFORE startLockTask() to prevent any crash boot loop
+                    val persisted = WatchdogPreferences.setLastShieldedBootCountDirectBoot(
+                        applicationContext,
+                        currentBootCount
+                    )
+                    if (!persisted) {
+                        Log.e(
+                            TAG,
+                            "BootShield aborted: failed to persist lastShieldedBootCount=$currentBootCount before startLockTask()"
+                        )
+                        lockTaskStatusMessage = "Boot Shield aborted: failed to persist boot guard."
+                        return
+                    }
+                    Log.i(
+                        TAG,
+                        "BootShield persisted lastShieldedBootCount=$currentBootCount before startLockTask() (path=fast_path, elapsedMs=${SystemClock.elapsedRealtime()})"
+                    )
+                    if (isFinishing || isDestroyed) {
+                        Log.w(TAG, "BootShield aborted: activity finishing or destroyed after persisting bootCount")
+                        return
+                    }
+                    enterLockTaskNow(
+                        isBootShield = true,
+                        durationMs = clampedDurationMs,
+                        path = "fast_path",
+                        requestStartElapsedMs = requestStartElapsedMs
+                    )
+                    return
+                }
+
+                // FALLBACK PATH: allowlist off main thread only when not already permitted
+                Log.i(
+                    TAG,
+                    "BootShield path=allowlist_fallback (bootCount=$currentBootCount, elapsedMs=${SystemClock.elapsedRealtime()})"
+                )
+                launchedAsyncFallback = true
+                lifecycleScope.launch {
+                    try {
+                        val (allowlisted, permitted, ownerNow) = withContext(Dispatchers.IO) {
+                            val isOwner = AppSuspensionManager.isDeviceOwner(applicationContext)
+                            val ensured = AppSuspensionManager.ensureLockTaskAllowlisted(applicationContext)
+                            val isPermitted = AppSuspensionManager.isLockTaskPermitted(applicationContext)
+                            Triple(ensured, isPermitted, isOwner)
+                        }
+
+                        if (isFinishing || isDestroyed) {
+                            Log.w(TAG, "BootShield aborted: activity finishing or destroyed before startLockTask()")
+                            return@launch
+                        }
+
+                        if (!allowlisted || !permitted) {
+                            Log.w(
+                                TAG,
+                                "BootShield not permitted (path=allowlist_fallback): isDeviceOwner=$ownerNow, allowlisted=$allowlisted, permitted=$permitted"
+                            )
+                            lockTaskStatusMessage = if (!ownerNow) {
+                                "Lock Task not permitted: FocusLock is not set as Device Owner."
+                            } else {
+                                "Lock Task not permitted: $packageName is not allowlisted by DevicePolicyManager."
+                            }
+                            return@launch
+                        }
+
+                        // Persist lastShieldedBootCount synchronously BEFORE startLockTask() to prevent any crash boot loop
+                        val persisted = WatchdogPreferences.setLastShieldedBootCountDirectBoot(
+                            applicationContext,
+                            currentBootCount
+                        )
+                        if (!persisted) {
+                            Log.e(
+                                TAG,
+                                "BootShield aborted: failed to persist lastShieldedBootCount=$currentBootCount before startLockTask()"
+                            )
+                            lockTaskStatusMessage = "Boot Shield aborted: failed to persist boot guard."
+                            return@launch
+                        }
+                        Log.i(
+                            TAG,
+                            "BootShield persisted lastShieldedBootCount=$currentBootCount before startLockTask() (path=allowlist_fallback, elapsedMs=${SystemClock.elapsedRealtime()})"
+                        )
+                        if (isFinishing || isDestroyed) {
+                            Log.w(TAG, "BootShield aborted: activity finishing or destroyed after persisting bootCount")
+                            return@launch
+                        }
+
+                        enterLockTaskNow(
+                            isBootShield = true,
+                            durationMs = clampedDurationMs,
+                            path = "allowlist_fallback",
+                            requestStartElapsedMs = requestStartElapsedMs
+                        )
+                    } finally {
+                        isLockTaskStarting = false
+                    }
+                }
+            } finally {
+                if (!launchedAsyncFallback) {
+                    isLockTaskStarting = false
+                }
+            }
+            return
+        }
 
         lifecycleScope.launch {
             try {
-                var bootCountToPersist = WatchdogPreferences.BOOT_COUNT_UNSET
-                if (isBootShield) {
-                    val (shieldEnabled, currentBootCount, lastShieldedBootCount) = withContext(Dispatchers.IO) {
-                        val enabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(applicationContext)
-                        val current = WatchdogPreferences.getCurrentBootCount(applicationContext)
-                        val last = WatchdogPreferences.getLastShieldedBootCountDirectBoot(applicationContext)
-                        Triple(enabled, current, last)
-                    }
-
-                    if (!shieldEnabled) {
-                        Log.i(TAG, "BootShield aborted: bootShieldEnabled is false")
-                        lockTaskStatusMessage = null
-                        return@launch
-                    }
-                    if (currentBootCount == WatchdogPreferences.BOOT_COUNT_UNSET) {
-                        Log.w(TAG, "BootShield aborted: Settings.Global.BOOT_COUNT unavailable")
-                        lockTaskStatusMessage = "Boot Shield skipped: boot count unavailable."
-                        return@launch
-                    }
-                    if (currentBootCount == lastShieldedBootCount) {
-                        Log.i(TAG, "BootShield aborted: already shielded for bootCount=$currentBootCount")
-                        lockTaskStatusMessage = null
-                        return@launch
-                    }
-                    bootCountToPersist = currentBootCount
-                }
-
                 val (allowlisted, permitted, ownerActive) = withContext(Dispatchers.IO) {
                     val isOwner = AppSuspensionManager.isDeviceOwner(applicationContext)
                     val ensured = AppSuspensionManager.ensureLockTaskAllowlisted(applicationContext)
@@ -347,59 +531,12 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
 
-                if (isBootShield) {
-                    // Persist lastShieldedBootCount synchronously BEFORE startLockTask() to prevent any crash boot loop
-                    val persisted = withContext(Dispatchers.IO) {
-                        WatchdogPreferences.setLastShieldedBootCountDirectBoot(
-                            applicationContext,
-                            bootCountToPersist
-                        )
-                    }
-                    if (!persisted) {
-                        Log.e(
-                            TAG,
-                            "BootShield aborted: failed to persist lastShieldedBootCount=$bootCountToPersist before startLockTask()"
-                        )
-                        lockTaskStatusMessage = "Boot Shield aborted: failed to persist boot guard."
-                        return@launch
-                    }
-                    Log.i(
-                        TAG,
-                        "BootShield persisted lastShieldedBootCount=$bootCountToPersist before startLockTask()"
-                    )
-                    if (isFinishing || isDestroyed) {
-                        Log.w(TAG, "BootShield aborted: activity finishing or destroyed after persisting bootCount")
-                        return@launch
-                    }
-                }
-
-                val deadlineMs = SystemClock.elapsedRealtime() + LOCK_TASK_TEST_DURATION_MS
-                isLockTaskActive = true
-                lockTaskRemainingSeconds = LOCK_TASK_TEST_SECONDS
-                lockTaskStatusMessage = if (isBootShield) {
-                    "Boot Shield active — auto-exiting in ${LOCK_TASK_TEST_SECONDS}s."
-                } else {
-                    "Lock Task active — auto-exiting in ${LOCK_TASK_TEST_SECONDS}s."
-                }
-                scheduleLockTaskTimers(deadlineMs)
-
-                try {
-                    Log.i(TAG, "$modeLabel entering via startLockTask() (failsafe=${LOCK_TASK_TEST_SECONDS}s)")
-                    startLockTask()
-                    Log.i(TAG, "$modeLabel started")
-                } catch (e: IllegalStateException) {
-                    Log.e(TAG, "startLockTask() failed with IllegalStateException", e)
-                    cancelLockTaskTimers()
-                    isLockTaskActive = false
-                    lockTaskRemainingSeconds = 0
-                    lockTaskStatusMessage = "Failed to start Lock Task: ${e.localizedMessage ?: "IllegalStateException"}"
-                } catch (e: SecurityException) {
-                    Log.e(TAG, "startLockTask() failed with SecurityException", e)
-                    cancelLockTaskTimers()
-                    isLockTaskActive = false
-                    lockTaskRemainingSeconds = 0
-                    lockTaskStatusMessage = "Lock Task denied: ${e.localizedMessage ?: "SecurityException"}"
-                }
+                enterLockTaskNow(
+                    isBootShield = false,
+                    durationMs = clampedDurationMs,
+                    path = "manual_test",
+                    requestStartElapsedMs = requestStartElapsedMs
+                )
             } finally {
                 isLockTaskStarting = false
             }
@@ -744,6 +881,15 @@ private fun FocusLockApp(
                     onToggleBootShield = { enabled ->
                         scope.launch {
                             WatchdogPreferences.setBootShieldEnabled(appContext, enabled)
+                            if (enabled) {
+                                withContext(Dispatchers.IO) {
+                                    val permitted = AppSuspensionManager.ensureLockTaskAllowlisted(appContext)
+                                    Log.i(
+                                        "FocusLock",
+                                        "BootShield toggle ON: pre-allowlist complete (permitted=$permitted, elapsedMs=${SystemClock.elapsedRealtime()})"
+                                    )
+                                }
+                            }
                         }
                     },
                     isLockTaskActive = isLockTaskActive,
@@ -1242,8 +1388,8 @@ private fun LocksTab(
         )
 
         LockControlRow(
-            title = "Boot Shield (10s on Boot)",
-            subtitle = "Runs the 10s Lock Task shield once after device unlock on boot (opt-in, Device Owner only).",
+            title = "Boot Shield (20s on Boot)",
+            subtitle = "Runs the 20s Lock Task shield once after device unlock on boot (opt-in, Device Owner only).",
             checked = bootShieldEnabled,
             enabled = isDeviceOwner || bootShieldEnabled,
             onToggle = onToggleBootShield

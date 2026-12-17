@@ -121,6 +121,8 @@ class AccessibilityWatchdogService : Service() {
 
         if (!WatchdogPreferences.isUserUnlocked(applicationContext)) {
             registerUserUnlockedReceiver()
+        } else {
+            BootReceiver.maybeLaunchBootShield(this, "SERVICE_START_UNLOCKED")
         }
     }
 
@@ -129,7 +131,7 @@ class AccessibilityWatchdogService : Service() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != Intent.ACTION_USER_UNLOCKED) return
-                handleUserUnlocked()
+                handleUserUnlocked(triggerSource = "ACTION_USER_UNLOCKED")
             }
         }
         userUnlockedReceiver = receiver
@@ -141,13 +143,14 @@ class AccessibilityWatchdogService : Service() {
         )
         // Eliminate race if the user unlocked right between the check and registerReceiver
         if (WatchdogPreferences.isUserUnlocked(applicationContext)) {
-            handleUserUnlocked()
+            handleUserUnlocked(triggerSource = "SERVICE_START_UNLOCKED")
         }
     }
 
-    private fun handleUserUnlocked() {
+    private fun handleUserUnlocked(triggerSource: String) {
         if (userUnlockedReceiver == null) return
         unregisterUserUnlockedReceiver()
+        BootReceiver.maybeLaunchBootShield(this, triggerSource)
         serviceScope.launch {
             WatchdogPreferences.migrateLegacyIfNeeded(applicationContext)
             enforceSignals.trySend(Unit)
