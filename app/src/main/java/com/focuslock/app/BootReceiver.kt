@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -20,6 +21,53 @@ class BootReceiver : BroadcastReceiver() {
         private const val TAG = "FocusLockBoot"
         private const val SHIELD_TAG = "FocusLock"
         private const val BOOT_WORK_TIMEOUT_MS = 7_000L
+
+        internal fun maybeLaunchBootShield(context: Context, triggerSource: String) {
+            val appContext = context.applicationContext
+            try {
+                if (!WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)) {
+                    Log.i(SHIELD_TAG, "BootShield [$triggerSource]: disabled; skipping launch")
+                    return
+                }
+                if (!WatchdogPreferences.isUserUnlocked(appContext)) {
+                    Log.w(SHIELD_TAG, "BootShield [$triggerSource]: user not unlocked yet; skipping")
+                    return
+                }
+                if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+                    Log.w(SHIELD_TAG, "BootShield [$triggerSource]: not Device Owner; skipping")
+                    return
+                }
+                val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
+                val lastShieldedBootCount = WatchdogPreferences.getLastShieldedBootCountDirectBoot(appContext)
+                if (currentBootCount == WatchdogPreferences.BOOT_COUNT_UNSET) {
+                    Log.w(SHIELD_TAG, "BootShield [$triggerSource]: BOOT_COUNT unavailable; skipping")
+                    return
+                }
+                if (currentBootCount == lastShieldedBootCount) {
+                    Log.i(
+                        SHIELD_TAG,
+                        "BootShield [$triggerSource]: already ran for bootCount=$currentBootCount; skipping"
+                    )
+                    return
+                }
+
+                val launchIntent = Intent(appContext, MainActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
+                    putExtra(MainActivity.EXTRA_BOOT_SHIELD_TRIGGER, true)
+                }
+                Log.i(
+                    SHIELD_TAG,
+                    "BootShield [$triggerSource]: launching MainActivity (bootCount=$currentBootCount, last=$lastShieldedBootCount, elapsedMs=${SystemClock.elapsedRealtime()})"
+                )
+                appContext.startActivity(launchIntent)
+            } catch (e: Exception) {
+                Log.e(SHIELD_TAG, "BootShield [$triggerSource]: failed to launch MainActivity", e)
+            }
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -39,38 +87,60 @@ class BootReceiver : BroadcastReceiver() {
         ) == PackageManager.PERMISSION_GRANTED
 
         val shouldEvaluateBootShield = action == Intent.ACTION_BOOT_COMPLETED
-        if (!hasPermission && !shouldEvaluateBootShield) return
+        val isLockedBoot = action == Intent.ACTION_LOCKED_BOOT_COMPLETED
+        if (!hasPermission && !shouldEvaluateBootShield && !isLockedBoot) return
 
         val pendingResult = goAsync()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope.launch {
             try {
                 withTimeout(BOOT_WORK_TIMEOUT_MS) {
+                    var shouldStartWatchdog = false
                     if (hasPermission) {
                         try {
                             if (
-                                action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
+                                !isLockedBoot &&
                                 WatchdogPreferences.isUserUnlocked(appContext)
                             ) {
                                 WatchdogPreferences.migrateLegacyIfNeeded(appContext)
                             }
                             val guarded = WatchdogPreferences.getGuardedServicesDirectBoot(appContext)
                             if (guarded.isNotEmpty()) {
-                                val serviceIntent = Intent(
-                                    appContext,
-                                    AccessibilityWatchdogService::class.java
-                                ).apply {
-                                    putExtra(AccessibilityWatchdogService.EXTRA_TRIGGER_ACTION, action)
-                                }
-                                ContextCompat.startForegroundService(appContext, serviceIntent)
+                                shouldStartWatchdog = true
                             }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Failed to prepare watchdog from $action", e)
+                        }
+                    }
+
+                    if (!shouldStartWatchdog && isLockedBoot) {
+                        val bootShieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)
+                        if (bootShieldEnabled) {
+                            shouldStartWatchdog = true
+                            Log.i(
+                                SHIELD_TAG,
+                                "BootReceiver [$action]: starting AccessibilityWatchdogService to arm ACTION_USER_UNLOCKED for Boot Shield"
+                            )
+                        }
+                    }
+
+                    if (shouldStartWatchdog) {
+                        try {
+                            val serviceIntent = Intent(
+                                appContext,
+                                AccessibilityWatchdogService::class.java
+                            ).apply {
+                                putExtra(AccessibilityWatchdogService.EXTRA_TRIGGER_ACTION, action)
+                            }
+                            ContextCompat.startForegroundService(appContext, serviceIntent)
                         } catch (e: Exception) {
                             Log.e(TAG, "Failed to start watchdog from $action", e)
                         }
                     }
 
+                    // Keep ACTION_BOOT_COMPLETED as fallback; never call startActivity on LOCKED_BOOT_COMPLETED or MY_PACKAGE_REPLACED
                     if (shouldEvaluateBootShield) {
-                        maybeLaunchBootShield(appContext)
+                        maybeLaunchBootShield(appContext, "ACTION_BOOT_COMPLETED")
                     }
                 }
             } catch (e: Exception) {
@@ -79,52 +149,6 @@ class BootReceiver : BroadcastReceiver() {
                 pendingResult.finish()
                 scope.cancel()
             }
-        }
-    }
-
-    private fun maybeLaunchBootShield(appContext: Context) {
-        try {
-            if (!WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)) {
-                Log.i(SHIELD_TAG, "BootReceiver: Boot Shield disabled; skipping launch")
-                return
-            }
-            if (!WatchdogPreferences.isUserUnlocked(appContext)) {
-                Log.w(SHIELD_TAG, "BootReceiver: user not unlocked yet; skipping Boot Shield")
-                return
-            }
-            if (!AppSuspensionManager.isDeviceOwner(appContext)) {
-                Log.w(SHIELD_TAG, "BootReceiver: not Device Owner; skipping Boot Shield")
-                return
-            }
-            val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
-            val lastShieldedBootCount = WatchdogPreferences.getLastShieldedBootCountDirectBoot(appContext)
-            if (currentBootCount == WatchdogPreferences.BOOT_COUNT_UNSET) {
-                Log.w(SHIELD_TAG, "BootReceiver: BOOT_COUNT unavailable; skipping Boot Shield")
-                return
-            }
-            if (currentBootCount == lastShieldedBootCount) {
-                Log.i(
-                    SHIELD_TAG,
-                    "BootReceiver: Boot Shield already ran for bootCount=$currentBootCount; skipping"
-                )
-                return
-            }
-
-            val launchIntent = Intent(appContext, MainActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                )
-                putExtra(MainActivity.EXTRA_BOOT_SHIELD_TRIGGER, true)
-            }
-            Log.i(
-                SHIELD_TAG,
-                "BootReceiver: launching MainActivity for Boot Shield (bootCount=$currentBootCount, last=$lastShieldedBootCount)"
-            )
-            appContext.startActivity(launchIntent)
-        } catch (e: Exception) {
-            Log.e(SHIELD_TAG, "BootReceiver: failed to launch Boot Shield", e)
         }
     }
 }
