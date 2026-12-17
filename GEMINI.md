@@ -1,0 +1,28 @@
+# FocusLock Engineering & Safety Rules
+
+## Target Environment
+- Device: Samsung Galaxy A14 (SM-A145F), Android 15 (One UI 7.0), Device Owner mode.
+- Language/UI: Kotlin + Jetpack Compose.
+
+## Scope & Anti-Hallucination Rules
+1. Make minimal, surgical edits only. Never refactor unrelated files, rename packages, or alter existing UI fonts/styling unless explicitly requested.
+2. Never edit `.github/workflows/`, Gradle signing configs, or `AndroidManifest.xml` components/permissions unless explicitly instructed.
+3. Never add new third-party dependencies to `build.gradle` / `build.gradle.kts` without explicit approval.
+4. Use only standard Android API <= 35 methods verified in this codebase; never invent Samsung-private APIs.
+5. Never commit or push directly to `main`. Always work on a new branch named `ai/<short-task-name>`.
+
+## Device Owner Hard Invariants (NEVER VIOLATE)
+1. **Lock Task / Boot Shield (`startLockTask`)**:
+   - Must verify `dpm.isLockTaskPermitted(packageName)` before entering Lock Task.
+   - Must include a hard failsafe timeout (<= 15 seconds) or guaranteed escape trigger that calls `stopLockTask()`.
+   - Must never trap the user in an infinite boot/lock loop if the app crashes or the screen unlocks.
+2. **App Freezing (`setApplicationHidden`)**:
+   - Must check a hard denylist before hiding any package.
+   - NEVER allow hiding: `android`, `com.android.systemui`, `com.android.settings`, `com.google.android.gms`, `com.android.vending`, `com.focuslock.app`, Samsung launcher/system UI (`com.sec.android.*`), the active IME keyboard, the active WebView provider, or any package required by `AccessibilityWatchdogService`.
+   - Every hide operation must be reversible via an explicit unhide method.
+
+## Required End-of-Task Report
+After editing, always output:
+1. Exact files modified (1-line reason each).
+2. Every `DevicePolicyManager`, `AccessibilityService`, or `BroadcastReceiver` call added or changed (or state "None").
+3. Exact manual test steps and the `adb logcat` tag to verify on the Galaxy A14.
