@@ -112,6 +112,19 @@ class MainActivity : ComponentActivity() {
         private const val BOOT_SHIELD_DURATION_MS = BOOT_SHIELD_SECONDS * 1_000L
         private const val LOCK_TASK_MAX_DURATION_MS = BOOT_SHIELD_DURATION_MS
         private const val LOCK_TASK_TICK_INTERVAL_MS = 250L
+
+        // In-process session state preserved across configuration changes (e.g., screen rotation)
+        private var sessionDeadlineElapsedMs: Long = 0L
+        private var sessionDurationMs: Long = 0L
+        private var sessionIsBootShield: Boolean = false
+        private var sessionPath: String? = null
+
+        private fun clearSavedLockTaskSession() {
+            sessionDeadlineElapsedMs = 0L
+            sessionDurationMs = 0L
+            sessionIsBootShield = false
+            sessionPath = null
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -189,6 +202,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+        reconcileActiveLockTaskSession(source = "onCreate")
         if (savedInstanceState == null) {
             handleBootShieldIntent(intent, source = "onCreate")
         } else {
@@ -207,21 +221,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (
-            isLockTaskActive &&
-            lockTaskDeadlineElapsedMs > 0L &&
-            SystemClock.elapsedRealtime() >= lockTaskDeadlineElapsedMs
-        ) {
-            val durationSeconds = activeLockTaskDurationSeconds
-            Log.i(
-                TAG,
-                "$activeLockTaskModeLabel deadline elapsed before resume (elapsedMs=${SystemClock.elapsedRealtime()}); exiting Lock Task"
-            )
-            exitLockTask(
-                reason = "deadline_elapsed_on_resume",
-                statusMessage = "Lock Task exited automatically after ${durationSeconds}s failsafe."
-            )
-        }
+        reconcileActiveLockTaskSession(source = "onResume")
         consumePendingBootShieldTrigger()
     }
 
@@ -236,11 +236,87 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         pendingBootShieldTrigger = false
         cancelLockTaskTimers()
-        if (isLockTaskActive || isInSystemLockTaskMode()) {
-            Log.i(TAG, "LockTask activity destroying; releasing Lock Task")
-            exitLockTask(reason = "activity_destroyed", statusMessage = null)
+        if (isChangingConfigurations) {
+            if (isLockTaskActive || sessionDeadlineElapsedMs > 0L || isInSystemLockTaskMode()) {
+                Log.i(TAG, "LockTask surviving configuration change (isChangingConfigurations=true)")
+            }
+        } else {
+            if (isLockTaskActive || isInSystemLockTaskMode()) {
+                Log.i(TAG, "LockTask activity destroying; releasing Lock Task")
+                exitLockTask(reason = "activity_destroyed", statusMessage = null)
+            } else {
+                clearSavedLockTaskSession()
+            }
         }
         super.onDestroy()
+    }
+
+    private fun reconcileActiveLockTaskSession(source: String) {
+        val inSystemLockTask = isInSystemLockTaskMode()
+        val savedDeadlineMs = sessionDeadlineElapsedMs
+
+        if (!inSystemLockTask) {
+            if (savedDeadlineMs > 0L || isLockTaskActive) {
+                cancelLockTaskTimers()
+                clearSavedLockTaskSession()
+                isLockTaskActive = false
+                lockTaskRemainingSeconds = 0
+            }
+            return
+        }
+
+        if (savedDeadlineMs <= 0L) {
+            return
+        }
+
+        val nowMs = SystemClock.elapsedRealtime()
+        val remainingMs = savedDeadlineMs - nowMs
+        val effectiveDurationMs = if (sessionDurationMs > 0L) {
+            sessionDurationMs.coerceIn(1_000L, LOCK_TASK_MAX_DURATION_MS)
+        } else {
+            LOCK_TASK_TEST_DURATION_MS
+        }
+        val durationSeconds = ((effectiveDurationMs + 999L) / 1_000L)
+            .toInt()
+            .coerceIn(1, BOOT_SHIELD_SECONDS)
+        val modeLabel = if (sessionIsBootShield) "BootShield" else "LockTask"
+
+        if (remainingMs <= 0L) {
+            val reason = if (isLockTaskActive) {
+                "deadline_elapsed_on_resume"
+            } else {
+                "failsafe_expired_after_recreate"
+            }
+            Log.i(
+                TAG,
+                "$modeLabel deadline expired ($source, reason=$reason, remainingMs=$remainingMs, elapsedMs=$nowMs); exiting Lock Task"
+            )
+            exitLockTask(
+                reason = reason,
+                statusMessage = "Lock Task exited automatically after ${durationSeconds}s failsafe."
+            )
+            return
+        }
+
+        if (!isLockTaskActive || lockTaskDeadlineElapsedMs != savedDeadlineMs) {
+            val remainingSeconds = ((remainingMs + 999L) / 1_000L)
+                .toInt()
+                .coerceIn(1, durationSeconds)
+            activeLockTaskDurationSeconds = durationSeconds
+            activeLockTaskModeLabel = modeLabel
+            isLockTaskActive = true
+            lockTaskRemainingSeconds = remainingSeconds
+            lockTaskStatusMessage = if (sessionIsBootShield) {
+                "Boot Shield active — auto-exiting in ${remainingSeconds}s."
+            } else {
+                "Lock Task active — auto-exiting in ${remainingSeconds}s."
+            }
+            scheduleLockTaskTimers(savedDeadlineMs, remainingMs)
+            Log.i(
+                TAG,
+                "LockTask restored after recreate (remainingMs=$remainingMs, durationMs=$effectiveDurationMs, path=$sessionPath, source=$source)"
+            )
+        }
     }
 
     private fun clearBootShieldExtra(targetIntent: Intent?) {
@@ -312,6 +388,11 @@ class MainActivity : ComponentActivity() {
         val nowMs = SystemClock.elapsedRealtime()
         val deadlineMs = nowMs + durationMs
 
+        sessionDeadlineElapsedMs = deadlineMs
+        sessionDurationMs = durationMs
+        sessionIsBootShield = isBootShield
+        sessionPath = path
+
         activeLockTaskDurationSeconds = durationSeconds
         activeLockTaskModeLabel = modeLabel
         isLockTaskActive = true
@@ -337,12 +418,14 @@ class MainActivity : ComponentActivity() {
         } catch (e: IllegalStateException) {
             Log.e(TAG, "startLockTask() failed with IllegalStateException (path=$path)", e)
             cancelLockTaskTimers()
+            clearSavedLockTaskSession()
             isLockTaskActive = false
             lockTaskRemainingSeconds = 0
             lockTaskStatusMessage = "Failed to start Lock Task: ${e.localizedMessage ?: "IllegalStateException"}"
         } catch (e: SecurityException) {
             Log.e(TAG, "startLockTask() failed with SecurityException (path=$path)", e)
             cancelLockTaskTimers()
+            clearSavedLockTaskSession()
             isLockTaskActive = false
             lockTaskRemainingSeconds = 0
             lockTaskStatusMessage = "Lock Task denied: ${e.localizedMessage ?: "SecurityException"}"
@@ -545,6 +628,7 @@ class MainActivity : ComponentActivity() {
 
     private fun exitLockTask(reason: String, statusMessage: String?) {
         cancelLockTaskTimers()
+        clearSavedLockTaskSession()
         val wasActive = isLockTaskActive
         val inSystemLockTask = isInSystemLockTaskMode()
         isLockTaskActive = false
