@@ -20,7 +20,7 @@ KOTLIN_DIR = APP_SRC / "main" / "java"
 ANDROID_35_JAR = pathlib.Path("/opt/android-sdk/platforms/android-35/android.jar")
 
 PERMANENTLY_PROTECTED = (
-    # "AndroidManifest.xml",
+    "AndroidManifest.xml",
     "DeviceOwnerReceiver.kt",
     "BootReceiver.kt",
     "AccessibilityWatchdogService.kt",
@@ -29,7 +29,7 @@ PERMANENTLY_PROTECTED = (
     "settings.gradle",
     "settings.gradle.kts",
     ".github/workflows/",
-    # "res/xml/",
+    "res/xml/",
 )
 
 REQUIRED_API35_SYMBOLS = {
