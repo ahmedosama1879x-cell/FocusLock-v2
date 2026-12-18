@@ -23,7 +23,7 @@ PERMANENTLY_PROTECTED = (
     "AndroidManifest.xml",
     "DeviceOwnerReceiver.kt",
     "BootReceiver.kt",
-    # "AccessibilityWatchdogService.kt",
+    "AccessibilityWatchdogService.kt",
     "build.gradle",
     "build.gradle.kts",
     "settings.gradle",
