@@ -31,3 +31,6 @@ After editing, always output:
 - **Verified Baseline (M4B Step 1)**: Manual 10-second Lock Task (auto-release at 10s, cross-tab manual exit, and screen-off >10s safe release on unlock) is verified working on Samsung Galaxy A14 (SM-A145F) running Android 15 / One UI 7.0.
 - **PC/ADB Mandatory Pre-Flight Rule**: Any build modifying `BootReceiver.kt` or boot-triggered Lock Task MUST NOT be tested phone-only. It requires a PC with live `adb devices` confirmed before APK installation, and `adb shell am force-stop com.focuslock.app` ready as the USB escape hatch.
 
+## Verification Tooling
+- A `PreToolUse` hook (`.agents/hooks.json` -> `scripts/protected_files_gate.py`) hard-blocks edits to protected files and `DISALLOW_FACTORY_RESET`.
+- Before committing, run `python3 scripts/focuslock_audit.py` (or `python3 scripts/focuslock_audit.py --allow-suspension-manager` ONLY if Patch 2 requires a helper in `AppSuspensionManager.kt`) instead of writing ad-hoc inline Python verification scripts. Fix all `FAIL` and `WARN` items before pushing.
