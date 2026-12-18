@@ -30,8 +30,13 @@ object WatchdogPreferences {
     private const val DE_KEY_BOOT_SHIELD_ENABLED = "boot_shield_enabled"
     private const val DE_KEY_LAST_SHIELDED_BOOT_COUNT = "last_shielded_boot_count"
     private const val DE_KEY_HIDDEN_PACKAGES = "hidden_packages"
+    private const val DE_KEY_TIME_TAMPER_LOCK_ENABLED = "time_tamper_lock_enabled"
+    private const val DE_KEY_PROFILE_BLOCK_ENABLED = "profile_block_enabled"
+    private const val DE_KEY_UNLOCK_COOLDOWN_MS = "unlock_cooldown_ms"
+    private const val DE_KEY_PENDING_COOLDOWNS_JSON = "pending_cooldowns_json"
 
     const val BOOT_COUNT_UNSET = -1
+    const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
 
     private val LEGACY_GUARDED_SERVICES_KEY = stringSetPreferencesKey("guarded_services")
 
@@ -40,6 +45,7 @@ object WatchdogPreferences {
     private val guardedStateFlow = MutableStateFlow<Set<String>>(emptySet())
     private val bootShieldEnabledStateFlow = MutableStateFlow(false)
     private val hiddenPackagesStateFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val unlockCooldownMsStateFlow = MutableStateFlow(DEFAULT_UNLOCK_COOLDOWN_MS)
 
     @Volatile
     private var loadedFromDisk = false
@@ -49,6 +55,9 @@ object WatchdogPreferences {
 
     @Volatile
     private var hiddenPackagesLoadedFromDisk = false
+
+    @Volatile
+    private var unlockCooldownLoadedFromDisk = false
 
     @Volatile
     private var cachedDeContext: Context? = null
@@ -338,6 +347,123 @@ object WatchdogPreferences {
                 hiddenPackagesLoadedFromDisk = true
             } else {
                 Log.e(SHIELD_TAG, "Failed to remove ${packagesToRemove.size} package(s) from hiddenPackages in DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isTimeTamperLockEnabledDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getBoolean(DE_KEY_TIME_TAMPER_LOCK_ENABLED, false)
+        }
+    }
+
+    fun setTimeTamperLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_TIME_TAMPER_LOCK_ENABLED, enabled)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist timeTamperLockEnabled=$enabled to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isProfileBlockEnabledDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getBoolean(DE_KEY_PROFILE_BLOCK_ENABLED, false)
+        }
+    }
+
+    fun setProfileBlockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_PROFILE_BLOCK_ENABLED, enabled)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist profileBlockEnabled=$enabled to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun getUnlockCooldownMsDirectBoot(context: Context): Long {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val value = dePrefs.getLong(DE_KEY_UNLOCK_COOLDOWN_MS, DEFAULT_UNLOCK_COOLDOWN_MS)
+                .coerceAtLeast(1_000L)
+            unlockCooldownMsStateFlow.value = value
+            unlockCooldownLoadedFromDisk = true
+            return value
+        }
+    }
+
+    fun unlockCooldownMsFlow(context: Context): Flow<Long> {
+        val appContext = context.applicationContext
+        return unlockCooldownMsStateFlow.onStart {
+            withContext(Dispatchers.IO) {
+                if (!unlockCooldownLoadedFromDisk) {
+                    getUnlockCooldownMsDirectBoot(appContext)
+                }
+            }
+        }
+    }
+
+    suspend fun setUnlockCooldownMs(context: Context, durationMs: Long) {
+        val safeDuration = durationMs.coerceAtLeast(1_000L)
+        val appContext = context.applicationContext
+        withContext(Dispatchers.IO) {
+            synchronized(prefsLock) {
+                val dePrefs = getDeviceProtectedContext(appContext)
+                    .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+                val committed = dePrefs.edit()
+                    .putLong(DE_KEY_UNLOCK_COOLDOWN_MS, safeDuration)
+                    .commit()
+                if (committed) {
+                    unlockCooldownMsStateFlow.value = safeDuration
+                    unlockCooldownLoadedFromDisk = true
+                    Log.i(SHIELD_TAG, "Cooldown duration preference updated: durationMs=$safeDuration")
+                } else {
+                    Log.e(SHIELD_TAG, "Failed to persist unlockCooldownMs=$safeDuration to DE storage")
+                }
+            }
+        }
+    }
+
+    fun getPendingCooldownsJsonDirectBoot(context: Context): String {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getString(DE_KEY_PENDING_COOLDOWNS_JSON, "{}") ?: "{}"
+        }
+    }
+
+    fun setPendingCooldownsJsonDirectBoot(context: Context, json: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_PENDING_COOLDOWNS_JSON, json)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist pending cooldowns JSON to DE storage")
             }
             return committed
         }
