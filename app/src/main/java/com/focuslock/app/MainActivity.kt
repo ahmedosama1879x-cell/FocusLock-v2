@@ -2194,17 +2194,17 @@ private fun FocusLockApp(
                                 } else {
                                     // Unsuspending ALWAYS goes through per-app cooldown & browser_lock guard
                                     val (errMsg, pendingNow, remNow, armedNow) = withContext(Dispatchers.IO) {
+                                        data class CooldownStartOut(
+                                            val err: String?,
+                                            val pending: Map<String, PendingCooldown>,
+                                            val rem: Map<String, Long>,
+                                            val armed: Map<String, Long>
+                                        )
                                         if (BrowserDnsPolicyManager.isManagedSecondaryBrowserWhileArmed(
                                                 appContext,
                                                 appItem.packageName
                                             )
                                         ) {
-                                            data class CooldownStartOut(
-                                                val err: String?,
-                                                val pending: Map<String, PendingCooldown>,
-                                                val rem: Map<String, Long>,
-                                                val armed: Map<String, Long>
-                                            )
                                             val p = CooldownManager.getAllPendingCooldowns(appContext)
                                             CooldownStartOut(
                                                 "Cannot unsuspend ${appItem.label} while Chrome-Only Browser Lock is armed.",
@@ -2226,12 +2226,6 @@ private fun FocusLockApp(
                                                 fallbackDurationMs = CooldownManager.DURATION_30S_MS
                                             )
                                             val p = CooldownManager.getAllPendingCooldowns(appContext)
-                                            data class CooldownStartOut(
-                                                val err: String?,
-                                                val pending: Map<String, PendingCooldown>,
-                                                val rem: Map<String, Long>,
-                                                val armed: Map<String, Long>
-                                            )
                                             CooldownStartOut(
                                                 null,
                                                 p,
