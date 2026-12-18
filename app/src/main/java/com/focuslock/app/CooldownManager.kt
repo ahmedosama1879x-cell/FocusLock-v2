@@ -24,12 +24,18 @@ object CooldownManager {
     const val LOCK_KEY_USER_CONTROL = "user_control_lock"
     const val LOCK_KEY_BOOT_SHIELD_EXIT = "boot_shield_exit_lock"
     const val LOCK_KEY_ADB = "adb_lock"
+    const val LOCK_KEY_SAFE_BOOT = "safe_boot_lock"
     const val LOCK_KEY_PROFILE = "profile_lock"
 
     const val TEST_DURATION_MS = 30_000L
     const val TWELVE_HOURS_MS = 12L * 60L * 60L * 1_000L
     const val TWENTY_FOUR_HOURS_MS = 24L * 60L * 60L * 1_000L
     const val MINIMUM_HIGH_SECURITY_DURATION_MS = TWELVE_HOURS_MS
+
+    val HIGH_SECURITY_LOCK_KEYS: Set<String> = setOf(
+        LOCK_KEY_ADB,
+        LOCK_KEY_SAFE_BOOT
+    )
 
     private const val FIELD_BOOT_COUNT = "bootCount"
     private const val FIELD_TARGET_ELAPSED_MS = "targetElapsedMs"
@@ -40,13 +46,26 @@ object CooldownManager {
     private val cooldownLock = Any()
     private val loggedRebootFallbacks = HashSet<String>()
 
+    fun minimumDurationForLockKey(lockKey: String): Long {
+        return if (HIGH_SECURITY_LOCK_KEYS.contains(lockKey)) {
+            MINIMUM_HIGH_SECURITY_DURATION_MS
+        } else {
+            0L
+        }
+    }
+
+    fun resolveLockDurationMs(lockKey: String, selectedDurationMs: Long): Long {
+        val safeSelectedMs = selectedDurationMs.coerceAtLeast(1_000L)
+        return maxOf(safeSelectedMs, minimumDurationForLockKey(lockKey))
+    }
+
     fun recordArmedDuration(
         context: Context,
         lockKey: String,
         durationMs: Long
     ): Boolean {
         val appContext = context.applicationContext
-        val safeDurationMs = durationMs.coerceAtLeast(1_000L)
+        val safeDurationMs = resolveLockDurationMs(lockKey, durationMs)
         synchronized(cooldownLock) {
             val all = readArmedDurationsLocked(appContext).toMutableMap()
             all[lockKey] = safeDurationMs
@@ -65,11 +84,11 @@ object CooldownManager {
         fallbackMs: Long
     ): Long {
         val appContext = context.applicationContext
-        val safeFallbackMs = fallbackMs.coerceAtLeast(1_000L)
+        val safeFallbackMs = resolveLockDurationMs(lockKey, fallbackMs)
         synchronized(cooldownLock) {
             val recorded = readArmedDurationsLocked(appContext)[lockKey]
             return if (recorded != null && recorded > 0L) {
-                recorded
+                resolveLockDurationMs(lockKey, recorded)
             } else {
                 safeFallbackMs
             }
@@ -100,12 +119,13 @@ object CooldownManager {
         fallbackDurationMs: Long,
         minDurationMs: Long = 0L
     ): PendingCooldown {
+        val enforcedMinMs = maxOf(minDurationMs.coerceAtLeast(0L), minimumDurationForLockKey(lockKey))
         val resolvedDurationMs = getArmedDurationMs(context, lockKey, fallbackDurationMs)
         return startUnlockCooldown(
             context = context,
             lockKey = lockKey,
             durationMs = resolvedDurationMs,
-            minDurationMs = minDurationMs
+            minDurationMs = enforcedMinMs
         )
     }
 
@@ -116,7 +136,8 @@ object CooldownManager {
         minDurationMs: Long = 0L
     ): PendingCooldown {
         val appContext = context.applicationContext
-        val safeDurationMs = maxOf(durationMs.coerceAtLeast(1_000L), minDurationMs.coerceAtLeast(0L))
+        val enforcedMinMs = maxOf(minDurationMs.coerceAtLeast(0L), minimumDurationForLockKey(lockKey))
+        val safeDurationMs = maxOf(durationMs.coerceAtLeast(1_000L), enforcedMinMs)
         synchronized(cooldownLock) {
             val all = readAllLocked(appContext).toMutableMap()
             val existing = all[lockKey]
@@ -147,7 +168,7 @@ object CooldownManager {
             loggedRebootFallbacks.remove(lockKey)
             Log.i(
                 TAG,
-                "Cooldown [$lockKey]: started (durationMs=$safeDurationMs, minDurationMs=$minDurationMs, bootCount=$currentBootCount, targetElapsedMs=${record.targetElapsedMs}, targetWallMs=${record.targetWallMs})"
+                "Cooldown [$lockKey]: started (durationMs=$safeDurationMs, enforcedMinMs=$enforcedMinMs, bootCount=$currentBootCount, targetElapsedMs=${record.targetElapsedMs}, targetWallMs=${record.targetWallMs})"
             )
             return record
         }

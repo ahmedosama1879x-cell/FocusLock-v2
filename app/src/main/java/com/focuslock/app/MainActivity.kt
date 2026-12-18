@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -46,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -746,6 +748,7 @@ private fun FocusLockApp(
     var cooldownRemainingByKey by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var armedDurations by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var isPolicyBusy by remember { mutableStateOf(false) }
+    var showAdbLockConfirmDialog by remember { mutableStateOf(false) }
     var isUnhidingAll by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -769,6 +772,10 @@ private fun FocusLockApp(
         systemPolicyStatus.dateTimeRestricted ||
             systemPolicyStatus.focusLockUserControlDisabled ||
             hideBootShieldExitButton ||
+            systemPolicyStatus.adbOwnRestricted ||
+            systemPolicyStatus.adbRestricted ||
+            systemPolicyStatus.safeBootOwnRestricted ||
+            systemPolicyStatus.safeBootRestricted ||
             pendingCooldowns.isNotEmpty()
 
     val notificationLauncher = rememberLauncherForActivityResult(
@@ -1240,6 +1247,85 @@ private fun FocusLockApp(
                             isPolicyBusy = false
                         }
                     },
+                    onToggleSafeBootLock = { shouldEnable ->
+                        if (isPolicyBusy) return@LocksTab
+                        errorMessage = null
+                        isPolicyBusy = true
+                        scope.launch {
+                            if (shouldEnable) {
+                                val resolvedDurationMs = CooldownManager.resolveLockDurationMs(
+                                    CooldownManager.LOCK_KEY_SAFE_BOOT,
+                                    selectedCooldownMs
+                                )
+                                val result = withContext(Dispatchers.IO) {
+                                    CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_SAFE_BOOT)
+                                    val enableResult = SystemPolicyManager.setSafeBootLock(appContext, true)
+                                    if (enableResult.status.safeBootOwnRestricted || enableResult.status.safeBootRestricted) {
+                                        CooldownManager.recordArmedDuration(
+                                            appContext,
+                                            CooldownManager.LOCK_KEY_SAFE_BOOT,
+                                            resolvedDurationMs
+                                        )
+                                    }
+                                    enableResult
+                                }
+                                systemPolicyStatus = result.status
+                                refreshCooldownSnapshot()
+                                if (!result.success) {
+                                    isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                    errorMessage = result.errorMessage ?: "Failed to enable Safe Mode Lock"
+                                }
+                            } else {
+                                val statusNow = withContext(Dispatchers.IO) {
+                                    val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
+                                    if (status.safeBootOwnRestricted || status.safeBootRestricted) {
+                                        CooldownManager.startSnapshottedUnlockCooldown(
+                                            appContext,
+                                            CooldownManager.LOCK_KEY_SAFE_BOOT,
+                                            fallbackDurationMs = selectedCooldownMs,
+                                            minDurationMs = CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS
+                                        )
+                                    } else {
+                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_SAFE_BOOT)
+                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_SAFE_BOOT)
+                                    }
+                                    status
+                                }
+                                systemPolicyStatus = statusNow
+                                refreshCooldownSnapshot()
+                            }
+                            isPolicyBusy = false
+                        }
+                    },
+                    onToggleAdbLock = { shouldEnable ->
+                        if (isPolicyBusy) return@LocksTab
+                        errorMessage = null
+                        if (shouldEnable) {
+                            showAdbLockConfirmDialog = true
+                        } else {
+                            isPolicyBusy = true
+                            scope.launch {
+                                val statusNow = withContext(Dispatchers.IO) {
+                                    val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
+                                    if (status.adbOwnRestricted || status.adbRestricted) {
+                                        CooldownManager.startSnapshottedUnlockCooldown(
+                                            appContext,
+                                            CooldownManager.LOCK_KEY_ADB,
+                                            fallbackDurationMs = selectedCooldownMs,
+                                            minDurationMs = CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS
+                                        )
+                                    } else {
+                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_ADB)
+                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_ADB)
+                                    }
+                                    status
+                                }
+                                systemPolicyStatus = statusNow
+                                refreshCooldownSnapshot()
+                                isPolicyBusy = false
+                            }
+                        }
+                    },
                     onCancelCooldown = { lockKey ->
                         if (isPolicyBusy) return@LocksTab
                         errorMessage = null
@@ -1326,6 +1412,40 @@ private fun FocusLockApp(
                                         errorMessage = "Failed to restore Boot Shield exit button"
                                     }
                                 }
+
+                                CooldownManager.LOCK_KEY_SAFE_BOOT -> {
+                                    val result = withContext(Dispatchers.IO) {
+                                        val unlockResult = SystemPolicyManager.setSafeBootLock(appContext, false)
+                                        if (!unlockResult.status.safeBootOwnRestricted) {
+                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
+                                            CooldownManager.clearArmedDuration(appContext, lockKey)
+                                        }
+                                        unlockResult
+                                    }
+                                    systemPolicyStatus = result.status
+                                    refreshCooldownSnapshot()
+                                    if (!result.success) {
+                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                        errorMessage = result.errorMessage ?: "Failed to unlock Safe Mode Lock"
+                                    }
+                                }
+
+                                CooldownManager.LOCK_KEY_ADB -> {
+                                    val result = withContext(Dispatchers.IO) {
+                                        val unlockResult = SystemPolicyManager.setAdbLock(appContext, false)
+                                        if (!unlockResult.status.adbOwnRestricted) {
+                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
+                                            CooldownManager.clearArmedDuration(appContext, lockKey)
+                                        }
+                                        unlockResult
+                                    }
+                                    systemPolicyStatus = result.status
+                                    refreshCooldownSnapshot()
+                                    if (!result.success) {
+                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                        errorMessage = result.errorMessage ?: "Failed to unlock ADB Debugging Lock"
+                                    }
+                                }
                             }
                             isPolicyBusy = false
                         }
@@ -1407,6 +1527,82 @@ private fun FocusLockApp(
                 )
             }
         }
+    }
+
+    if (showAdbLockConfirmDialog) {
+        val resolvedAdbMs = CooldownManager.resolveLockDurationMs(
+            CooldownManager.LOCK_KEY_ADB,
+            selectedCooldownMs
+        )
+        val resolvedAdbLabel = CooldownManager.formatDurationShort(resolvedAdbMs)
+        AlertDialog(
+            onDismissRequest = {
+                if (!isPolicyBusy) {
+                    showAdbLockConfirmDialog = false
+                }
+            },
+            containerColor = BgSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = {
+                Text(
+                    text = "Lock ADB Debugging ($resolvedAdbLabel)?",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "USB and Wireless ADB will cut off immediately.\n\n" +
+                        "Unlocking requires waiting out the full $resolvedAdbLabel cooldown (minimum 12h enforced). " +
+                        "While locked, future APK updates require local on-device install or waiting out the cooldown.",
+                    fontSize = 13.sp
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showAdbLockConfirmDialog = false },
+                    enabled = !isPolicyBusy
+                ) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (isPolicyBusy) return@Button
+                        showAdbLockConfirmDialog = false
+                        errorMessage = null
+                        isPolicyBusy = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_ADB)
+                                val enableResult = SystemPolicyManager.setAdbLock(appContext, true)
+                                if (enableResult.status.adbOwnRestricted || enableResult.status.adbRestricted) {
+                                    CooldownManager.recordArmedDuration(
+                                        appContext,
+                                        CooldownManager.LOCK_KEY_ADB,
+                                        resolvedAdbMs
+                                    )
+                                }
+                                enableResult
+                            }
+                            systemPolicyStatus = result.status
+                            refreshCooldownSnapshot()
+                            if (!result.success) {
+                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                errorMessage = result.errorMessage ?: "Failed to enable ADB Debugging Lock"
+                            }
+                            isPolicyBusy = false
+                        }
+                    },
+                    enabled = !isPolicyBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+                ) {
+                    Text("Lock ADB ($resolvedAdbLabel)")
+                }
+            }
+        )
     }
 }
 
@@ -1910,6 +2106,8 @@ private fun LocksTab(
     onToggleTimeTamperLock: (Boolean) -> Unit,
     onToggleUserControlLock: (Boolean) -> Unit,
     onToggleHideBootShieldExit: (Boolean) -> Unit,
+    onToggleSafeBootLock: (Boolean) -> Unit,
+    onToggleAdbLock: (Boolean) -> Unit,
     onCancelCooldown: (String) -> Unit,
     onConfirmCooldownUnlock: (String) -> Unit,
     onToggleProfileBlock: (Boolean) -> Unit,
@@ -1998,6 +2196,8 @@ private fun LocksTab(
             onToggleTimeTamperLock = onToggleTimeTamperLock,
             onToggleUserControlLock = onToggleUserControlLock,
             onToggleHideBootShieldExit = onToggleHideBootShieldExit,
+            onToggleSafeBootLock = onToggleSafeBootLock,
+            onToggleAdbLock = onToggleAdbLock,
             onCancelCooldown = onCancelCooldown,
             onConfirmCooldownUnlock = onConfirmCooldownUnlock,
             onToggleProfileBlock = onToggleProfileBlock
@@ -2020,15 +2220,18 @@ private fun SystemHardeningSection(
     onToggleTimeTamperLock: (Boolean) -> Unit,
     onToggleUserControlLock: (Boolean) -> Unit,
     onToggleHideBootShieldExit: (Boolean) -> Unit,
+    onToggleSafeBootLock: (Boolean) -> Unit,
+    onToggleAdbLock: (Boolean) -> Unit,
     onCancelCooldown: (String) -> Unit,
     onConfirmCooldownUnlock: (String) -> Unit,
     onToggleProfileBlock: (Boolean) -> Unit
 ) {
     val profileBlockActive = policyStatus.addUserRestricted &&
-        (!policyStatus.isApi35OrHigher || policyStatus.addPrivateProfileRestricted)
+        (!policyStatus.isApi35OrHigher || policyStatus.privateProfileOwnRestricted)
     val privateSpaceLabel = when {
         !policyStatus.isApi35OrHigher -> "N/A (< API 35)"
-        policyStatus.addPrivateProfileRestricted -> "BLOCKED (API 35)"
+        policyStatus.privateProfileOwnRestricted -> "BLOCKED (API 35)"
+        policyStatus.addPrivateProfileRestricted -> "OS-blocked (FocusLock: OPEN)"
         else -> "OPEN (API 35)"
     }
     val userControlLabel = when {
@@ -2036,13 +2239,20 @@ private fun SystemHardeningSection(
         policyStatus.focusLockUserControlDisabled -> "LOCKED"
         else -> "OPEN"
     }
+    val safeBootLocked = policyStatus.safeBootOwnRestricted || policyStatus.safeBootRestricted
+    val adbLocked = policyStatus.adbOwnRestricted || policyStatus.adbRestricted
 
     val timeLockCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_TIME_TAMPER]
     val userControlCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_USER_CONTROL]
     val bootShieldExitCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT]
+    val safeBootCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_SAFE_BOOT]
+    val adbCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_ADB]
 
     fun armedBadgeText(lockKey: String): String {
-        val ms = armedDurations[lockKey] ?: selectedCooldownMs
+        val ms = CooldownManager.resolveLockDurationMs(
+            lockKey = lockKey,
+            selectedDurationMs = armedDurations[lockKey] ?: selectedCooldownMs
+        )
         return "Locked with ${CooldownManager.formatDurationShort(ms)}"
     }
 
@@ -2093,6 +2303,16 @@ private fun SystemHardeningSection(
                 valueColor = if (hideBootShieldExitButton) AccentAmber else TextMuted
             )
             PolicyStatusLine(
+                label = "Safe Mode Lock",
+                value = if (safeBootLocked) "LOCKED" else "OPEN",
+                valueColor = if (safeBootLocked) AccentRed else TextMuted
+            )
+            PolicyStatusLine(
+                label = "ADB Debugging Lock",
+                value = if (adbLocked) "LOCKED" else "OPEN",
+                valueColor = if (adbLocked) AccentRed else TextMuted
+            )
+            PolicyStatusLine(
                 label = "Add User Block",
                 value = if (policyStatus.addUserRestricted) "BLOCKED" else "OPEN",
                 valueColor = if (policyStatus.addUserRestricted) AccentRed else TextMuted
@@ -2102,7 +2322,8 @@ private fun SystemHardeningSection(
                 value = privateSpaceLabel,
                 valueColor = when {
                     !policyStatus.isApi35OrHigher -> TextMuted
-                    policyStatus.addPrivateProfileRestricted -> AccentRed
+                    policyStatus.privateProfileOwnRestricted -> AccentRed
+                    policyStatus.addPrivateProfileRestricted -> AccentAmber
                     else -> TextMuted
                 }
             )
@@ -2156,6 +2377,12 @@ private fun SystemHardeningSection(
                 },
                 color = if (isDurationSelectorLocked) AccentAmber else TextSecondary,
                 fontSize = 11.sp
+            )
+            Text(
+                text = "ADB & Safe Mode always enforce min 12h",
+                color = TextMuted,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
             )
         }
 
@@ -2225,6 +2452,52 @@ private fun SystemHardeningSection(
                 canCancel = !isPolicyBusy,
                 onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) },
                 onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) }
+            )
+        }
+
+        LockControlRow(
+            title = "Safe Mode Lock",
+            subtitle = if (safeBootLocked) {
+                "${armedBadgeText(CooldownManager.LOCK_KEY_SAFE_BOOT)} · Status: LOCKED · min 12h enforced · Blocks Safe Mode boot (DISALLOW_SAFE_BOOT)."
+            } else {
+                "Status: OPEN · min 12h enforced · Blocks booting into Safe Mode (DISALLOW_SAFE_BOOT)."
+            },
+            checked = safeBootLocked,
+            enabled = isDeviceOwner && !isPolicyBusy && safeBootCooldown == null,
+            onToggle = onToggleSafeBootLock
+        )
+
+        if (safeBootCooldown != null) {
+            CooldownActionCard(
+                labelPrefix = "SAFE MODE LOCK",
+                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_SAFE_BOOT] ?: 0L,
+                canConfirm = isDeviceOwner && !isPolicyBusy,
+                canCancel = !isPolicyBusy,
+                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_SAFE_BOOT) },
+                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_SAFE_BOOT) }
+            )
+        }
+
+        LockControlRow(
+            title = "ADB Debugging Lock",
+            subtitle = if (adbLocked) {
+                "${armedBadgeText(CooldownManager.LOCK_KEY_ADB)} · Status: LOCKED · min 12h enforced · Blocks USB & Wireless ADB (DISALLOW_DEBUGGING_FEATURES)."
+            } else {
+                "Status: OPEN · min 12h enforced · Blocks USB & Wireless ADB (DISALLOW_DEBUGGING_FEATURES)."
+            },
+            checked = adbLocked,
+            enabled = isDeviceOwner && !isPolicyBusy && adbCooldown == null,
+            onToggle = onToggleAdbLock
+        )
+
+        if (adbCooldown != null) {
+            CooldownActionCard(
+                labelPrefix = "ADB DEBUGGING LOCK",
+                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_ADB] ?: 0L,
+                canConfirm = isDeviceOwner && !isPolicyBusy,
+                canCancel = !isPolicyBusy,
+                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_ADB) },
+                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_ADB) }
             )
         }
 

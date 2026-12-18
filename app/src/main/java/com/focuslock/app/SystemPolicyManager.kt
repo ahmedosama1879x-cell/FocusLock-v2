@@ -14,10 +14,15 @@ data class SystemPolicyStatus(
     val dateTimeRestricted: Boolean = false,
     val addUserRestricted: Boolean = false,
     val addPrivateProfileRestricted: Boolean = false,
+    val privateProfileOwnRestricted: Boolean = false,
     val isApi35OrHigher: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM,
     val userControlSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
     val focusLockUserControlDisabled: Boolean = false,
-    val userControlDisabledPackages: List<String> = emptyList()
+    val userControlDisabledPackages: List<String> = emptyList(),
+    val adbRestricted: Boolean = false,
+    val safeBootRestricted: Boolean = false,
+    val adbOwnRestricted: Boolean = false,
+    val safeBootOwnRestricted: Boolean = false
 )
 
 @Immutable
@@ -40,6 +45,12 @@ object SystemPolicyManager {
         val isApi30 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         val isApi35 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
 
+        val ownRestrictions = if (isOwner && dpm != null && admin != null) {
+            runCatching { dpm.getUserRestrictions(admin) }.getOrNull()
+        } else {
+            null
+        }
+
         val dateTimeRestricted = runCatching {
             um?.hasUserRestriction(UserManager.DISALLOW_CONFIG_DATE_TIME) == true
         }.getOrDefault(false)
@@ -55,6 +66,26 @@ object SystemPolicyManager {
         } else {
             false
         }
+
+        val privateProfileOwnRestricted = if (isApi35) {
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_ADD_PRIVATE_PROFILE, false) == true
+        } else {
+            false
+        }
+
+        val adbRestricted = runCatching {
+            um?.hasUserRestriction(UserManager.DISALLOW_DEBUGGING_FEATURES) == true
+        }.getOrDefault(false)
+
+        val safeBootRestricted = runCatching {
+            um?.hasUserRestriction(UserManager.DISALLOW_SAFE_BOOT) == true
+        }.getOrDefault(false)
+
+        val adbOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_DEBUGGING_FEATURES, false) == true
+
+        val safeBootOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_SAFE_BOOT, false) == true
 
         val autoTimeEnabled = if (isApi30 && isOwner && dpm != null && admin != null) {
             runCatching { dpm.getAutoTimeEnabled(admin) }.getOrDefault(false)
@@ -84,10 +115,15 @@ object SystemPolicyManager {
             dateTimeRestricted = dateTimeRestricted,
             addUserRestricted = addUserRestricted,
             addPrivateProfileRestricted = addPrivateProfileRestricted,
+            privateProfileOwnRestricted = privateProfileOwnRestricted,
             isApi35OrHigher = isApi35,
             userControlSupported = isApi30,
             focusLockUserControlDisabled = focusLockUserControlDisabled,
-            userControlDisabledPackages = userControlDisabledPackages
+            userControlDisabledPackages = userControlDisabledPackages,
+            adbRestricted = adbRestricted,
+            safeBootRestricted = safeBootRestricted,
+            adbOwnRestricted = adbOwnRestricted,
+            safeBootOwnRestricted = safeBootOwnRestricted
         )
     }
 
@@ -227,8 +263,15 @@ object SystemPolicyManager {
 
         val verified = getSystemPolicyStatus(appContext)
         val addUserMatches = verified.addUserRestricted == enabled
-        val privateProfileMatches =
-            !verified.isApi35OrHigher || verified.addPrivateProfileRestricted == enabled
+        // On Android 15 Device Owner devices, the OS may keep effective DISALLOW_ADD_PRIVATE_PROFILE true
+        // even after FocusLock clears its own restriction; check FocusLock's own admin bundle on clear.
+        val privateProfileMatches = if (!verified.isApi35OrHigher) {
+            true
+        } else if (enabled) {
+            verified.privateProfileOwnRestricted && verified.addPrivateProfileRestricted
+        } else {
+            !verified.privateProfileOwnRestricted
+        }
 
         if (!addUserMatches) {
             errors.add(
@@ -237,7 +280,9 @@ object SystemPolicyManager {
         }
         if (!privateProfileMatches) {
             errors.add(
-                "Verification mismatch: expected addPrivateProfileRestricted=$enabled, actual=${verified.addPrivateProfileRestricted}"
+                "Verification mismatch: expected privateProfileOwnRestricted=$enabled, " +
+                    "actualOwn=${verified.privateProfileOwnRestricted}, " +
+                    "actualEffective=${verified.addPrivateProfileRestricted}"
             )
         }
 
@@ -249,6 +294,7 @@ object SystemPolicyManager {
         Log.i(
             TAG,
             "setProfileCreationBlocked(enabled=$enabled): addUserRestricted=${verified.addUserRestricted}, " +
+                "privateProfileOwnRestricted=${verified.privateProfileOwnRestricted}, " +
                 "addPrivateProfileRestricted=${verified.addPrivateProfileRestricted}, " +
                 "isApi35OrHigher=${verified.isApi35OrHigher}, error=${errorSummary ?: "none"}"
         )
@@ -329,6 +375,132 @@ object SystemPolicyManager {
 
         return SystemPolicyResult(
             success = matchesExpected && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun setAdbLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.e(TAG, "setAdbLock($enabled): DevicePolicyManager unavailable")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        }
+
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.w(TAG, "setAdbLock($enabled): FocusLock is not Device Owner")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val errors = ArrayList<String>()
+
+        try {
+            if (enabled) {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_DEBUGGING_FEATURES)
+            } else {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_DEBUGGING_FEATURES)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "setAdbLock($enabled): DISALLOW_DEBUGGING_FEATURES update failed", e)
+            errors.add("DISALLOW_DEBUGGING_FEATURES: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val ownMatches = verified.adbOwnRestricted == enabled
+        val effectiveMatches = verified.adbRestricted == enabled
+        if (ownMatches && effectiveMatches) {
+            WatchdogPreferences.setAdbLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            errors.add(
+                "Verification mismatch: expected DISALLOW_DEBUGGING_FEATURES=$enabled, " +
+                    "own=${verified.adbOwnRestricted}, effective=${verified.adbRestricted}"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setAdbLock(enabled=$enabled): adbOwnRestricted=${verified.adbOwnRestricted}, " +
+                "adbRestricted=${verified.adbRestricted}, error=${errorSummary ?: "none"}"
+        )
+
+        return SystemPolicyResult(
+            success = ownMatches && effectiveMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun setSafeBootLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.e(TAG, "setSafeBootLock($enabled): DevicePolicyManager unavailable")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        }
+
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.w(TAG, "setSafeBootLock($enabled): FocusLock is not Device Owner")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val errors = ArrayList<String>()
+
+        try {
+            if (enabled) {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
+            } else {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "setSafeBootLock($enabled): DISALLOW_SAFE_BOOT update failed", e)
+            errors.add("DISALLOW_SAFE_BOOT: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val ownMatches = verified.safeBootOwnRestricted == enabled
+        val effectiveMatches = verified.safeBootRestricted == enabled
+        if (ownMatches && effectiveMatches) {
+            WatchdogPreferences.setSafeBootLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            errors.add(
+                "Verification mismatch: expected DISALLOW_SAFE_BOOT=$enabled, " +
+                    "own=${verified.safeBootOwnRestricted}, effective=${verified.safeBootRestricted}"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setSafeBootLock(enabled=$enabled): safeBootOwnRestricted=${verified.safeBootOwnRestricted}, " +
+                "safeBootRestricted=${verified.safeBootRestricted}, error=${errorSummary ?: "none"}"
+        )
+
+        return SystemPolicyResult(
+            success = ownMatches && effectiveMatches && errors.isEmpty(),
             status = verified,
             errorMessage = errorSummary
         )
