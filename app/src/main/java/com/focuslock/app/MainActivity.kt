@@ -55,7 +55,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -138,6 +137,7 @@ class MainActivity : ComponentActivity() {
     private var pendingBootShieldTrigger = false
 
     private var isLockTaskActive by mutableStateOf(false)
+    private var isLockTaskBootShield by mutableStateOf(false)
     private var isLockTaskStarting by mutableStateOf(false)
     private var lockTaskRemainingSeconds by mutableIntStateOf(0)
     private var lockTaskStatusMessage by mutableStateOf<String?>(null)
@@ -193,6 +193,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 FocusLockApp(
                     isLockTaskActive = isLockTaskActive,
+                    isLockTaskBootShield = isLockTaskBootShield,
                     isLockTaskStarting = isLockTaskStarting,
                     lockTaskRemainingSeconds = lockTaskRemainingSeconds,
                     lockTaskStatusMessage = lockTaskStatusMessage,
@@ -264,6 +265,7 @@ class MainActivity : ComponentActivity() {
                 cancelLockTaskTimers()
                 clearSavedLockTaskSession()
                 isLockTaskActive = false
+                isLockTaskBootShield = false
                 lockTaskRemainingSeconds = 0
             }
             return
@@ -309,6 +311,7 @@ class MainActivity : ComponentActivity() {
             activeLockTaskDurationSeconds = durationSeconds
             activeLockTaskModeLabel = modeLabel
             isLockTaskActive = true
+            isLockTaskBootShield = sessionIsBootShield
             lockTaskRemainingSeconds = remainingSeconds
             lockTaskStatusMessage = if (sessionIsBootShield) {
                 "Boot Shield active — auto-exiting in ${remainingSeconds}s."
@@ -400,6 +403,7 @@ class MainActivity : ComponentActivity() {
         activeLockTaskDurationSeconds = durationSeconds
         activeLockTaskModeLabel = modeLabel
         isLockTaskActive = true
+        isLockTaskBootShield = isBootShield
         lockTaskRemainingSeconds = durationSeconds
         lockTaskStatusMessage = if (isBootShield) {
             "Boot Shield active — auto-exiting in ${durationSeconds}s."
@@ -424,6 +428,7 @@ class MainActivity : ComponentActivity() {
             cancelLockTaskTimers()
             clearSavedLockTaskSession()
             isLockTaskActive = false
+            isLockTaskBootShield = false
             lockTaskRemainingSeconds = 0
             lockTaskStatusMessage = "Failed to start Lock Task: ${e.localizedMessage ?: "IllegalStateException"}"
         } catch (e: SecurityException) {
@@ -431,6 +436,7 @@ class MainActivity : ComponentActivity() {
             cancelLockTaskTimers()
             clearSavedLockTaskSession()
             isLockTaskActive = false
+            isLockTaskBootShield = false
             lockTaskRemainingSeconds = 0
             lockTaskStatusMessage = "Lock Task denied: ${e.localizedMessage ?: "SecurityException"}"
         }
@@ -636,6 +642,7 @@ class MainActivity : ComponentActivity() {
         val wasActive = isLockTaskActive
         val inSystemLockTask = isInSystemLockTaskMode()
         isLockTaskActive = false
+        isLockTaskBootShield = false
         lockTaskRemainingSeconds = 0
 
         if (!wasActive && !inSystemLockTask) {
@@ -686,6 +693,7 @@ private fun loadInstalledAccessibilityServices(context: Context): List<Installed
 @Composable
 private fun FocusLockApp(
     isLockTaskActive: Boolean,
+    isLockTaskBootShield: Boolean,
     isLockTaskStarting: Boolean,
     lockTaskRemainingSeconds: Int,
     lockTaskStatusMessage: String?,
@@ -734,8 +742,9 @@ private fun FocusLockApp(
     var lockState by remember { mutableStateOf(DeviceLockState()) }
     var isLockBusy by remember { mutableStateOf(false) }
     var systemPolicyStatus by remember { mutableStateOf(SystemPolicyStatus()) }
-    var timeLockCooldown by remember { mutableStateOf<PendingCooldown?>(null) }
-    var timeLockRemainingMs by remember { mutableLongStateOf(0L) }
+    var pendingCooldowns by remember { mutableStateOf<Map<String, PendingCooldown>>(emptyMap()) }
+    var cooldownRemainingByKey by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var armedDurations by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var isPolicyBusy by remember { mutableStateOf(false) }
     var isUnhidingAll by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -749,11 +758,37 @@ private fun FocusLockApp(
         .collectAsState(initial = emptySet())
     val selectedCooldownMs by WatchdogPreferences.unlockCooldownMsFlow(appContext)
         .collectAsState(initial = CooldownManager.TEST_DURATION_MS)
+    val initialHideBootShieldExit = remember(appContext) {
+        WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+    }
+    val hideBootShieldExitButton by WatchdogPreferences.hideBootShieldExitButtonFlow(appContext)
+        .collectAsState(initial = initialHideBootShieldExit)
+
+    val showExitLockTaskButton = !(hideBootShieldExitButton && isLockTaskBootShield)
+    val isDurationSelectorLocked =
+        systemPolicyStatus.dateTimeRestricted ||
+            systemPolicyStatus.focusLockUserControlDisabled ||
+            hideBootShieldExitButton ||
+            pendingCooldowns.isNotEmpty()
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasNotifications = granted
+    }
+
+    suspend fun refreshCooldownSnapshot() {
+        val (allPending, remainingMap, armedMap) = withContext(Dispatchers.IO) {
+            val pending = CooldownManager.getAllPendingCooldowns(appContext)
+            val remaining = pending.keys.associateWith { key ->
+                CooldownManager.getRemainingMs(appContext, key)
+            }
+            val armed = CooldownManager.getAllArmedDurations(appContext)
+            Triple(pending, remaining, armed)
+        }
+        pendingCooldowns = allPending
+        cooldownRemainingByKey = remainingMap
+        armedDurations = armedMap
     }
 
     fun triggerAppsRefresh(includeSystem: Boolean) {
@@ -786,31 +821,24 @@ private fun FocusLockApp(
             systemPolicyStatus = withContext(Dispatchers.IO) {
                 SystemPolicyManager.getSystemPolicyStatus(appContext)
             }
-            val (pendingTimeCooldown, pendingRemaining) = withContext(Dispatchers.IO) {
-                val pending = CooldownManager.getPendingCooldown(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
-                val remaining = if (pending != null) {
-                    CooldownManager.getRemainingMs(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
-                } else {
-                    0L
-                }
-                pending to remaining
-            }
-            timeLockCooldown = pendingTimeCooldown
-            timeLockRemainingMs = pendingRemaining
+            refreshCooldownSnapshot()
         }
         if (busyPackages.isEmpty()) {
             triggerAppsRefresh(showSystemApps)
         }
     }
 
-    LaunchedEffect(timeLockCooldown, selectedTab) {
-        if (timeLockCooldown == null || selectedTab != 2) return@LaunchedEffect
+    LaunchedEffect(pendingCooldowns.keys, selectedTab) {
+        if (pendingCooldowns.isEmpty() || selectedTab != 2) return@LaunchedEffect
         while (isActive) {
-            val remaining = withContext(Dispatchers.IO) {
-                CooldownManager.getRemainingMs(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
+            val keysSnapshot = pendingCooldowns.keys.toList()
+            val remainingMap = withContext(Dispatchers.IO) {
+                keysSnapshot.associateWith { key ->
+                    CooldownManager.getRemainingMs(appContext, key)
+                }
             }
-            timeLockRemainingMs = remaining
-            if (remaining <= 0L) break
+            cooldownRemainingByKey = remainingMap
+            if (remainingMap.values.all { it <= 0L }) break
             delay(1_000L)
         }
     }
@@ -902,6 +930,7 @@ private fun FocusLockApp(
             if (isLockTaskActive && selectedTab != 2) {
                 LockTaskActiveBanner(
                     remainingSeconds = lockTaskRemainingSeconds,
+                    showExitButton = showExitLockTaskButton,
                     onExitLockTask = onExitLockTask
                 )
             }
@@ -1069,17 +1098,16 @@ private fun FocusLockApp(
                     lockState = lockState,
                     systemPolicyStatus = systemPolicyStatus,
                     selectedCooldownMs = selectedCooldownMs,
-                    timeLockCooldown = timeLockCooldown,
-                    timeLockRemainingMs = timeLockRemainingMs,
+                    isDurationSelectorLocked = isDurationSelectorLocked,
+                    pendingCooldowns = pendingCooldowns,
+                    cooldownRemainingByKey = cooldownRemainingByKey,
+                    armedDurations = armedDurations,
+                    hideBootShieldExitButton = hideBootShieldExitButton,
+                    showExitLockTaskButton = showExitLockTaskButton,
                     onSelectCooldownDuration = { durationMs ->
+                        if (isDurationSelectorLocked || isPolicyBusy) return@LocksTab
                         scope.launch {
                             WatchdogPreferences.setUnlockCooldownMs(appContext, durationMs)
-                            if (timeLockCooldown != null) {
-                                Log.i(
-                                    "FocusLock",
-                                    "Cooldown selector updated to ${durationMs}ms for future unlocks; active time_lock cooldown unchanged"
-                                )
-                            }
                         }
                     },
                     onToggleTimeTamperLock = { shouldEnable ->
@@ -1090,96 +1118,214 @@ private fun FocusLockApp(
                             if (shouldEnable) {
                                 val result = withContext(Dispatchers.IO) {
                                     CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
-                                    SystemPolicyManager.setTimeTamperLock(appContext, true)
+                                    val enableResult = SystemPolicyManager.setTimeTamperLock(appContext, true)
+                                    if (enableResult.status.dateTimeRestricted) {
+                                        CooldownManager.recordArmedDuration(
+                                            appContext,
+                                            CooldownManager.LOCK_KEY_TIME_TAMPER,
+                                            selectedCooldownMs
+                                        )
+                                    }
+                                    enableResult
                                 }
                                 systemPolicyStatus = result.status
-                                timeLockCooldown = null
-                                timeLockRemainingMs = 0L
+                                refreshCooldownSnapshot()
                                 if (!result.success) {
                                     isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
                                     errorMessage = result.errorMessage ?: "Failed to enable Time Tamper Lock"
                                 }
                             } else {
-                                val (statusNow, pending, remaining) = withContext(Dispatchers.IO) {
+                                val statusNow = withContext(Dispatchers.IO) {
                                     val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
                                     if (status.dateTimeRestricted) {
-                                        val cooldown = CooldownManager.startUnlockCooldown(
+                                        CooldownManager.startSnapshottedUnlockCooldown(
                                             appContext,
                                             CooldownManager.LOCK_KEY_TIME_TAMPER,
-                                            selectedCooldownMs
+                                            fallbackDurationMs = selectedCooldownMs
                                         )
-                                        val rem = CooldownManager.getRemainingMs(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_TIME_TAMPER
-                                        )
-                                        Triple(status, cooldown, rem)
                                     } else {
                                         CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
-                                        Triple(status, null, 0L)
+                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
                                     }
+                                    status
                                 }
                                 systemPolicyStatus = statusNow
-                                timeLockCooldown = pending
-                                timeLockRemainingMs = remaining
+                                refreshCooldownSnapshot()
                             }
                             isPolicyBusy = false
                         }
                     },
-                    onCancelTimeLockCooldown = {
+                    onToggleUserControlLock = { shouldEnable ->
+                        if (isPolicyBusy) return@LocksTab
+                        errorMessage = null
+                        isPolicyBusy = true
+                        scope.launch {
+                            if (shouldEnable) {
+                                val result = withContext(Dispatchers.IO) {
+                                    CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_USER_CONTROL)
+                                    val enableResult = SystemPolicyManager.setUserControlLock(appContext, true)
+                                    if (enableResult.status.focusLockUserControlDisabled) {
+                                        CooldownManager.recordArmedDuration(
+                                            appContext,
+                                            CooldownManager.LOCK_KEY_USER_CONTROL,
+                                            selectedCooldownMs
+                                        )
+                                    }
+                                    enableResult
+                                }
+                                systemPolicyStatus = result.status
+                                refreshCooldownSnapshot()
+                                if (!result.success) {
+                                    isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                    errorMessage = result.errorMessage ?: "Failed to enable Force-Stop Lock"
+                                }
+                            } else {
+                                val statusNow = withContext(Dispatchers.IO) {
+                                    val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
+                                    if (status.focusLockUserControlDisabled) {
+                                        CooldownManager.startSnapshottedUnlockCooldown(
+                                            appContext,
+                                            CooldownManager.LOCK_KEY_USER_CONTROL,
+                                            fallbackDurationMs = selectedCooldownMs
+                                        )
+                                    } else {
+                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_USER_CONTROL)
+                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_USER_CONTROL)
+                                    }
+                                    status
+                                }
+                                systemPolicyStatus = statusNow
+                                refreshCooldownSnapshot()
+                            }
+                            isPolicyBusy = false
+                        }
+                    },
+                    onToggleHideBootShieldExit = { shouldHide ->
+                        if (isPolicyBusy) return@LocksTab
+                        errorMessage = null
+                        isPolicyBusy = true
+                        scope.launch {
+                            if (shouldHide) {
+                                val committed = withContext(Dispatchers.IO) {
+                                    CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
+                                    val saved = WatchdogPreferences.setHideBootShieldExitButtonDirectBoot(appContext, true)
+                                    if (saved) {
+                                        CooldownManager.recordArmedDuration(
+                                            appContext,
+                                            CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT,
+                                            selectedCooldownMs
+                                        )
+                                    }
+                                    saved
+                                }
+                                refreshCooldownSnapshot()
+                                if (!committed) {
+                                    errorMessage = "Failed to save Boot Shield exit hide preference"
+                                }
+                            } else {
+                                withContext(Dispatchers.IO) {
+                                    if (WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)) {
+                                        CooldownManager.startSnapshottedUnlockCooldown(
+                                            appContext,
+                                            CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT,
+                                            fallbackDurationMs = selectedCooldownMs
+                                        )
+                                    } else {
+                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
+                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
+                                    }
+                                }
+                                refreshCooldownSnapshot()
+                            }
+                            isPolicyBusy = false
+                        }
+                    },
+                    onCancelCooldown = { lockKey ->
                         if (isPolicyBusy) return@LocksTab
                         errorMessage = null
                         isPolicyBusy = true
                         scope.launch {
                             withContext(Dispatchers.IO) {
-                                CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
+                                // Cancel pending unlock only; NEVER clear armed duration snapshot on cancel
+                                CooldownManager.cancelCooldown(appContext, lockKey)
                             }
-                            timeLockCooldown = null
-                            timeLockRemainingMs = 0L
+                            refreshCooldownSnapshot()
                             isPolicyBusy = false
                         }
                     },
-                    onConfirmTimeLockUnlock = {
+                    onConfirmCooldownUnlock = { lockKey ->
                         if (isPolicyBusy) return@LocksTab
                         errorMessage = null
                         isPolicyBusy = true
                         scope.launch {
                             val (ready, remainingNow) = withContext(Dispatchers.IO) {
-                                val isReady = CooldownManager.isReadyToUnlock(
-                                    appContext,
-                                    CooldownManager.LOCK_KEY_TIME_TAMPER
-                                )
-                                val rem = CooldownManager.getRemainingMs(
-                                    appContext,
-                                    CooldownManager.LOCK_KEY_TIME_TAMPER
-                                )
+                                val isReady = CooldownManager.isReadyToUnlock(appContext, lockKey)
+                                val rem = CooldownManager.getRemainingMs(appContext, lockKey)
                                 isReady to rem
                             }
                             if (!ready) {
-                                timeLockRemainingMs = remainingNow
+                                refreshCooldownSnapshot()
                                 errorMessage =
                                     "Cooldown still active (${CooldownManager.formatRemainingTime(remainingNow)} remaining)."
                                 isPolicyBusy = false
                                 return@launch
                             }
 
-                            val result = withContext(Dispatchers.IO) {
-                                val unlockResult = SystemPolicyManager.setTimeTamperLock(appContext, false)
-                                if (!unlockResult.status.dateTimeRestricted) {
-                                    CooldownManager.consumeAndClearCooldown(
-                                        appContext,
-                                        CooldownManager.LOCK_KEY_TIME_TAMPER
-                                    )
+                            when (lockKey) {
+                                CooldownManager.LOCK_KEY_TIME_TAMPER -> {
+                                    val result = withContext(Dispatchers.IO) {
+                                        val unlockResult = SystemPolicyManager.setTimeTamperLock(appContext, false)
+                                        if (!unlockResult.status.dateTimeRestricted) {
+                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
+                                            CooldownManager.clearArmedDuration(appContext, lockKey)
+                                        }
+                                        unlockResult
+                                    }
+                                    systemPolicyStatus = result.status
+                                    refreshCooldownSnapshot()
+                                    if (!result.success) {
+                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                        errorMessage = result.errorMessage ?: "Failed to unlock Time Tamper Lock"
+                                    }
                                 }
-                                unlockResult
-                            }
-                            systemPolicyStatus = result.status
-                            if (!result.status.dateTimeRestricted) {
-                                timeLockCooldown = null
-                                timeLockRemainingMs = 0L
-                            }
-                            if (!result.success) {
-                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                errorMessage = result.errorMessage ?: "Failed to unlock Time Tamper Lock"
+
+                                CooldownManager.LOCK_KEY_USER_CONTROL -> {
+                                    val result = withContext(Dispatchers.IO) {
+                                        val unlockResult = SystemPolicyManager.setUserControlLock(appContext, false)
+                                        if (!unlockResult.status.focusLockUserControlDisabled) {
+                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
+                                            CooldownManager.clearArmedDuration(appContext, lockKey)
+                                        }
+                                        unlockResult
+                                    }
+                                    systemPolicyStatus = result.status
+                                    refreshCooldownSnapshot()
+                                    if (!result.success) {
+                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                        errorMessage = result.errorMessage ?: "Failed to unlock Force-Stop Lock"
+                                    }
+                                }
+
+                                CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT -> {
+                                    val unlocked = withContext(Dispatchers.IO) {
+                                        val saved = WatchdogPreferences.setHideBootShieldExitButtonDirectBoot(
+                                            appContext,
+                                            false
+                                        )
+                                        val verifiedOff = !WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+                                        if (saved && verifiedOff) {
+                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
+                                            CooldownManager.clearArmedDuration(appContext, lockKey)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    refreshCooldownSnapshot()
+                                    if (!unlocked) {
+                                        errorMessage = "Failed to restore Boot Shield exit button"
+                                    }
+                                }
                             }
                             isPolicyBusy = false
                         }
@@ -1754,12 +1900,18 @@ private fun LocksTab(
     lockState: DeviceLockState,
     systemPolicyStatus: SystemPolicyStatus,
     selectedCooldownMs: Long,
-    timeLockCooldown: PendingCooldown?,
-    timeLockRemainingMs: Long,
+    isDurationSelectorLocked: Boolean,
+    pendingCooldowns: Map<String, PendingCooldown>,
+    cooldownRemainingByKey: Map<String, Long>,
+    armedDurations: Map<String, Long>,
+    hideBootShieldExitButton: Boolean,
+    showExitLockTaskButton: Boolean,
     onSelectCooldownDuration: (Long) -> Unit,
     onToggleTimeTamperLock: (Boolean) -> Unit,
-    onCancelTimeLockCooldown: () -> Unit,
-    onConfirmTimeLockUnlock: () -> Unit,
+    onToggleUserControlLock: (Boolean) -> Unit,
+    onToggleHideBootShieldExit: (Boolean) -> Unit,
+    onCancelCooldown: (String) -> Unit,
+    onConfirmCooldownUnlock: (String) -> Unit,
     onToggleProfileBlock: (Boolean) -> Unit,
     bootShieldEnabled: Boolean,
     onToggleBootShield: (Boolean) -> Unit,
@@ -1827,6 +1979,7 @@ private fun LocksTab(
             isLockTaskStarting = isLockTaskStarting,
             remainingSeconds = lockTaskRemainingSeconds,
             statusMessage = lockTaskStatusMessage,
+            showExitButton = showExitLockTaskButton,
             onStartTest = onStartLockTaskTest,
             onExitLockTask = onExitLockTask
         )
@@ -1836,12 +1989,17 @@ private fun LocksTab(
             isPolicyBusy = isPolicyBusy,
             policyStatus = systemPolicyStatus,
             selectedCooldownMs = selectedCooldownMs,
-            timeLockCooldown = timeLockCooldown,
-            timeLockRemainingMs = timeLockRemainingMs,
+            isDurationSelectorLocked = isDurationSelectorLocked,
+            pendingCooldowns = pendingCooldowns,
+            cooldownRemainingByKey = cooldownRemainingByKey,
+            armedDurations = armedDurations,
+            hideBootShieldExitButton = hideBootShieldExitButton,
             onSelectCooldownDuration = onSelectCooldownDuration,
             onToggleTimeTamperLock = onToggleTimeTamperLock,
-            onCancelTimeLockCooldown = onCancelTimeLockCooldown,
-            onConfirmTimeLockUnlock = onConfirmTimeLockUnlock,
+            onToggleUserControlLock = onToggleUserControlLock,
+            onToggleHideBootShieldExit = onToggleHideBootShieldExit,
+            onCancelCooldown = onCancelCooldown,
+            onConfirmCooldownUnlock = onConfirmCooldownUnlock,
             onToggleProfileBlock = onToggleProfileBlock
         )
     }
@@ -1853,12 +2011,17 @@ private fun SystemHardeningSection(
     isPolicyBusy: Boolean,
     policyStatus: SystemPolicyStatus,
     selectedCooldownMs: Long,
-    timeLockCooldown: PendingCooldown?,
-    timeLockRemainingMs: Long,
+    isDurationSelectorLocked: Boolean,
+    pendingCooldowns: Map<String, PendingCooldown>,
+    cooldownRemainingByKey: Map<String, Long>,
+    armedDurations: Map<String, Long>,
+    hideBootShieldExitButton: Boolean,
     onSelectCooldownDuration: (Long) -> Unit,
     onToggleTimeTamperLock: (Boolean) -> Unit,
-    onCancelTimeLockCooldown: () -> Unit,
-    onConfirmTimeLockUnlock: () -> Unit,
+    onToggleUserControlLock: (Boolean) -> Unit,
+    onToggleHideBootShieldExit: (Boolean) -> Unit,
+    onCancelCooldown: (String) -> Unit,
+    onConfirmCooldownUnlock: (String) -> Unit,
     onToggleProfileBlock: (Boolean) -> Unit
 ) {
     val profileBlockActive = policyStatus.addUserRestricted &&
@@ -1867,6 +2030,20 @@ private fun SystemHardeningSection(
         !policyStatus.isApi35OrHigher -> "N/A (< API 35)"
         policyStatus.addPrivateProfileRestricted -> "BLOCKED (API 35)"
         else -> "OPEN (API 35)"
+    }
+    val userControlLabel = when {
+        !policyStatus.userControlSupported -> "N/A (< API 30)"
+        policyStatus.focusLockUserControlDisabled -> "LOCKED"
+        else -> "OPEN"
+    }
+
+    val timeLockCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_TIME_TAMPER]
+    val userControlCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_USER_CONTROL]
+    val bootShieldExitCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT]
+
+    fun armedBadgeText(lockKey: String): String {
+        val ms = armedDurations[lockKey] ?: selectedCooldownMs
+        return "Locked with ${CooldownManager.formatDurationShort(ms)}"
     }
 
     Column(
@@ -1906,6 +2083,16 @@ private fun SystemHardeningSection(
                 valueColor = if (policyStatus.dateTimeRestricted) AccentRed else TextMuted
             )
             PolicyStatusLine(
+                label = "Force-Stop Lock",
+                value = userControlLabel,
+                valueColor = if (policyStatus.focusLockUserControlDisabled) AccentRed else TextMuted
+            )
+            PolicyStatusLine(
+                label = "Boot Shield Exit Button",
+                value = if (hideBootShieldExitButton) "HIDDEN" else "VISIBLE",
+                valueColor = if (hideBootShieldExitButton) AccentAmber else TextMuted
+            )
+            PolicyStatusLine(
                 label = "Add User Block",
                 value = if (policyStatus.addUserRestricted) "BLOCKED" else "OPEN",
                 valueColor = if (policyStatus.addUserRestricted) AccentRed else TextMuted
@@ -1942,81 +2129,103 @@ private fun SystemHardeningSection(
                 FilterPill(
                     label = "30s Test",
                     active = selectedCooldownMs == CooldownManager.TEST_DURATION_MS,
-                    enabled = true,
+                    enabled = !isDurationSelectorLocked && !isPolicyBusy,
                     modifier = Modifier.weight(1f),
                     onClick = { onSelectCooldownDuration(CooldownManager.TEST_DURATION_MS) }
                 )
                 FilterPill(
                     label = "12h",
                     active = selectedCooldownMs == CooldownManager.TWELVE_HOURS_MS,
-                    enabled = true,
+                    enabled = !isDurationSelectorLocked && !isPolicyBusy,
                     modifier = Modifier.weight(1f),
                     onClick = { onSelectCooldownDuration(CooldownManager.TWELVE_HOURS_MS) }
                 )
                 FilterPill(
                     label = "24h",
                     active = selectedCooldownMs == CooldownManager.TWENTY_FOUR_HOURS_MS,
-                    enabled = true,
+                    enabled = !isDurationSelectorLocked && !isPolicyBusy,
                     modifier = Modifier.weight(1f),
                     onClick = { onSelectCooldownDuration(CooldownManager.TWENTY_FOUR_HOURS_MS) }
                 )
             }
             Text(
-                text = if (timeLockCooldown != null) {
-                    "Active cooldown keeps its original ${CooldownManager.formatRemainingTime(timeLockCooldown.durationMs)} timer; selector changes apply to future unlocks only."
+                text = if (isDurationSelectorLocked) {
+                    "Duration locked while a protection is armed"
                 } else {
-                    "Delay required before unlocking Time Tamper Lock (use 30s Test before switching to 12h/24h)."
+                    "Delay snapshotted when arming a protection (use 30s Test before switching to 12h/24h)."
                 },
-                color = TextSecondary,
+                color = if (isDurationSelectorLocked) AccentAmber else TextSecondary,
                 fontSize = 11.sp
             )
         }
 
         LockControlRow(
             title = "Time Tamper Lock",
-            subtitle = "Forces automatic time/timezone and blocks Date & Time edits (DISALLOW_CONFIG_DATE_TIME). Disabling requires cooldown.",
+            subtitle = if (policyStatus.dateTimeRestricted) {
+                "${armedBadgeText(CooldownManager.LOCK_KEY_TIME_TAMPER)} · Blocks Date & Time edits (DISALLOW_CONFIG_DATE_TIME)."
+            } else {
+                "Forces automatic time/timezone and blocks Date & Time edits (DISALLOW_CONFIG_DATE_TIME). Disabling requires cooldown."
+            },
             checked = policyStatus.dateTimeRestricted,
             enabled = isDeviceOwner && !isPolicyBusy && timeLockCooldown == null,
             onToggle = onToggleTimeTamperLock
         )
 
         if (timeLockCooldown != null) {
-            val isReady = timeLockRemainingMs <= 0L
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RowShape)
-                    .background(Color(0xFF26171C))
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = if (isReady) {
-                        "TIME LOCK UNLOCK READY"
-                    } else {
-                        "TIME LOCK UNLOCK COOLDOWN: ${CooldownManager.formatRemainingTime(timeLockRemainingMs)}"
-                    },
-                    color = if (isReady) AccentGreen else AccentAmber,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp
-                )
-                Button(
-                    onClick = onConfirmTimeLockUnlock,
-                    enabled = isDeviceOwner && !isPolicyBusy && isReady,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
-                ) {
-                    Text("Confirm Unlock Now")
-                }
-                OutlinedButton(
-                    onClick = onCancelTimeLockCooldown,
-                    enabled = !isPolicyBusy,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Cancel Unlock (Keep Locked)")
-                }
-            }
+            CooldownActionCard(
+                labelPrefix = "TIME LOCK",
+                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_TIME_TAMPER] ?: 0L,
+                canConfirm = isDeviceOwner && !isPolicyBusy,
+                canCancel = !isPolicyBusy,
+                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_TIME_TAMPER) },
+                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_TIME_TAMPER) }
+            )
+        }
+
+        LockControlRow(
+            title = "Force-Stop & Clear-Data Lock (FocusLock)",
+            subtitle = if (policyStatus.focusLockUserControlDisabled) {
+                "${armedBadgeText(CooldownManager.LOCK_KEY_USER_CONTROL)} · Status: $userControlLabel · Blocks manual Force stop & Clear data for FocusLock."
+            } else {
+                "Status: $userControlLabel · Blocks manual Force stop & Clear data for FocusLock only (setUserControlDisabledPackages)."
+            },
+            checked = policyStatus.focusLockUserControlDisabled,
+            enabled = isDeviceOwner && policyStatus.userControlSupported && !isPolicyBusy && userControlCooldown == null,
+            onToggle = onToggleUserControlLock
+        )
+
+        if (userControlCooldown != null) {
+            CooldownActionCard(
+                labelPrefix = "FORCE-STOP LOCK",
+                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_USER_CONTROL] ?: 0L,
+                canConfirm = isDeviceOwner && !isPolicyBusy,
+                canCancel = !isPolicyBusy,
+                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_USER_CONTROL) },
+                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_USER_CONTROL) }
+            )
+        }
+
+        LockControlRow(
+            title = "Hide Boot Shield Exit Button",
+            subtitle = if (hideBootShieldExitButton) {
+                "${armedBadgeText(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)} · Hides Exit button during Boot Shield only (20s failsafe always active)."
+            } else {
+                "Hides Exit Lock Task Now during Boot Shield only (20s failsafe always active; manual 10s test keeps Exit)."
+            },
+            checked = hideBootShieldExitButton,
+            enabled = (isDeviceOwner || hideBootShieldExitButton) && !isPolicyBusy && bootShieldExitCooldown == null,
+            onToggle = onToggleHideBootShieldExit
+        )
+
+        if (bootShieldExitCooldown != null) {
+            CooldownActionCard(
+                labelPrefix = "BOOT SHIELD EXIT HIDE",
+                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT] ?: 0L,
+                canConfirm = !isPolicyBusy,
+                canCancel = !isPolicyBusy,
+                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) },
+                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) }
+            )
         }
 
         LockControlRow(
@@ -2026,6 +2235,53 @@ private fun SystemHardeningSection(
             enabled = isDeviceOwner && !isPolicyBusy,
             onToggle = onToggleProfileBlock
         )
+    }
+}
+
+@Composable
+private fun CooldownActionCard(
+    labelPrefix: String,
+    remainingMs: Long,
+    canConfirm: Boolean,
+    canCancel: Boolean,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val isReady = remainingMs <= 0L
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RowShape)
+            .background(Color(0xFF26171C))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = if (isReady) {
+                "$labelPrefix UNLOCK READY"
+            } else {
+                "$labelPrefix UNLOCK COOLDOWN: ${CooldownManager.formatRemainingTime(remainingMs)}"
+            },
+            color = if (isReady) AccentGreen else AccentAmber,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp
+        )
+        Button(
+            onClick = onConfirm,
+            enabled = canConfirm && isReady,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+        ) {
+            Text("Confirm Unlock Now")
+        }
+        OutlinedButton(
+            onClick = onCancel,
+            enabled = canCancel,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Cancel Unlock (Keep Locked)")
+        }
     }
 }
 
@@ -2062,6 +2318,7 @@ private fun LockTaskTestCard(
     isLockTaskStarting: Boolean,
     remainingSeconds: Int,
     statusMessage: String?,
+    showExitButton: Boolean,
     onStartTest: () -> Unit,
     onExitLockTask: () -> Unit
 ) {
@@ -2093,12 +2350,21 @@ private fun LockTaskTestCard(
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp
             )
-            Button(
-                onClick = onExitLockTask,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
-            ) {
-                Text("Exit Lock Task Now")
+            if (showExitButton) {
+                Button(
+                    onClick = onExitLockTask,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+                ) {
+                    Text("Exit Lock Task Now")
+                }
+            } else {
+                Text(
+                    text = "Boot Shield exit hidden — 20s auto-exit failsafe active.",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
             }
         } else {
             OutlinedButton(
@@ -2124,6 +2390,7 @@ private fun LockTaskTestCard(
 @Composable
 private fun LockTaskActiveBanner(
     remainingSeconds: Int,
+    showExitButton: Boolean,
     onExitLockTask: () -> Unit
 ) {
     Column(
@@ -2141,12 +2408,21 @@ private fun LockTaskActiveBanner(
             fontFamily = FontFamily.Monospace,
             fontSize = 12.sp
         )
-        Button(
-            onClick = onExitLockTask,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
-        ) {
-            Text("Exit Lock Task Now")
+        if (showExitButton) {
+            Button(
+                onClick = onExitLockTask,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+            ) {
+                Text("Exit Lock Task Now")
+            }
+        } else {
+            Text(
+                text = "Boot Shield exit hidden — 20s auto-exit failsafe active.",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
         }
     }
 }

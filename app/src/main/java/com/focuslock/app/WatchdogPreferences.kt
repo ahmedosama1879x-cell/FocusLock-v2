@@ -34,6 +34,9 @@ object WatchdogPreferences {
     private const val DE_KEY_PROFILE_BLOCK_ENABLED = "profile_block_enabled"
     private const val DE_KEY_UNLOCK_COOLDOWN_MS = "unlock_cooldown_ms"
     private const val DE_KEY_PENDING_COOLDOWNS_JSON = "pending_cooldowns_json"
+    private const val DE_KEY_ARMED_LOCK_DURATIONS_JSON = "armed_lock_durations_json"
+    private const val DE_KEY_USER_CONTROL_LOCK_ENABLED = "user_control_lock_enabled"
+    private const val DE_KEY_HIDE_BOOT_SHIELD_EXIT = "hide_boot_shield_exit_button"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -46,6 +49,7 @@ object WatchdogPreferences {
     private val bootShieldEnabledStateFlow = MutableStateFlow(false)
     private val hiddenPackagesStateFlow = MutableStateFlow<Set<String>>(emptySet())
     private val unlockCooldownMsStateFlow = MutableStateFlow(DEFAULT_UNLOCK_COOLDOWN_MS)
+    private val hideBootShieldExitStateFlow = MutableStateFlow(false)
 
     @Volatile
     private var loadedFromDisk = false
@@ -58,6 +62,9 @@ object WatchdogPreferences {
 
     @Volatile
     private var unlockCooldownLoadedFromDisk = false
+
+    @Volatile
+    private var hideBootShieldExitLoadedFromDisk = false
 
     @Volatile
     private var cachedDeContext: Context? = null
@@ -464,6 +471,96 @@ object WatchdogPreferences {
                 .commit()
             if (!committed) {
                 Log.e(SHIELD_TAG, "Failed to persist pending cooldowns JSON to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun getArmedLockDurationsJsonDirectBoot(context: Context): String {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getString(DE_KEY_ARMED_LOCK_DURATIONS_JSON, "{}") ?: "{}"
+        }
+    }
+
+    fun setArmedLockDurationsJsonDirectBoot(context: Context, json: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_ARMED_LOCK_DURATIONS_JSON, json)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist armed lock durations JSON to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isUserControlLockEnabledDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getBoolean(DE_KEY_USER_CONTROL_LOCK_ENABLED, false)
+        }
+    }
+
+    fun setUserControlLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_USER_CONTROL_LOCK_ENABLED, enabled)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist userControlLockEnabled=$enabled to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isHideBootShieldExitButtonDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val hidden = dePrefs.getBoolean(DE_KEY_HIDE_BOOT_SHIELD_EXIT, false)
+            hideBootShieldExitStateFlow.value = hidden
+            hideBootShieldExitLoadedFromDisk = true
+            return hidden
+        }
+    }
+
+    fun hideBootShieldExitButtonFlow(context: Context): Flow<Boolean> {
+        val appContext = context.applicationContext
+        return hideBootShieldExitStateFlow.onStart {
+            withContext(Dispatchers.IO) {
+                if (!hideBootShieldExitLoadedFromDisk) {
+                    isHideBootShieldExitButtonDirectBoot(appContext)
+                }
+            }
+        }
+    }
+
+    fun setHideBootShieldExitButtonDirectBoot(context: Context, hide: Boolean): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_HIDE_BOOT_SHIELD_EXIT, hide)
+                .commit()
+            if (committed) {
+                hideBootShieldExitStateFlow.value = hide
+                hideBootShieldExitLoadedFromDisk = true
+                Log.i(SHIELD_TAG, "BootShield exit hide preference updated: hide=$hide")
+            } else {
+                Log.e(SHIELD_TAG, "Failed to persist hideBootShieldExitButton=$hide to DE storage")
             }
             return committed
         }

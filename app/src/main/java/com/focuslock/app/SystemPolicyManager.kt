@@ -14,7 +14,10 @@ data class SystemPolicyStatus(
     val dateTimeRestricted: Boolean = false,
     val addUserRestricted: Boolean = false,
     val addPrivateProfileRestricted: Boolean = false,
-    val isApi35OrHigher: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
+    val isApi35OrHigher: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM,
+    val userControlSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
+    val focusLockUserControlDisabled: Boolean = false,
+    val userControlDisabledPackages: List<String> = emptyList()
 )
 
 @Immutable
@@ -34,6 +37,7 @@ object SystemPolicyManager {
         val um = appContext.getSystemService(UserManager::class.java)
         val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
         val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+        val isApi30 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         val isApi35 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
 
         val dateTimeRestricted = runCatching {
@@ -52,17 +56,27 @@ object SystemPolicyManager {
             false
         }
 
-        val autoTimeEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isOwner && dpm != null && admin != null) {
+        val autoTimeEnabled = if (isApi30 && isOwner && dpm != null && admin != null) {
             runCatching { dpm.getAutoTimeEnabled(admin) }.getOrDefault(false)
         } else {
             false
         }
 
-        val autoTimeZoneEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isOwner && dpm != null && admin != null) {
+        val autoTimeZoneEnabled = if (isApi30 && isOwner && dpm != null && admin != null) {
             runCatching { dpm.getAutoTimeZoneEnabled(admin) }.getOrDefault(false)
         } else {
             false
         }
+
+        val userControlDisabledPackages = if (isApi30 && isOwner && dpm != null && admin != null) {
+            runCatching {
+                dpm.getUserControlDisabledPackages(admin)?.toList().orEmpty()
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val focusLockUserControlDisabled = userControlDisabledPackages.contains(appContext.packageName)
 
         return SystemPolicyStatus(
             autoTimeEnabled = autoTimeEnabled,
@@ -70,7 +84,10 @@ object SystemPolicyManager {
             dateTimeRestricted = dateTimeRestricted,
             addUserRestricted = addUserRestricted,
             addPrivateProfileRestricted = addPrivateProfileRestricted,
-            isApi35OrHigher = isApi35
+            isApi35OrHigher = isApi35,
+            userControlSupported = isApi30,
+            focusLockUserControlDisabled = focusLockUserControlDisabled,
+            userControlDisabledPackages = userControlDisabledPackages
         )
     }
 
@@ -238,6 +255,80 @@ object SystemPolicyManager {
 
         return SystemPolicyResult(
             success = addUserMatches && privateProfileMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun setUserControlLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            val status = getSystemPolicyStatus(appContext)
+            val msg = "Force-Stop & Clear-Data lock requires Android 11 (API 30+)"
+            Log.w(TAG, "setUserControlLock($enabled): $msg")
+            return SystemPolicyResult(success = false, status = status, errorMessage = msg)
+        }
+
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.e(TAG, "setUserControlLock($enabled): DevicePolicyManager unavailable")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        }
+
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.w(TAG, "setUserControlLock($enabled): FocusLock is not Device Owner")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val selfPkg = appContext.packageName
+        val errors = ArrayList<String>()
+
+        try {
+            val currentList = dpm.getUserControlDisabledPackages(admin)?.toList().orEmpty()
+            val updatedList = LinkedHashSet<String>(currentList)
+            if (enabled) {
+                // Step 2 hard invariant: add FocusLock ONLY (never Settings, SystemUI, launchers, keyboards, or dialers)
+                updatedList.add(selfPkg)
+            } else {
+                // Remove FocusLock only, preserving any unrelated entries intact
+                updatedList.remove(selfPkg)
+            }
+            dpm.setUserControlDisabledPackages(admin, updatedList.toList())
+        } catch (e: Exception) {
+            Log.e(TAG, "setUserControlLock($enabled) failed for $selfPkg", e)
+            errors.add("setUserControlDisabledPackages: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val matchesExpected = verified.focusLockUserControlDisabled == enabled
+        if (matchesExpected) {
+            WatchdogPreferences.setUserControlLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            errors.add(
+                "Verification mismatch: expected focusLockUserControlDisabled=$enabled, actual=${verified.focusLockUserControlDisabled}"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setUserControlLock(enabled=$enabled): focusLockUserControlDisabled=${verified.focusLockUserControlDisabled}, " +
+                "packages=${verified.userControlDisabledPackages}, error=${errorSummary ?: "none"}"
+        )
+
+        return SystemPolicyResult(
+            success = matchesExpected && errors.isEmpty(),
             status = verified,
             errorMessage = errorSummary
         )
