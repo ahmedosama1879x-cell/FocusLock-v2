@@ -1,5 +1,6 @@
 package com.focuslock.app
 
+import android.Manifest
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.UserManager
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
 import java.util.Locale
 
 @Immutable
@@ -66,6 +68,10 @@ data class SystemPolicyStatus(
     val defaultAppsOwnRestricted: Boolean = false,
     val oneUiHomeInstalled: Boolean = false,
     val oneUiHomeSuspended: Boolean = false,
+    val settingsGuardAccessibilityEnabled: Boolean = false,
+    val watchdogLockPrefEnabled: Boolean = false,
+    val overlayGuardLockPrefEnabled: Boolean = false,
+    val overlayGuardBlockEntireScreen: Boolean = true,
     val browserDns: BrowserDnsStatus = BrowserDnsStatus()
 ) {
     val isInstallLockArmed: Boolean
@@ -86,6 +92,12 @@ data class SystemPolicyStatus(
 
     val isCompanionShieldLockArmed: Boolean
         get() = activeShieldedCompanionPackages.isNotEmpty()
+
+    val isWatchdogLockArmed: Boolean
+        get() = watchdogLockPrefEnabled
+
+    val isOverlayGuardLockArmed: Boolean
+        get() = overlayGuardLockPrefEnabled
 
     val isProfileBlockArmed: Boolean
         get() = addUserOwnRestricted || addUserRestricted ||
@@ -314,6 +326,11 @@ object SystemPolicyManager {
             false
         }
 
+        val settingsGuardEnabled = SettingsGuardAccessibilityService.isServiceEnabledInSettings(appContext)
+        val watchdogLockPrefEnabled = WatchdogPreferences.isWatchdogLockEnabledDirectBoot(appContext)
+        val overlayGuardLockPrefEnabled = WatchdogPreferences.isOverlayGuardLockEnabledDirectBoot(appContext)
+        val overlayGuardBlockEntireScreen = WatchdogPreferences.isOverlayGuardBlockEntireScreenDirectBoot(appContext)
+
         val browserDnsStatus = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
 
         return SystemPolicyStatus(
@@ -357,6 +374,10 @@ object SystemPolicyManager {
             defaultAppsOwnRestricted = defaultAppsOwnRestricted,
             oneUiHomeInstalled = oneUiHomeInstalled,
             oneUiHomeSuspended = oneUiHomeSuspended,
+            settingsGuardAccessibilityEnabled = settingsGuardEnabled,
+            watchdogLockPrefEnabled = watchdogLockPrefEnabled,
+            overlayGuardLockPrefEnabled = overlayGuardLockPrefEnabled,
+            overlayGuardBlockEntireScreen = overlayGuardBlockEntireScreen,
             browserDns = browserDnsStatus
         )
     }
@@ -453,6 +474,8 @@ object SystemPolicyManager {
         if (status.isTimeTamperLockArmed) active.add(CooldownManager.LOCK_KEY_TIME_TAMPER)
         if (status.isUserControlLockArmed) active.add(CooldownManager.LOCK_KEY_USER_CONTROL)
         if (status.isCompanionShieldLockArmed) active.add(CooldownManager.LOCK_KEY_COMPANION_SHIELD)
+        if (status.isWatchdogLockArmed) active.add(CooldownManager.LOCK_KEY_WATCHDOG)
+        if (status.isOverlayGuardLockArmed) active.add(CooldownManager.LOCK_KEY_OVERLAY_GUARD)
         if (hideBootShieldExitButton) active.add(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
         if (status.isProfileBlockArmed) active.add(CooldownManager.LOCK_KEY_PROFILE)
         if (status.isSafeBootLockArmed) active.add(CooldownManager.LOCK_KEY_SAFE_BOOT)
@@ -1657,6 +1680,109 @@ object SystemPolicyManager {
             success = ownMatches && effectiveMatches && errors.isEmpty(),
             status = verified,
             errorMessage = errorSummary
+        )
+    }
+
+    private fun ensureSettingsGuardSelfHealing(appContext: Context) {
+        val guardComponent = SettingsGuardAccessibilityService.componentName(appContext)
+            .flattenToString()
+        WatchdogPreferences.addGuardedServiceDirectBoot(appContext, guardComponent)
+        val hasWriteSecureSettings = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.WRITE_SECURE_SETTINGS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasWriteSecureSettings && !AccessibilityWatchdogService.isRunning.value) {
+            runCatching {
+                val intent = Intent(appContext, AccessibilityWatchdogService::class.java)
+                ContextCompat.startForegroundService(appContext, intent)
+            }.onFailure { err ->
+                Log.w(TAG, "ensureSettingsGuardSelfHealing: failed to start AccessibilityWatchdogService", err)
+            }
+        }
+    }
+
+    fun setWatchdogLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        if (enabled && !SettingsGuardAccessibilityService.isServiceEnabledInSettings(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "Enable FocusLock Accessibility Watchdog in Android Settings first before arming Watchdog Time Lock."
+            )
+        }
+        val committed = WatchdogPreferences.setWatchdogLockEnabledDirectBoot(appContext, enabled)
+        if (enabled && committed) {
+            ensureSettingsGuardSelfHealing(appContext)
+        }
+        val verified = getSystemPolicyStatus(appContext)
+        val matches = committed && verified.isWatchdogLockArmed == enabled
+        val errorMsg = if (matches) {
+            null
+        } else {
+            "Failed to persist Watchdog Time Lock state."
+        }
+        Log.i(
+            TAG,
+            "setWatchdogLock(enabled=$enabled): armed=${verified.isWatchdogLockArmed}, guardEnabled=${verified.settingsGuardAccessibilityEnabled}, error=${errorMsg ?: "none"}"
+        )
+        return SystemPolicyResult(
+            success = matches,
+            status = verified,
+            errorMessage = errorMsg
+        )
+    }
+
+    fun setOverlayGuardLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        if (enabled && !SettingsGuardAccessibilityService.isServiceEnabledInSettings(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "Enable FocusLock Accessibility Watchdog in Android Settings first before arming Appear-on-Top Guard."
+            )
+        }
+        val committed = WatchdogPreferences.setOverlayGuardLockEnabledDirectBoot(appContext, enabled)
+        if (enabled && committed) {
+            ensureSettingsGuardSelfHealing(appContext)
+        }
+        val verified = getSystemPolicyStatus(appContext)
+        val matches = committed && verified.isOverlayGuardLockArmed == enabled
+        val errorMsg = if (matches) {
+            null
+        } else {
+            "Failed to persist Appear-on-Top Guard state."
+        }
+        Log.i(
+            TAG,
+            "setOverlayGuardLock(enabled=$enabled): armed=${verified.isOverlayGuardLockArmed}, blockEntire=${verified.overlayGuardBlockEntireScreen}, guardEnabled=${verified.settingsGuardAccessibilityEnabled}, error=${errorMsg ?: "none"}"
+        )
+        return SystemPolicyResult(
+            success = matches,
+            status = verified,
+            errorMessage = errorMsg
+        )
+    }
+
+    fun setOverlayGuardBlockEntireScreen(
+        context: Context,
+        blockEntireScreen: Boolean
+    ): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val saved = WatchdogPreferences.setOverlayGuardBlockEntireScreenDirectBoot(
+            appContext,
+            blockEntireScreen
+        )
+        val verified = getSystemPolicyStatus(appContext)
+        return SystemPolicyResult(
+            success = saved,
+            status = verified,
+            errorMessage = if (saved) {
+                null
+            } else {
+                "Cannot weaken Appear-on-Top Guard scope while armed or cooling down."
+            }
         )
     }
 }

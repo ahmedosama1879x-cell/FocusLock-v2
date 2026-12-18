@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/settings_guard_accessibility_description"
+    android:notificationTimeout="80"
+    android:packageNames="com.android.settings,com.android.settings.intelligence,com.samsung.android.settings.intelligence,com.samsung.accessibility,com.samsung.android.lool" />

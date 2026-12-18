@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
@@ -740,6 +741,8 @@ private fun lockDisplayTitle(lockKey: String): String {
         CooldownManager.LOCK_KEY_TIME_TAMPER -> "Time Tamper Lock"
         CooldownManager.LOCK_KEY_USER_CONTROL -> "Force-Stop & Clear-Data Lock"
         CooldownManager.LOCK_KEY_COMPANION_SHIELD -> "Companion App Bundle Shield"
+        CooldownManager.LOCK_KEY_WATCHDOG -> "Watchdog Protection Time Lock"
+        CooldownManager.LOCK_KEY_OVERLAY_GUARD -> "Appear-on-Top Guard"
         CooldownManager.LOCK_KEY_APPS_CONTROL -> "Global App Control Lock"
         CooldownManager.LOCK_KEY_PROFILE -> "Block Private Space & New Users"
         CooldownManager.LOCK_KEY_SAFE_BOOT -> "Safe Mode Lock"
@@ -764,6 +767,8 @@ private fun batchExecutionOrder(lockKey: String): Int {
         CooldownManager.LOCK_KEY_DEFAULT_APPS -> 40
         CooldownManager.LOCK_KEY_RECENTS -> 50
         CooldownManager.LOCK_KEY_COMPANION_SHIELD -> 55
+        CooldownManager.LOCK_KEY_WATCHDOG -> 56
+        CooldownManager.LOCK_KEY_OVERLAY_GUARD -> 57
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> 65
         CooldownManager.LOCK_KEY_APPS_CONTROL -> 95
         CooldownManager.LOCK_KEY_ADB -> 100
@@ -803,7 +808,9 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
         }
         if (allSystemLockKeys.contains(pendingKey)) {
             val isPrefBackedKey = pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD ||
-                pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT
+                pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT ||
+                pendingKey == CooldownManager.LOCK_KEY_WATCHDOG ||
+                pendingKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
             if (!activeKeys.contains(pendingKey) && (isOwner || isPrefBackedKey)) {
                 CooldownManager.cancelCooldown(appContext, pendingKey)
                 CooldownManager.clearArmedDuration(appContext, pendingKey)
@@ -1035,6 +1042,24 @@ private fun armLockKeyOnIo(
             )
         }
 
+        CooldownManager.LOCK_KEY_WATCHDOG -> {
+            val res = SystemPolicyManager.setWatchdogLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isWatchdogLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_OVERLAY_GUARD -> {
+            val res = SystemPolicyManager.setOverlayGuardLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isOverlayGuardLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
         CooldownManager.LOCK_KEY_APPS_CONTROL -> {
             val res = SystemPolicyManager.setAppsControlLock(appContext, true)
             LockMutationOutcome(
@@ -1201,6 +1226,16 @@ private fun unlockLockKeyOnIo(
             (!res.status.isCompanionShieldLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Companion Bundle Shield")
         }
 
+        CooldownManager.LOCK_KEY_WATCHDOG -> {
+            val res = SystemPolicyManager.setWatchdogLock(appContext, false)
+            (!res.status.isWatchdogLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Watchdog Protection Time Lock")
+        }
+
+        CooldownManager.LOCK_KEY_OVERLAY_GUARD -> {
+            val res = SystemPolicyManager.setOverlayGuardLock(appContext, false)
+            (!res.status.isOverlayGuardLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Appear-on-Top Guard")
+        }
+
         CooldownManager.LOCK_KEY_APPS_CONTROL -> {
             val res = SystemPolicyManager.setAppsControlLock(appContext, false)
             (!res.status.isAppsControlLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Global App Control Lock")
@@ -1358,6 +1393,24 @@ private fun FocusLockApp(
     }
     val hideBootShieldExitButton by WatchdogPreferences.hideBootShieldExitButtonFlow(appContext)
         .collectAsState(initial = initialHideBootShieldExit)
+    val initialWatchdogLockEnabled = remember(appContext) {
+        WatchdogPreferences.isWatchdogLockEnabledDirectBoot(appContext)
+    }
+    val watchdogLockPrefEnabled by WatchdogPreferences.watchdogLockEnabledFlow(appContext)
+        .collectAsState(initial = initialWatchdogLockEnabled)
+    val guardComponentString = remember(appContext) {
+        SettingsGuardAccessibilityService.componentName(appContext).flattenToString()
+    }
+    val openAccessibilitySettings: () -> Unit = {
+        runCatching {
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(intent)
+        }.onFailure { err ->
+            errorMessage = err.localizedMessage ?: "Failed to open Accessibility Settings."
+        }
+    }
 
     val showExitLockTaskButton = !(hideBootShieldExitButton && isLockTaskBootShield)
 
@@ -1656,8 +1709,10 @@ private fun FocusLockApp(
     LaunchedEffect(pendingCooldowns, selectedTab, recoveryStatus.lockoutRemainingMs) {
         val hasSystemCooldowns = pendingCooldowns.keys.any { !CooldownManager.isAppLockKey(it) }
         val hasAppCooldowns = pendingCooldowns.keys.any { CooldownManager.isAppLockKey(it) }
+        val hasWatchdogCooldown = pendingCooldowns.containsKey(CooldownManager.LOCK_KEY_WATCHDOG)
         val hasRecoveryLockout = recoveryStatus.lockoutRemainingMs > 0L
         val shouldTick = when (selectedTab) {
+            0 -> hasWatchdogCooldown
             1 -> hasAppCooldowns
             2 -> hasSystemCooldowns || hasRecoveryLockout
             else -> false
@@ -1681,6 +1736,7 @@ private fun FocusLockApp(
                 recoveryStatus = updatedRecovery
             }
             val cooldownsDone = when (selectedTab) {
+                0 -> (remainingMap[CooldownManager.LOCK_KEY_WATCHDOG] ?: 0L) <= 0L
                 1 -> remainingMap.filterKeys { CooldownManager.isAppLockKey(it) }.values.all { it <= 0L }
                 2 -> remainingMap.filterKeys { !CooldownManager.isAppLockKey(it) }.values.all { it <= 0L }
                 else -> true
@@ -1789,6 +1845,17 @@ private fun FocusLockApp(
                     hasSecureSettings = hasSecureSettings,
                     hasNotifications = hasNotifications,
                     isWatchdogRunning = isWatchdogRunning,
+                    isSettingsGuardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled,
+                    guardComponentString = guardComponentString,
+                    isWatchdogLockArmed = watchdogLockPrefEnabled || systemPolicyStatus.isWatchdogLockArmed,
+                    watchdogArmedDurationMs = pendingCooldowns[CooldownManager.LOCK_KEY_WATCHDOG]?.durationMs
+                        ?: armedDurations[CooldownManager.LOCK_KEY_WATCHDOG]
+                        ?: preferredDurations[CooldownManager.LOCK_KEY_WATCHDOG]
+                        ?: CooldownManager.defaultDurationForLockKey(CooldownManager.LOCK_KEY_WATCHDOG),
+                    watchdogPendingCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_WATCHDOG],
+                    watchdogCooldownRemainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_WATCHDOG] ?: 0L,
+                    isOverlayGuardLockArmed = systemPolicyStatus.isOverlayGuardLockArmed ||
+                        pendingCooldowns.containsKey(CooldownManager.LOCK_KEY_OVERLAY_GUARD),
                     packageName = appContext.packageName,
                     installedServices = installedServices,
                     guardedServices = guardedServices,
@@ -1797,6 +1864,7 @@ private fun FocusLockApp(
                             notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
                     },
+                    onOpenAccessibilitySettings = openAccessibilitySettings,
                     onStartWatchdog = {
                         errorMessage = null
                         try {
@@ -1808,11 +1876,28 @@ private fun FocusLockApp(
                     },
                     onStopWatchdog = {
                         errorMessage = null
-                        appContext.stopService(Intent(appContext, AccessibilityWatchdogService::class.java))
+                        scope.launch {
+                            val blocked = withContext(Dispatchers.IO) {
+                                WatchdogPreferences.isWatchdogLockLockedOrCoolingDownDirectBoot(appContext)
+                            }
+                            if (blocked) {
+                                errorMessage = "Watchdog Time Lock is armed — unlock in LOCKS tab."
+                            } else {
+                                appContext.stopService(Intent(appContext, AccessibilityWatchdogService::class.java))
+                            }
+                        }
                     },
                     onToggleService = { componentString ->
+                        errorMessage = null
                         scope.launch {
-                            WatchdogPreferences.toggleService(appContext, componentString)
+                            val ok = WatchdogPreferences.toggleService(appContext, componentString)
+                            if (!ok) {
+                                errorMessage = if (watchdogLockPrefEnabled || systemPolicyStatus.isWatchdogLockArmed) {
+                                    "Watchdog Time Lock is armed — cannot remove guarded services until unlocked in LOCKS tab."
+                                } else {
+                                    "Appear-on-Top Guard is armed — cannot remove FocusLock Guard until unlocked in LOCKS tab."
+                                }
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f)
@@ -2510,6 +2595,9 @@ private fun FocusLockApp(
                         val spec = lockSpecs.firstOrNull { it.lockKey == lockKey } ?: return@LocksTab
                         if (!spec.isSupported) return@LocksTab
                         val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+                        val guardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled
+                        val requiresGuard = lockKey == CooldownManager.LOCK_KEY_WATCHDOG ||
+                            lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
                         val resolvedTargetMs = CooldownManager.resolveLockDurationMs(lockKey, batchDurationMs)
                         val existingSnapMs = CooldownManager.resolveLockDurationMs(
                             lockKey,
@@ -2519,7 +2607,8 @@ private fun FocusLockApp(
                                 ?: CooldownManager.defaultDurationForLockKey(lockKey)
                         )
                         val eligibleArm = !spec.isArmed && spec.canArm &&
-                            (lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions)
+                            (lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions) &&
+                            (!requiresGuard || guardEnabled)
                         val eligibleRatchet = spec.isArmed && resolvedTargetMs > existingSnapMs
                         if (!eligibleArm && !eligibleRatchet) return@LocksTab
                         batchSelectedKeys = if (batchSelectedKeys.contains(lockKey)) {
@@ -2531,12 +2620,16 @@ private fun FocusLockApp(
                     onSelectAllSafeBatch = {
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
                         val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+                        val guardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled
                         batchSelectedKeys = lockSpecs
                             .filter { spec ->
                                 if (spec.excludedFromSafeBatch || !spec.isSupported) return@filter false
                                 if (!spec.isArmed) {
+                                    val requiresGuard = spec.lockKey == CooldownManager.LOCK_KEY_WATCHDOG ||
+                                        spec.lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
                                     spec.canArm &&
-                                        (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions)
+                                        (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions) &&
+                                        (!requiresGuard || guardEnabled)
                                 } else {
                                     val targetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
                                     val currentMs = CooldownManager.resolveLockDurationMs(
@@ -2559,11 +2652,15 @@ private fun FocusLockApp(
                     onRequestBatchArm = {
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
                         val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+                        val guardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled
                         val eligibleSpecs = lockSpecs.filter { spec ->
                             if (!batchSelectedKeys.contains(spec.lockKey) || !spec.isSupported) return@filter false
                             if (!spec.isArmed) {
+                                val requiresGuard = spec.lockKey == CooldownManager.LOCK_KEY_WATCHDOG ||
+                                    spec.lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
                                 spec.canArm &&
-                                    (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions)
+                                    (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions) &&
+                                    (!requiresGuard || guardEnabled)
                             } else {
                                 val targetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
                                 val currentMs = CooldownManager.resolveLockDurationMs(
@@ -2882,6 +2979,34 @@ private fun FocusLockApp(
                             }
                         }
                     },
+                    onUpdateOverlayGuardBlockEntireScreen = { blockEntire ->
+                        val overlayKey = CooldownManager.LOCK_KEY_OVERLAY_GUARD
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(overlayKey)) {
+                            return@LocksTab
+                        }
+                        errorMessage = null
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + overlayKey
+                        scope.launch {
+                            try {
+                                val (res, snapshot) = withContext(Dispatchers.IO) {
+                                    val out = SystemPolicyManager.setOverlayGuardBlockEntireScreen(
+                                        appContext,
+                                        blockEntire
+                                    )
+                                    out to loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                                if (!res.success) {
+                                    errorMessage = res.errorMessage ?: "Failed to update Appear-on-Top Guard scope."
+                                }
+                            } finally {
+                                busyLockKeys = busyLockKeys - overlayKey
+                            }
+                        }
+                    },
+                    onOpenAccessibilitySettings = openAccessibilitySettings,
                     onUpdateChromePolicyConfig = { nextConfig ->
                         val policyKey = CooldownManager.LOCK_KEY_CHROME_POLICY
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(policyKey)) {
@@ -3403,22 +3528,62 @@ private fun WatchdogTab(
     hasSecureSettings: Boolean,
     hasNotifications: Boolean,
     isWatchdogRunning: Boolean,
+    isSettingsGuardEnabled: Boolean,
+    guardComponentString: String,
+    isWatchdogLockArmed: Boolean,
+    watchdogArmedDurationMs: Long,
+    watchdogPendingCooldown: PendingCooldown?,
+    watchdogCooldownRemainingMs: Long,
+    isOverlayGuardLockArmed: Boolean,
     packageName: String,
     installedServices: List<InstalledAccessibilityItem>,
     guardedServices: Set<String>,
     onRequestNotifications: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onStartWatchdog: () -> Unit,
     onStopWatchdog: () -> Unit,
     onToggleService: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val watchdogLocked = isWatchdogLockArmed || watchdogPendingCooldown != null
+    val guardComponent = remember(guardComponentString) {
+        ComponentName.unflattenFromString(guardComponentString)
+    }
+    val canonicalGuardedComponents = remember(guardedServices) {
+        guardedServices.mapNotNull { ComponentName.unflattenFromString(it.trim()) }.toSet()
+    }
+
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (watchdogLocked) {
+            val durationLabel = CooldownManager.formatDurationShort(watchdogArmedDurationMs)
+            val bodyText = if (watchdogPendingCooldown != null) {
+                "Unlock cooldown active: ${CooldownManager.formatRemainingTime(watchdogCooldownRemainingMs)} remaining (complete unlock in LOCKS tab). Adding new guarded services remains allowed."
+            } else {
+                "Stopping Watchdog or removing guarded services is blocked. Adding new guarded services remains allowed."
+            }
+            InfoBanner(
+                title = "WATCHDOG TIME-LOCKED ($durationLabel) — Unlock in LOCKS tab",
+                body = bodyText,
+                accentColor = AccentAmber
+            )
+        }
+
         StatusRow(label = "Device Owner", active = isDeviceOwner)
         StatusRow(label = "WRITE_SECURE_SETTINGS", active = hasSecureSettings)
         StatusRow(label = "Watchdog Service", active = isWatchdogRunning)
+        StatusRow(label = "FocusLock Guard (Accessibility)", active = isSettingsGuardEnabled)
+
+        if (!isSettingsGuardEnabled) {
+            OutlinedButton(
+                onClick = onOpenAccessibilitySettings,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Open Accessibility Settings")
+            }
+        }
 
         if (!hasSecureSettings) {
             InfoBanner(
@@ -3452,10 +3617,10 @@ private fun WatchdogTab(
 
             OutlinedButton(
                 onClick = onStopWatchdog,
-                enabled = isWatchdogRunning,
+                enabled = isWatchdogRunning && !watchdogLocked,
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Stop")
+                Text(if (watchdogLocked) "Stop [Locked]" else "Stop")
             }
         }
 
@@ -3477,10 +3642,18 @@ private fun WatchdogTab(
                 key = { it.componentString },
                 contentType = { "accessibility_row" }
             ) { item ->
-                val isChecked = guardedServices.contains(item.componentString)
+                val itemComponent = ComponentName.unflattenFromString(item.componentString.trim())
+                val isChecked = guardedServices.contains(item.componentString) ||
+                    (itemComponent != null && canonicalGuardedComponents.contains(itemComponent))
+                val isGuardService = item.componentString == guardComponentString ||
+                    (guardComponent != null && itemComponent == guardComponent)
+                val isRowLocked = isChecked && (
+                    watchdogLocked || (isOverlayGuardLockArmed && isGuardService)
+                    )
                 AccessibilityServiceRow(
                     item = item,
                     checked = isChecked,
+                    lockedOn = isRowLocked,
                     onToggle = { onToggleService(item.componentString) }
                 )
             }
@@ -3492,30 +3665,54 @@ private fun WatchdogTab(
 private fun AccessibilityServiceRow(
     item: InstalledAccessibilityItem,
     checked: Boolean,
+    lockedOn: Boolean,
     onToggle: () -> Unit
 ) {
+    val canInteract = !lockedOn
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RowShape)
-            .background(BgSurface)
-            .clickable(onClick = onToggle)
+            .background(if (lockedOn) Color(0xFF26171C) else BgSurface)
+            .clickable(enabled = canInteract, onClick = onToggle)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Checkbox(
             checked = checked,
-            onCheckedChange = { onToggle() }
+            enabled = canInteract,
+            onCheckedChange = if (canInteract) {
+                { onToggle() }
+            } else {
+                null
+            }
         )
-        Column(modifier = Modifier.padding(start = 8.dp)) {
-            Text(
-                text = item.label,
-                color = TextPrimary,
-                fontWeight = FontWeight.Medium,
-                fontSize = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(start = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = item.label,
+                    color = if (lockedOn) TextSecondary else TextPrimary,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (lockedOn) {
+                    LockSmallTag(
+                        text = "LOCKED ON",
+                        textColor = AccentAmber,
+                        bgColor = Color(0xFF2B2418)
+                    )
+                }
+            }
             Text(
                 text = item.componentString,
                 color = TextMuted,
@@ -3600,6 +3797,8 @@ private fun LocksTab(
     onCancelCooldown: (String) -> Unit,
     onConfirmCooldownUnlock: (String) -> Unit,
     onUpdateProtectedCompanions: (Set<String>) -> Unit,
+    onUpdateOverlayGuardBlockEntireScreen: (Boolean) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onUpdateChromePolicyConfig: (ChromePolicyConfig) -> Unit,
     onDnsHostInputChange: (String) -> Unit,
     onSelectDnsPresetHost: (String) -> Unit,
@@ -3643,6 +3842,33 @@ private fun LocksTab(
                         isShieldLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
                         isBusy = isCardBusy,
                         onUpdateSelectedPackages = onUpdateProtectedCompanions
+                    )
+                }
+            }
+
+            CooldownManager.LOCK_KEY_WATCHDOG -> {
+                if (!systemPolicyStatus.settingsGuardAccessibilityEnabled) {
+                    {
+                        AccessibilityEnableHintPanel(
+                            message = "Enable FocusLock Accessibility Watchdog in Android Settings first before arming Watchdog Time Lock.",
+                            isBusy = isCardBusy,
+                            onOpenAccessibilitySettings = onOpenAccessibilitySettings
+                        )
+                    }
+                } else {
+                    null
+                }
+            }
+
+            CooldownManager.LOCK_KEY_OVERLAY_GUARD -> {
+                {
+                    OverlayGuardConfigPanel(
+                        blockEntireScreen = systemPolicyStatus.overlayGuardBlockEntireScreen,
+                        isGuardLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isAccessibilityEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled,
+                        isBusy = isCardBusy,
+                        onUpdateBlockEntireScreen = onUpdateOverlayGuardBlockEntireScreen,
+                        onOpenAccessibilitySettings = onOpenAccessibilitySettings
                     )
                 }
             }
@@ -3715,6 +3941,7 @@ private fun LocksTab(
             preferredDurations = preferredDurations,
             pendingCooldowns = pendingCooldowns,
             hasInstalledSelectedCompanions = hasInstalledSelectedCompanions,
+            isSettingsGuardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled,
             expanded = batchExpanded,
             batchDurationMs = batchDurationMs,
             selectedLockKeys = batchSelectedKeys,

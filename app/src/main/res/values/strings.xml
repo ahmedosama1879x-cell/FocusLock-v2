@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_guard_accessibility_label">FocusLock Guard</string>
+    <string name="settings_guard_accessibility_description">Protects FocusLock Accessibility settings, Samsung Device Care sleeping rules, and Appear-on-top permissions while Vault locks are armed.</string>
+</resources>
