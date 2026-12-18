@@ -41,6 +41,8 @@ object CooldownManager {
     const val LOCK_KEY_TIME_TAMPER = "time_lock"
     const val LOCK_KEY_USER_CONTROL = "user_control_lock"
     const val LOCK_KEY_COMPANION_SHIELD = "companion_shield_lock"
+    const val LOCK_KEY_WATCHDOG = "watchdog_lock"
+    const val LOCK_KEY_OVERLAY_GUARD = "overlay_guard_lock"
     const val LOCK_KEY_BOOT_SHIELD_EXIT = "boot_shield_exit_lock"
     const val LOCK_KEY_PROFILE = "profile_lock"
     const val LOCK_KEY_SAFE_BOOT = "safe_boot_lock"
@@ -72,6 +74,8 @@ object CooldownManager {
         LOCK_KEY_TIME_TAMPER,
         LOCK_KEY_USER_CONTROL,
         LOCK_KEY_COMPANION_SHIELD,
+        LOCK_KEY_WATCHDOG,
+        LOCK_KEY_OVERLAY_GUARD,
         LOCK_KEY_BOOT_SHIELD_EXIT,
         LOCK_KEY_PROFILE,
         LOCK_KEY_SAFE_BOOT,

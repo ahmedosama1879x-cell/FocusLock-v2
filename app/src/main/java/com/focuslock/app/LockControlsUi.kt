@@ -289,6 +289,31 @@ internal fun buildLockFeatureSpecs(
             canDisarm = isDeviceOwner
         ),
         LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_WATCHDOG,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "Watchdog Protection Time Lock",
+            shortLabel = "WATCHDOG LOCK",
+            description = "Locks WATCHDOG tab rules against weakening and guards Settings -> Accessibility -> Installed apps -> FocusLock plus Device Care sleeping rules. Pair with Prevent Force-Stop (user_control_lock) to block force-killing the service.",
+            livePreviewText = "FocusLock Guard (Accessibility): ${if (policyStatus.settingsGuardAccessibilityEnabled) "ENABLED" else "DISABLED (Enable in Settings first)"}",
+            statusSummary = "Status: ${if (policyStatus.isWatchdogLockArmed) "LOCKED" else "OPEN"}",
+            isArmed = policyStatus.isWatchdogLockArmed,
+            canArm = true,
+            canDisarm = true
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_OVERLAY_GUARD,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "Appear-on-Top Guard (Overlay Only)",
+            shortLabel = "OVERLAY GUARD",
+            description = "Surgically blocks changing \"Appear on top\" via Accessibility Watchdog WITHOUT disabling Force Stop, Clear Data, or Uninstall on other apps.",
+            livePreviewText = "Scope: ${if (policyStatus.overlayGuardBlockEntireScreen) "Block Entire Screen" else "Protected Apps Only"} · " +
+                "FocusLock Guard: ${if (policyStatus.settingsGuardAccessibilityEnabled) "ENABLED" else "DISABLED"}",
+            statusSummary = "Status: ${if (policyStatus.isOverlayGuardLockArmed) "LOCKED" else "OPEN"}",
+            isArmed = policyStatus.isOverlayGuardLockArmed,
+            canArm = true,
+            canDisarm = true
+        ),
+        LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_APPS_CONTROL,
             section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
             title = "Global App Control Lock",
@@ -1326,6 +1351,142 @@ internal fun CompanionShieldConfigPanel(
 }
 
 @Composable
+internal fun AccessibilityEnableHintPanel(
+    message: String,
+    isBusy: Boolean,
+    onOpenAccessibilitySettings: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF2B2418))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = message,
+            color = AccentAmber,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        OutlinedButton(
+            onClick = onOpenAccessibilitySettings,
+            enabled = !isBusy,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Open Accessibility Settings", fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+internal fun OverlayGuardConfigPanel(
+    blockEntireScreen: Boolean,
+    isGuardLocked: Boolean,
+    isAccessibilityEnabled: Boolean,
+    isBusy: Boolean,
+    onUpdateBlockEntireScreen: (Boolean) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isGuardLocked) Color(0xFF1D1318) else BgSurfaceAlt)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Appear-on-Top Guard Scope",
+                color = TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (isGuardLocked) {
+                LockSmallTag(
+                    text = if (blockEntireScreen) "LOCKED FULL" else "ONE-WAY",
+                    textColor = AccentAmber,
+                    bgColor = Color(0xFF2B2418)
+                )
+            }
+        }
+
+        val canSelectEntire = !isBusy
+        val canSelectProtectedOnly = !isBusy && !(isGuardLocked && blockEntireScreen)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            CooldownChip(
+                label = "Block Entire Screen",
+                selected = blockEntireScreen,
+                enabled = canSelectEntire,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    if (!blockEntireScreen) {
+                        onUpdateBlockEntireScreen(true)
+                    }
+                }
+            )
+            CooldownChip(
+                label = if (!canSelectProtectedOnly && isGuardLocked) "Protected Only [L]" else "Protected Only",
+                selected = !blockEntireScreen,
+                enabled = canSelectProtectedOnly,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    if (blockEntireScreen) {
+                        onUpdateBlockEntireScreen(false)
+                    }
+                }
+            )
+        }
+
+        Text(
+            text = if (blockEntireScreen) {
+                "Default (strongest on One UI 7): blocks the entire \"Appear on top\" inline switch list."
+            } else {
+                "Protected Apps Only: allows toggling \"Appear on top\" for unrelated apps; blocks only FocusLock & protected companions."
+            },
+            color = TextMuted,
+            fontSize = 10.sp
+        )
+
+        if (isGuardLocked && blockEntireScreen) {
+            Text(
+                text = "Monotonic while armed: cannot weaken to Protected Apps Only until cooldown completes.",
+                color = AccentAmber,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        } else if (isGuardLocked) {
+            Text(
+                text = "You can strengthen to Block Entire Screen immediately while armed.",
+                color = AccentGreen,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        if (!isAccessibilityEnabled) {
+            OutlinedButton(
+                onClick = onOpenAccessibilitySettings,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Open Accessibility Settings", fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
 internal fun PrivateDnsConfigPanel(
     dnsHostInput: String,
     isCustomMode: Boolean,
@@ -1608,6 +1769,7 @@ internal fun BatchArmCard(
     preferredDurations: Map<String, Long>,
     pendingCooldowns: Map<String, PendingCooldown>,
     hasInstalledSelectedCompanions: Boolean,
+    isSettingsGuardEnabled: Boolean,
     expanded: Boolean,
     batchDurationMs: Long,
     selectedLockKeys: Set<String>,
@@ -1627,12 +1789,17 @@ internal fun BatchArmCard(
         armedDurations,
         preferredDurations,
         batchDurationMs,
-        hasInstalledSelectedCompanions
+        hasInstalledSelectedCompanions,
+        isSettingsGuardEnabled
     ) {
         specs.filter { spec ->
             if (!spec.isSupported) return@filter false
             if (!spec.isArmed) {
-                spec.canArm && (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasInstalledSelectedCompanions)
+                val requiresAccessibility = spec.lockKey == CooldownManager.LOCK_KEY_WATCHDOG ||
+                    spec.lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
+                spec.canArm &&
+                    (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasInstalledSelectedCompanions) &&
+                    (!requiresAccessibility || isSettingsGuardEnabled)
             } else {
                 val resolvedTargetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
                 val existingSnapMs = CooldownManager.resolveLockDurationMs(
@@ -1797,7 +1964,11 @@ internal fun BatchArmCard(
                 }
 
                 Text(
-                    text = "Select All Safe skips ADB, Install, Sideload, Apps Control, Recents, Default Apps & Private DNS (manual opt-in).",
+                    text = if (isSettingsGuardEnabled) {
+                        "Select All Safe skips ADB, Install, Sideload, Apps Control, Recents, Default Apps & Private DNS (manual opt-in)."
+                    } else {
+                        "Select All Safe skips ADB, Install, Sideload, Apps Control, Recents, Default Apps & Private DNS. Watchdog Lock & Appear-on-Top Guard skipped until FocusLock Guard Accessibility is enabled."
+                    },
                     color = TextMuted,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
@@ -1825,6 +1996,11 @@ internal fun BatchArmCard(
                             spec.lockKey == CooldownManager.LOCK_KEY_COMPANION_SHIELD &&
                                 !spec.isArmed &&
                                 !hasInstalledSelectedCompanions
+                        val missingAccessibilityGuard =
+                            (spec.lockKey == CooldownManager.LOCK_KEY_WATCHDOG ||
+                                spec.lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD) &&
+                                !spec.isArmed &&
+                                !isSettingsGuardEnabled
                         val rowSelectable = eligibleKeys.contains(spec.lockKey) && !isBusy
 
                         Row(
@@ -1918,6 +2094,16 @@ internal fun BatchArmCard(
                                         fontFamily = FontFamily.Monospace,
                                         maxLines = 1,
                                         softWrap = false
+                                    )
+                                }
+
+                                missingAccessibilityGuard -> {
+                                    Text(
+                                        text = "ENABLE ACCESSIBILITY",
+                                        color = AccentAmber,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
                                     )
                                 }
 
@@ -2358,6 +2544,25 @@ internal fun PolicyStatusOverviewCard(
                 "OPEN"
             },
             valueColor = if (policyStatus.isCompanionShieldLockArmed) AccentRed else TextMuted
+        )
+        OverviewStatusLine(
+            label = "FocusLock Guard (Accessibility)",
+            value = if (policyStatus.settingsGuardAccessibilityEnabled) "ENABLED" else "OFF",
+            valueColor = if (policyStatus.settingsGuardAccessibilityEnabled) AccentGreen else TextMuted
+        )
+        OverviewStatusLine(
+            label = "Watchdog Time Lock",
+            value = if (policyStatus.isWatchdogLockArmed) "LOCKED" else "OPEN",
+            valueColor = if (policyStatus.isWatchdogLockArmed) AccentRed else TextMuted
+        )
+        OverviewStatusLine(
+            label = "Appear-on-Top Guard",
+            value = if (policyStatus.isOverlayGuardLockArmed) {
+                if (policyStatus.overlayGuardBlockEntireScreen) "LOCKED (FULL)" else "LOCKED (APPS)"
+            } else {
+                "OPEN"
+            },
+            valueColor = if (policyStatus.isOverlayGuardLockArmed) AccentRed else TextMuted
         )
         OverviewStatusLine(
             label = "Global App Control Lock",
@@ -2874,7 +3079,7 @@ internal fun EmergencyRecoveryUnlockDialog(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Releases ADB, Installs, Sideloading, Private DNS/VPN, Recents, Default Apps & App Control Lock.",
+                        text = "Releases ADB, Installs, Sideloading, Private DNS/VPN, Recents, Default Apps, Appear-on-Top Guard & App Control Lock.",
                         color = TextSecondary,
                         fontSize = 10.sp
                     )
@@ -2904,7 +3109,7 @@ internal fun EmergencyRecoveryUnlockDialog(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Releases all 18 system, launcher, browser & DNS locks in dependency-safe order (never removes Device Owner or user data).",
+                        text = "Releases all 20 system, watchdog, overlay, launcher, browser & DNS locks in dependency-safe order (never removes Device Owner or user data).",
                         color = TextSecondary,
                         fontSize = 10.sp
                     )

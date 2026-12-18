@@ -61,6 +61,8 @@ object EmergencyRecoveryManager {
 
     private val SAFE_TEARDOWN_ORDER: List<String> = listOf(
         CooldownManager.LOCK_KEY_APPS_CONTROL,
+        CooldownManager.LOCK_KEY_OVERLAY_GUARD,
+        CooldownManager.LOCK_KEY_WATCHDOG,
         CooldownManager.LOCK_KEY_DEFAULT_APPS,
         CooldownManager.LOCK_KEY_ADB,
         CooldownManager.LOCK_KEY_SAFE_BOOT,
@@ -83,6 +85,7 @@ object EmergencyRecoveryManager {
 
     private val HIGH_IMPACT_SCOPE_KEYS: Set<String> = setOf(
         CooldownManager.LOCK_KEY_APPS_CONTROL,
+        CooldownManager.LOCK_KEY_OVERLAY_GUARD,
         CooldownManager.LOCK_KEY_DEFAULT_APPS,
         CooldownManager.LOCK_KEY_ADB,
         CooldownManager.LOCK_KEY_INSTALL,
@@ -645,6 +648,12 @@ object EmergencyRecoveryManager {
             val verifiedDisarmed = when (lockKey) {
                 CooldownManager.LOCK_KEY_APPS_CONTROL ->
                     !SystemPolicyManager.setAppsControlLock(appContext, false).status.isAppsControlLockArmed
+
+                CooldownManager.LOCK_KEY_OVERLAY_GUARD ->
+                    !SystemPolicyManager.setOverlayGuardLock(appContext, false).status.isOverlayGuardLockArmed
+
+                CooldownManager.LOCK_KEY_WATCHDOG ->
+                    !SystemPolicyManager.setWatchdogLock(appContext, false).status.isWatchdogLockArmed
 
                 CooldownManager.LOCK_KEY_DEFAULT_APPS ->
                     !SystemPolicyManager.setDefaultAppsLock(appContext, false).status.isDefaultAppsLockArmed

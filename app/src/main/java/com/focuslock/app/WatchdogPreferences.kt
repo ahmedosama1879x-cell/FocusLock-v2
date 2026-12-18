@@ -1,6 +1,8 @@
 package com.focuslock.app
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.UserManager
 import android.provider.Settings
 import android.util.Log
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.IOException
 
 private val Context.legacyDataStore by preferencesDataStore(name = "focuslock_prefs")
@@ -54,7 +57,10 @@ object WatchdogPreferences {
     private const val DE_KEY_DNS_PROVIDER_HOSTNAME = "dns_provider_hostname"
     private const val DE_KEY_DEFAULT_APP_LOCK_DURATION_MS = "default_app_lock_duration_ms"
     private const val DE_KEY_COMPANION_SHIELD_LOCK_ENABLED = "companion_shield_lock_enabled"
-    private const val DE_KEY_PROTECTED_COMPANION_PACKAGES = "protected_companion_packages"
+    internal const val DE_KEY_PROTECTED_COMPANION_PACKAGES = "protected_companion_packages"
+    internal const val DE_KEY_WATCHDOG_LOCK_ENABLED = "watchdog_lock_enabled"
+    internal const val DE_KEY_OVERLAY_GUARD_LOCK_ENABLED = "overlay_guard_lock_enabled"
+    internal const val DE_KEY_OVERLAY_GUARD_BLOCK_ENTIRE_SCREEN = "overlay_guard_block_entire_screen"
     private const val DE_KEY_UNKNOWN_SOURCES_LOCK_ENABLED = "unknown_sources_lock_enabled"
     private const val DE_KEY_APPS_CONTROL_LOCK_ENABLED = "apps_control_lock_enabled"
     private const val DE_KEY_RECOVERY_ENABLED = "recovery_enabled"
@@ -79,6 +85,7 @@ object WatchdogPreferences {
     private val hiddenPackagesStateFlow = MutableStateFlow<Set<String>>(emptySet())
     private val unlockCooldownMsStateFlow = MutableStateFlow(DEFAULT_UNLOCK_COOLDOWN_MS)
     private val hideBootShieldExitStateFlow = MutableStateFlow(false)
+    private val watchdogLockEnabledStateFlow = MutableStateFlow(false)
 
     @Volatile
     private var loadedFromDisk = false
@@ -94,6 +101,9 @@ object WatchdogPreferences {
 
     @Volatile
     private var hideBootShieldExitLoadedFromDisk = false
+
+    @Volatile
+    private var watchdogLockLoadedFromDisk = false
 
     @Volatile
     private var cachedDeContext: Context? = null
@@ -113,6 +123,24 @@ object WatchdogPreferences {
         }
         cachedDeContext = resolved
         return resolved
+    }
+
+    internal fun getDirectBootSharedPreferences(context: Context): SharedPreferences {
+        return getDeviceProtectedContext(context.applicationContext)
+            .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    /**
+     * Checks pending cooldown JSON directly under [prefsLock] without invoking CooldownManager
+     * to prevent AB-BA lock-order deadlocks with CooldownManager.cooldownLock.
+     */
+    private fun hasPendingCooldownKeyLocked(dePrefs: SharedPreferences, lockKey: String): Boolean {
+        val raw = dePrefs.getString(DE_KEY_PENDING_COOLDOWNS_JSON, "{}") ?: "{}"
+        if (raw.isBlank() || raw == "{}") return false
+        return runCatching {
+            val root = JSONObject(raw)
+            root.has(lockKey) && root.optJSONObject(lockKey) != null
+        }.getOrDefault(false)
     }
 
     private fun readDeSetLocked(context: Context): Set<String> {
@@ -206,20 +234,92 @@ object WatchdogPreferences {
         }
     }
 
-    suspend fun toggleService(context: Context, componentString: String) {
+    fun addGuardedServiceDirectBoot(context: Context, componentString: String): Boolean {
+        val trimmed = componentString.trim()
+        if (trimmed.isEmpty()) return false
         val appContext = context.applicationContext
-        withContext(Dispatchers.IO) {
+        val targetComponent = ComponentName.unflattenFromString(trimmed)
+        synchronized(prefsLock) {
+            val current = readDeSetLocked(appContext)
+            val alreadyPresent = current.any { existing ->
+                val eTrim = existing.trim()
+                if (eTrim == trimmed) {
+                    true
+                } else if (targetComponent != null) {
+                    ComponentName.unflattenFromString(eTrim) == targetComponent
+                } else {
+                    false
+                }
+            }
+            if (alreadyPresent) {
+                guardedStateFlow.value = current
+                loadedFromDisk = true
+                return true
+            }
+            val updated = current + trimmed
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putStringSet(DE_KEY_GUARDED_SERVICES, HashSet(updated))
+                .commit()
+            if (committed) {
+                guardedStateFlow.value = updated
+                loadedFromDisk = true
+                Log.i(SHIELD_TAG, "Watchdog auto-guarded service added: $trimmed")
+            } else {
+                Log.e(TAG, "Failed to auto-guard service $trimmed in DE storage")
+            }
+            return committed
+        }
+    }
+
+    suspend fun toggleService(context: Context, componentString: String): Boolean {
+        val appContext = context.applicationContext
+        val trimmed = componentString.trim()
+        if (trimmed.isEmpty()) return false
+        val targetComponent = ComponentName.unflattenFromString(trimmed)
+        val guardComponent = SettingsGuardAccessibilityService.componentName(appContext)
+        return withContext(Dispatchers.IO) {
             migrateLegacyIfNeeded(appContext)
             synchronized(prefsLock) {
-                val updated = readDeSetLocked(appContext).toMutableSet()
-                if (updated.contains(componentString)) {
-                    updated.remove(componentString)
-                } else {
-                    updated.add(componentString)
-                }
-                val immutable = updated.toSet()
                 val dePrefs = getDeviceProtectedContext(appContext)
                     .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+                val current = readDeSetLocked(appContext)
+                val matchingEntries = current.filter { existing ->
+                    val eTrim = existing.trim()
+                    if (eTrim == trimmed) {
+                        true
+                    } else if (targetComponent != null) {
+                        ComponentName.unflattenFromString(eTrim) == targetComponent
+                    } else {
+                        false
+                    }
+                }
+                val isRemoving = matchingEntries.isNotEmpty()
+                if (isRemoving) {
+                    val watchdogLocked = dePrefs.getBoolean(DE_KEY_WATCHDOG_LOCK_ENABLED, false) ||
+                        hasPendingCooldownKeyLocked(dePrefs, CooldownManager.LOCK_KEY_WATCHDOG)
+                    if (watchdogLocked) {
+                        Log.w(SHIELD_TAG, "Watchdog lock active; refused removing guarded service: $trimmed")
+                        return@withContext false
+                    }
+                    val isGuardTarget = targetComponent == guardComponent
+                    val overlayLocked = isGuardTarget && (
+                        dePrefs.getBoolean(DE_KEY_OVERLAY_GUARD_LOCK_ENABLED, false) ||
+                            hasPendingCooldownKeyLocked(dePrefs, CooldownManager.LOCK_KEY_OVERLAY_GUARD)
+                        )
+                    if (overlayLocked) {
+                        Log.w(SHIELD_TAG, "Overlay guard lock active; refused removing FocusLock Guard: $trimmed")
+                        return@withContext false
+                    }
+                }
+                val updated = current.toMutableSet()
+                if (isRemoving) {
+                    updated.removeAll(matchingEntries.toSet())
+                } else {
+                    updated.add(trimmed)
+                }
+                val immutable = updated.toSet()
                 val committed = dePrefs.edit()
                     .putStringSet(DE_KEY_GUARDED_SERVICES, HashSet(immutable))
                     .commit()
@@ -229,6 +329,7 @@ object WatchdogPreferences {
                 } else {
                     Log.e(TAG, "Failed to persist toggled guarded service to DE storage")
                 }
+                committed
             }
         }
     }
@@ -1119,6 +1220,109 @@ object WatchdogPreferences {
                 Log.e(SHIELD_TAG, "Failed to persist emergency recovery attempt/lockout state to DE storage")
             }
             return committed
+        }
+    }
+
+    fun isWatchdogLockEnabledDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = dePrefs.getBoolean(DE_KEY_WATCHDOG_LOCK_ENABLED, false)
+            watchdogLockEnabledStateFlow.value = enabled
+            watchdogLockLoadedFromDisk = true
+            return enabled
+        }
+    }
+
+    fun watchdogLockEnabledFlow(context: Context): Flow<Boolean> {
+        val appContext = context.applicationContext
+        return watchdogLockEnabledStateFlow.onStart {
+            withContext(Dispatchers.IO) {
+                if (!watchdogLockLoadedFromDisk) {
+                    isWatchdogLockEnabledDirectBoot(appContext)
+                }
+            }
+        }
+    }
+
+    fun setWatchdogLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_WATCHDOG_LOCK_ENABLED, enabled)
+                .commit()
+            if (committed) {
+                watchdogLockEnabledStateFlow.value = enabled
+                watchdogLockLoadedFromDisk = true
+                Log.i(SHIELD_TAG, "Watchdog lock preference updated: enabled=$enabled")
+            } else {
+                Log.e(SHIELD_TAG, "Failed to persist watchdogLockEnabled=$enabled to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isOverlayGuardLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_OVERLAY_GUARD_LOCK_ENABLED, defaultValue = false)
+
+    fun setOverlayGuardLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_OVERLAY_GUARD_LOCK_ENABLED,
+            enabled,
+            "overlayGuardLockEnabled"
+        )
+
+    fun isOverlayGuardBlockEntireScreenDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_OVERLAY_GUARD_BLOCK_ENTIRE_SCREEN, defaultValue = true)
+
+    fun setOverlayGuardBlockEntireScreenDirectBoot(
+        context: Context,
+        blockEntireScreen: Boolean
+    ): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            if (!blockEntireScreen) {
+                val overlayLocked = dePrefs.getBoolean(DE_KEY_OVERLAY_GUARD_LOCK_ENABLED, false) ||
+                    hasPendingCooldownKeyLocked(dePrefs, CooldownManager.LOCK_KEY_OVERLAY_GUARD)
+                if (overlayLocked) {
+                    Log.w(
+                        SHIELD_TAG,
+                        "Overlay guard lock active; refused weakening scope from Block Entire Screen to Protected Apps Only"
+                    )
+                    return false
+                }
+            }
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_OVERLAY_GUARD_BLOCK_ENTIRE_SCREEN, blockEntireScreen)
+                .commit()
+            if (committed) {
+                Log.i(
+                    SHIELD_TAG,
+                    "Overlay guard scope updated: blockEntireScreen=$blockEntireScreen"
+                )
+            } else {
+                Log.e(
+                    SHIELD_TAG,
+                    "Failed to persist overlayGuardBlockEntireScreen=$blockEntireScreen to DE storage"
+                )
+            }
+            return committed
+        }
+    }
+
+    fun isWatchdogLockLockedOrCoolingDownDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getBoolean(DE_KEY_WATCHDOG_LOCK_ENABLED, false) ||
+                hasPendingCooldownKeyLocked(dePrefs, CooldownManager.LOCK_KEY_WATCHDOG)
         }
     }
 }
