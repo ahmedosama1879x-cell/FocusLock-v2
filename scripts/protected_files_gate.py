@@ -10,7 +10,7 @@ import json
 import sys
 
 PROTECTED_SUFFIXES = (
-    # "AndroidManifest.xml",
+    "AndroidManifest.xml",
     "DeviceOwnerReceiver.kt",
     "BootReceiver.kt",
     "AccessibilityWatchdogService.kt",
@@ -24,7 +24,7 @@ PROTECTED_SUFFIXES = (
 
 PROTECTED_CONTAINS = (
     ".github/workflows/",
-    # "/res/xml/",
+    "/res/xml/",
 )
 
 
