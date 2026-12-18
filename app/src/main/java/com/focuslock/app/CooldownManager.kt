@@ -35,6 +35,12 @@ object CooldownManager {
     const val LOCK_KEY_PROFILE = "profile_lock"
     const val LOCK_KEY_SAFE_BOOT = "safe_boot_lock"
     const val LOCK_KEY_ADB = "adb_lock"
+    const val LOCK_KEY_LAUNCHER = "launcher_lock"
+    const val LOCK_KEY_DEFAULT_APPS = "default_apps_lock"
+    const val LOCK_KEY_RECENTS = "recents_lock"
+    const val LOCK_KEY_BROWSER = "browser_lock"
+    const val LOCK_KEY_CHROME_POLICY = "chrome_policy_lock"
+    const val LOCK_KEY_DNS = "dns_lock"
 
     val ALL_LOCK_KEYS: List<String> = listOf(
         LOCK_KEY_INSTALL,
@@ -45,7 +51,13 @@ object CooldownManager {
         LOCK_KEY_BOOT_SHIELD_EXIT,
         LOCK_KEY_PROFILE,
         LOCK_KEY_SAFE_BOOT,
-        LOCK_KEY_ADB
+        LOCK_KEY_ADB,
+        LOCK_KEY_LAUNCHER,
+        LOCK_KEY_DEFAULT_APPS,
+        LOCK_KEY_RECENTS,
+        LOCK_KEY_BROWSER,
+        LOCK_KEY_CHROME_POLICY,
+        LOCK_KEY_DNS
     )
 
     const val DURATION_30S_MS = 30_000L
@@ -63,6 +75,7 @@ object CooldownManager {
     const val TWENTY_FOUR_HOURS_MS = DURATION_24H_MS
     const val MINIMUM_HIGH_SECURITY_DURATION_MS = DURATION_12H_MS
     const val INSTALL_LOCK_CONFIRM_MIN_DURATION_MS = DURATION_12H_MS
+    const val DNS_LOCK_CONFIRM_MIN_DURATION_MS = DURATION_12H_MS
     const val MULTI_DAY_MIN_DURATION_MS = DURATION_3D_MS
 
     val HIGH_SECURITY_LOCK_KEYS: Set<String> = setOf(
@@ -72,7 +85,10 @@ object CooldownManager {
 
     val SAFE_BATCH_EXCLUDED_LOCK_KEYS: Set<String> = setOf(
         LOCK_KEY_ADB,
-        LOCK_KEY_INSTALL
+        LOCK_KEY_INSTALL,
+        LOCK_KEY_RECENTS,
+        LOCK_KEY_DEFAULT_APPS,
+        LOCK_KEY_DNS
     )
 
     val STANDARD_PRESETS: List<CooldownPreset> = listOf(

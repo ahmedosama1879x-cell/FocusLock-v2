@@ -42,9 +42,20 @@ object WatchdogPreferences {
     private const val DE_KEY_PREFERRED_LOCK_DURATIONS_JSON = "preferred_lock_durations_json"
     private const val DE_KEY_INSTALL_LOCK_ENABLED = "install_lock_enabled"
     private const val DE_KEY_UNINSTALL_LOCK_ENABLED = "uninstall_lock_enabled"
+    private const val DE_KEY_LAUNCHER_LOCK_ENABLED = "launcher_lock_enabled"
+    private const val DE_KEY_DEFAULT_APPS_LOCK_ENABLED = "default_apps_lock_enabled"
+    private const val DE_KEY_RECENTS_LOCK_ENABLED = "recents_lock_enabled"
+    private const val DE_KEY_BROWSER_LOCK_ENABLED = "browser_lock_enabled"
+    private const val DE_KEY_BROWSER_LOCK_SUSPENDED_PACKAGES = "browser_lock_suspended_packages"
+    private const val DE_KEY_USER_SUSPENDED_PACKAGES = "user_suspended_packages"
+    private const val DE_KEY_CHROME_POLICY_LOCK_ENABLED = "chrome_policy_lock_enabled"
+    private const val DE_KEY_CHROME_POLICY_CONFIG_JSON = "chrome_policy_config_json"
+    private const val DE_KEY_DNS_LOCK_ENABLED = "dns_lock_enabled"
+    private const val DE_KEY_DNS_PROVIDER_HOSTNAME = "dns_provider_hostname"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
+    const val DEFAULT_DNS_PROVIDER_HOSTNAME = "family.adguard-dns.com"
 
     private val LEGACY_GUARDED_SERVICES_KEY = stringSetPreferencesKey("guarded_services")
 
@@ -691,6 +702,217 @@ object WatchdogPreferences {
                 .commit()
             if (!committed) {
                 Log.e(SHIELD_TAG, "Failed to persist uninstallLockEnabled=$enabled to DE storage")
+            }
+            return committed
+        }
+    }
+
+    private fun readBooleanDirectBoot(context: Context, key: String, defaultValue: Boolean = false): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getBoolean(key, defaultValue)
+        }
+    }
+
+    private fun writeBooleanDirectBoot(context: Context, key: String, value: Boolean, label: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(key, value)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist $label=$value to DE storage")
+            }
+            return committed
+        }
+    }
+
+    private fun readStringSetDirectBoot(context: Context, key: String): Set<String> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getStringSet(key, null)?.toSet() ?: emptySet()
+        }
+    }
+
+    private fun writeStringSetDirectBoot(
+        context: Context,
+        key: String,
+        values: Set<String>,
+        label: String
+    ): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putStringSet(key, HashSet(values))
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist $label (size=${values.size}) to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isLauncherLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_LAUNCHER_LOCK_ENABLED)
+
+    fun setLauncherLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_LAUNCHER_LOCK_ENABLED, enabled, "launcherLockEnabled")
+
+    fun isDefaultAppsLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_DEFAULT_APPS_LOCK_ENABLED)
+
+    fun setDefaultAppsLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_DEFAULT_APPS_LOCK_ENABLED, enabled, "defaultAppsLockEnabled")
+
+    fun isRecentsLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_RECENTS_LOCK_ENABLED)
+
+    fun setRecentsLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_RECENTS_LOCK_ENABLED, enabled, "recentsLockEnabled")
+
+    fun isBrowserLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_BROWSER_LOCK_ENABLED)
+
+    fun setBrowserLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_BROWSER_LOCK_ENABLED, enabled, "browserLockEnabled")
+
+    fun getBrowserLockSuspendedPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_BROWSER_LOCK_SUSPENDED_PACKAGES)
+
+    fun setBrowserLockSuspendedPackagesDirectBoot(context: Context, packages: Set<String>): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_BROWSER_LOCK_SUSPENDED_PACKAGES,
+            packages,
+            "browserLockSuspendedPackages"
+        )
+
+    fun addBrowserLockSuspendedPackagesDirectBoot(
+        context: Context,
+        packages: Collection<String>
+    ): Boolean {
+        if (packages.isEmpty()) return true
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val updated = readStringSetDirectBoot(appContext, DE_KEY_BROWSER_LOCK_SUSPENDED_PACKAGES)
+                .toMutableSet()
+            updated.addAll(packages)
+            return writeStringSetDirectBoot(
+                appContext,
+                DE_KEY_BROWSER_LOCK_SUSPENDED_PACKAGES,
+                updated.toSet(),
+                "browserLockSuspendedPackages"
+            )
+        }
+    }
+
+    fun clearBrowserLockSuspendedPackagesDirectBoot(context: Context): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_BROWSER_LOCK_SUSPENDED_PACKAGES,
+            emptySet(),
+            "browserLockSuspendedPackages"
+        )
+
+    fun getUserSuspendedPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_USER_SUSPENDED_PACKAGES)
+
+    fun addUserSuspendedPackageDirectBoot(context: Context, packageName: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val updated = readStringSetDirectBoot(appContext, DE_KEY_USER_SUSPENDED_PACKAGES)
+                .toMutableSet()
+            updated.add(packageName)
+            return writeStringSetDirectBoot(
+                appContext,
+                DE_KEY_USER_SUSPENDED_PACKAGES,
+                updated.toSet(),
+                "userSuspendedPackages"
+            )
+        }
+    }
+
+    fun removeUserSuspendedPackageDirectBoot(context: Context, packageName: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val updated = readStringSetDirectBoot(appContext, DE_KEY_USER_SUSPENDED_PACKAGES)
+                .toMutableSet()
+            if (!updated.remove(packageName)) return true
+            return writeStringSetDirectBoot(
+                appContext,
+                DE_KEY_USER_SUSPENDED_PACKAGES,
+                updated.toSet(),
+                "userSuspendedPackages"
+            )
+        }
+    }
+
+    fun isChromePolicyLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_CHROME_POLICY_LOCK_ENABLED)
+
+    fun setChromePolicyLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_CHROME_POLICY_LOCK_ENABLED, enabled, "chromePolicyLockEnabled")
+
+    fun getChromePolicyConfigJsonDirectBoot(context: Context): String {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getString(DE_KEY_CHROME_POLICY_CONFIG_JSON, "{}") ?: "{}"
+        }
+    }
+
+    fun setChromePolicyConfigJsonDirectBoot(context: Context, json: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_CHROME_POLICY_CONFIG_JSON, json)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist chromePolicyConfigJson to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isDnsLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_DNS_LOCK_ENABLED)
+
+    fun setDnsLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_DNS_LOCK_ENABLED, enabled, "dnsLockEnabled")
+
+    fun getDnsProviderHostnameDirectBoot(context: Context): String {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getString(DE_KEY_DNS_PROVIDER_HOSTNAME, DEFAULT_DNS_PROVIDER_HOSTNAME)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: DEFAULT_DNS_PROVIDER_HOSTNAME
+        }
+    }
+
+    fun setDnsProviderHostnameDirectBoot(context: Context, hostname: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_DNS_PROVIDER_HOSTNAME, hostname)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist dnsProviderHostname=$hostname to DE storage")
             }
             return committed
         }

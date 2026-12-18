@@ -1,7 +1,12 @@
 package com.focuslock.app
 
 import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.os.Build
 import android.os.UserManager
 import android.util.Log
@@ -29,7 +34,17 @@ data class SystemPolicyStatus(
     val installOwnRestricted: Boolean = false,
     val uninstallRestricted: Boolean = false,
     val uninstallOwnRestricted: Boolean = false,
-    val focusLockUninstallBlocked: Boolean = false
+    val focusLockUninstallBlocked: Boolean = false,
+    val activeHomeDisplay: String = "Unset / Resolver",
+    val activeHomePackage: String? = null,
+    val focusLauncherInstalledAndReady: Boolean = false,
+    val launcherLockPrefEnabled: Boolean = false,
+    val defaultAppsSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+    val defaultAppsRestricted: Boolean = false,
+    val defaultAppsOwnRestricted: Boolean = false,
+    val oneUiHomeInstalled: Boolean = false,
+    val oneUiHomeSuspended: Boolean = false,
+    val browserDns: BrowserDnsStatus = BrowserDnsStatus()
 ) {
     val isInstallLockArmed: Boolean
         get() = installOwnRestricted || installRestricted
@@ -52,6 +67,26 @@ data class SystemPolicyStatus(
 
     val isAdbLockArmed: Boolean
         get() = adbOwnRestricted || adbRestricted
+
+    val isLauncherLockArmed: Boolean
+        get() = launcherLockPrefEnabled &&
+            focusLauncherInstalledAndReady &&
+            activeHomePackage == SystemPolicyManager.FOCUS_LAUNCHER_PACKAGE
+
+    val isDefaultAppsLockArmed: Boolean
+        get() = defaultAppsSupported && (defaultAppsOwnRestricted || defaultAppsRestricted)
+
+    val isRecentsLockArmed: Boolean
+        get() = oneUiHomeSuspended
+
+    val isBrowserLockArmed: Boolean
+        get() = browserDns.isBrowserLockArmed
+
+    val isChromePolicyLockArmed: Boolean
+        get() = browserDns.isChromePolicyLockArmed
+
+    val isDnsLockArmed: Boolean
+        get() = browserDns.isDnsLockArmed
 }
 
 @Immutable
@@ -64,14 +99,24 @@ data class SystemPolicyResult(
 object SystemPolicyManager {
 
     private const val TAG = "FocusLock"
+    const val FOCUS_LAUNCHER_PACKAGE = "com.focus.launcher"
+    const val ONE_UI_HOME_PACKAGE = "com.sec.android.app.launcher"
+
+    private fun buildHomeIntent(): Intent {
+        return Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+        }
+    }
 
     fun getSystemPolicyStatus(context: Context): SystemPolicyStatus {
         val appContext = context.applicationContext
+        val pm = appContext.packageManager
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
         val um = appContext.getSystemService(UserManager::class.java)
         val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
         val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
         val isApi30 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val isApi34 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         val isApi35 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
 
         val ownRestrictions = if (isOwner && dpm != null && admin != null) {
@@ -164,6 +209,39 @@ object SystemPolicyManager {
 
         val focusLockUserControlDisabled = userControlDisabledPackages.contains(appContext.packageName)
 
+        val (activeHomeDisplay, activeHomePkg) =
+            BrowserDnsPolicyManager.resolveDefaultAppDisplay(pm, buildHomeIntent())
+        val focusEnabled = BrowserDnsPolicyManager.isPackageInstalledAndEnabled(pm, FOCUS_LAUNCHER_PACKAGE)
+        val (focusHidden, focusSuspended) = BrowserDnsPolicyManager.isPackageHiddenOrSuspended(
+            dpm,
+            admin,
+            FOCUS_LAUNCHER_PACKAGE
+        )
+        val focusLauncherReady = focusEnabled && !focusHidden && !focusSuspended
+        val launcherLockPrefEnabled = WatchdogPreferences.isLauncherLockEnabledDirectBoot(appContext)
+
+        val defaultAppsRestricted = if (isApi34) {
+            runCatching {
+                um?.hasUserRestriction(UserManager.DISALLOW_CONFIG_DEFAULT_APPS) == true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        val defaultAppsOwnRestricted = if (isApi34) {
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_CONFIG_DEFAULT_APPS, false) == true
+        } else {
+            false
+        }
+
+        val oneUiHomeInstalled = BrowserDnsPolicyManager.isPackageInstalled(pm, ONE_UI_HOME_PACKAGE)
+        val oneUiHomeSuspended = if (isOwner && dpm != null && admin != null && oneUiHomeInstalled) {
+            runCatching { dpm.isPackageSuspended(admin, ONE_UI_HOME_PACKAGE) }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val browserDnsStatus = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
+
         return SystemPolicyStatus(
             autoTimeEnabled = autoTimeEnabled,
             autoTimeZoneEnabled = autoTimeZoneEnabled,
@@ -185,7 +263,17 @@ object SystemPolicyManager {
             installOwnRestricted = installOwnRestricted,
             uninstallRestricted = uninstallRestricted,
             uninstallOwnRestricted = uninstallOwnRestricted,
-            focusLockUninstallBlocked = focusLockUninstallBlocked
+            focusLockUninstallBlocked = focusLockUninstallBlocked,
+            activeHomeDisplay = activeHomeDisplay,
+            activeHomePackage = activeHomePkg,
+            focusLauncherInstalledAndReady = focusLauncherReady,
+            launcherLockPrefEnabled = launcherLockPrefEnabled,
+            defaultAppsSupported = isApi34,
+            defaultAppsRestricted = defaultAppsRestricted,
+            defaultAppsOwnRestricted = defaultAppsOwnRestricted,
+            oneUiHomeInstalled = oneUiHomeInstalled,
+            oneUiHomeSuspended = oneUiHomeSuspended,
+            browserDns = browserDnsStatus
         )
     }
 
@@ -204,6 +292,12 @@ object SystemPolicyManager {
         if (status.isProfileBlockArmed) active.add(CooldownManager.LOCK_KEY_PROFILE)
         if (status.isSafeBootLockArmed) active.add(CooldownManager.LOCK_KEY_SAFE_BOOT)
         if (status.isAdbLockArmed) active.add(CooldownManager.LOCK_KEY_ADB)
+        if (status.isLauncherLockArmed) active.add(CooldownManager.LOCK_KEY_LAUNCHER)
+        if (status.isDefaultAppsLockArmed) active.add(CooldownManager.LOCK_KEY_DEFAULT_APPS)
+        if (status.isRecentsLockArmed) active.add(CooldownManager.LOCK_KEY_RECENTS)
+        if (status.isBrowserLockArmed) active.add(CooldownManager.LOCK_KEY_BROWSER)
+        if (status.isChromePolicyLockArmed) active.add(CooldownManager.LOCK_KEY_CHROME_POLICY)
+        if (status.isDnsLockArmed) active.add(CooldownManager.LOCK_KEY_DNS)
         return active
     }
 
@@ -694,6 +788,335 @@ object SystemPolicyManager {
 
         return SystemPolicyResult(
             success = ownMatches && effectiveMatches && selfBlockMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    private fun resolveFocusLauncherHomeComponent(pm: PackageManager): ComponentName? {
+        val homeIntent = buildHomeIntent()
+        val candidates = ArrayList<ResolveInfo>()
+        candidates.addAll(
+            BrowserDnsPolicyManager.queryIntentActivitiesCompat(
+                pm = pm,
+                intent = homeIntent,
+                flags = PackageManager.MATCH_DEFAULT_ONLY
+            )
+        )
+        if (candidates.none { it.activityInfo?.packageName == FOCUS_LAUNCHER_PACKAGE }) {
+            candidates.addAll(
+                BrowserDnsPolicyManager.queryIntentActivitiesCompat(
+                    pm = pm,
+                    intent = homeIntent,
+                    flags = PackageManager.MATCH_ALL
+                )
+            )
+        }
+        val best = candidates
+            .filter { info ->
+                val ai = info.activityInfo ?: return@filter false
+                ai.packageName == FOCUS_LAUNCHER_PACKAGE &&
+                    ai.enabled &&
+                    ai.exported &&
+                    ai.applicationInfo?.enabled == true &&
+                    ai.name.isNotBlank()
+            }
+            .maxWithOrNull(compareBy<ResolveInfo> { it.priority }.thenBy { it.preferredOrder })
+            ?: return null
+        val ai = best.activityInfo ?: return null
+        return ComponentName(ai.packageName, ai.name)
+    }
+
+    fun setLauncherLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val pm = appContext.packageManager
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.e(TAG, "setLauncherLock($enabled): DevicePolicyManager unavailable")
+            return SystemPolicyResult(false, status, "DevicePolicyManager unavailable")
+        }
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.w(TAG, "setLauncherLock($enabled): FocusLock is not Device Owner")
+            return SystemPolicyResult(false, status, "FocusLock is not set as Device Owner")
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+
+        if (enabled) {
+            val focusEnabled = BrowserDnsPolicyManager.isPackageInstalledAndEnabled(
+                pm,
+                FOCUS_LAUNCHER_PACKAGE
+            )
+            val (focusHidden, focusSuspended) = BrowserDnsPolicyManager.isPackageHiddenOrSuspended(
+                dpm,
+                admin,
+                FOCUS_LAUNCHER_PACKAGE
+            )
+            if (!focusEnabled || focusHidden || focusSuspended) {
+                val status = getSystemPolicyStatus(appContext)
+                return SystemPolicyResult(
+                    success = false,
+                    status = status,
+                    errorMessage = "Install, enable, and unsuspend Focus Launcher ($FOCUS_LAUNCHER_PACKAGE) before locking default launcher."
+                )
+            }
+
+            val homeComponent = resolveFocusLauncherHomeComponent(pm)
+            if (homeComponent == null) {
+                val status = getSystemPolicyStatus(appContext)
+                return SystemPolicyResult(
+                    success = false,
+                    status = status,
+                    errorMessage = "Could not resolve an exported HOME activity for $FOCUS_LAUNCHER_PACKAGE."
+                )
+            }
+
+            return try {
+                val filter = IntentFilter(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                }
+                dpm.addPersistentPreferredActivity(admin, filter, homeComponent)
+                val resolvedHomePkg = BrowserDnsPolicyManager.resolveActivityCompat(
+                    pm = pm,
+                    intent = buildHomeIntent(),
+                    flags = PackageManager.MATCH_DEFAULT_ONLY
+                )?.activityInfo?.packageName
+                if (resolvedHomePkg != FOCUS_LAUNCHER_PACKAGE) {
+                    runCatching {
+                        dpm.clearPackagePersistentPreferredActivities(admin, FOCUS_LAUNCHER_PACKAGE)
+                    }
+                    WatchdogPreferences.setLauncherLockEnabledDirectBoot(appContext, false)
+                    val verified = getSystemPolicyStatus(appContext)
+                    val msg = "Verification failed: HOME resolved to ${resolvedHomePkg ?: "Unset"} instead of $FOCUS_LAUNCHER_PACKAGE"
+                    Log.e(TAG, "setLauncherLock(true): $msg")
+                    SystemPolicyResult(success = false, status = verified, errorMessage = msg)
+                } else {
+                    WatchdogPreferences.setLauncherLockEnabledDirectBoot(appContext, true)
+                    val verified = getSystemPolicyStatus(appContext)
+                    Log.i(
+                        TAG,
+                        "setLauncherLock(true): pinned $homeComponent (activeHome=${verified.activeHomeDisplay})"
+                    )
+                    SystemPolicyResult(
+                        success = verified.isLauncherLockArmed,
+                        status = verified,
+                        errorMessage = if (verified.isLauncherLockArmed) null else "Launcher lock verification mismatch"
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "setLauncherLock(true) failed", e)
+                runCatching {
+                    dpm.clearPackagePersistentPreferredActivities(admin, FOCUS_LAUNCHER_PACKAGE)
+                }
+                val status = getSystemPolicyStatus(appContext)
+                SystemPolicyResult(
+                    success = false,
+                    status = status,
+                    errorMessage = "Lock Default Launcher failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                )
+            }
+        } else {
+            val oneUiSuspendedNow = runCatching {
+                dpm.isPackageSuspended(admin, ONE_UI_HOME_PACKAGE)
+            }.getOrDefault(false)
+            if (oneUiSuspendedNow) {
+                val status = getSystemPolicyStatus(appContext)
+                Log.w(TAG, "setLauncherLock(false) blocked by safety interlock: $ONE_UI_HOME_PACKAGE is suspended")
+                return SystemPolicyResult(
+                    success = false,
+                    status = status,
+                    errorMessage = "Unlock Block Recent Apps first before releasing the default launcher."
+                )
+            }
+
+            return try {
+                dpm.clearPackagePersistentPreferredActivities(admin, FOCUS_LAUNCHER_PACKAGE)
+                WatchdogPreferences.setLauncherLockEnabledDirectBoot(appContext, false)
+                val verified = getSystemPolicyStatus(appContext)
+                Log.i(
+                    TAG,
+                    "setLauncherLock(false): cleared persistent preferred launcher (activeHome=${verified.activeHomeDisplay})"
+                )
+                SystemPolicyResult(
+                    success = !verified.isLauncherLockArmed,
+                    status = verified,
+                    errorMessage = if (!verified.isLauncherLockArmed) null else "Failed to clear default launcher lock"
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "setLauncherLock(false) failed", e)
+                val status = getSystemPolicyStatus(appContext)
+                SystemPolicyResult(
+                    success = false,
+                    status = status,
+                    errorMessage = "Unlock Default Launcher failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                )
+            }
+        }
+    }
+
+    fun setDefaultAppsLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val status = getSystemPolicyStatus(appContext)
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "Requires Android 14+ (API 34+)"
+            )
+        }
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.e(TAG, "setDefaultAppsLock($enabled): DevicePolicyManager unavailable")
+            return SystemPolicyResult(false, status, "DevicePolicyManager unavailable")
+        }
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.w(TAG, "setDefaultAppsLock($enabled): FocusLock is not Device Owner")
+            return SystemPolicyResult(false, status, "FocusLock is not set as Device Owner")
+        }
+
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val preStatus = getSystemPolicyStatus(appContext)
+        val errors = ArrayList<String>()
+
+        try {
+            if (enabled) {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_DEFAULT_APPS)
+            } else {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_DEFAULT_APPS)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "setDefaultAppsLock($enabled): DISALLOW_CONFIG_DEFAULT_APPS update failed", e)
+            errors.add("DISALLOW_CONFIG_DEFAULT_APPS: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        }
+
+        var verified = getSystemPolicyStatus(appContext)
+        val ownMatches = verified.defaultAppsOwnRestricted == enabled
+        val effectiveMatches = verified.defaultAppsRestricted == enabled
+        if (ownMatches && effectiveMatches) {
+            WatchdogPreferences.setDefaultAppsLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            if (enabled && !preStatus.defaultAppsOwnRestricted) {
+                runCatching {
+                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_DEFAULT_APPS)
+                }
+                verified = getSystemPolicyStatus(appContext)
+            }
+            errors.add(
+                "Verification mismatch: expected DISALLOW_CONFIG_DEFAULT_APPS=$enabled, " +
+                    "own=${verified.defaultAppsOwnRestricted}, effective=${verified.defaultAppsRestricted}"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setDefaultAppsLock(enabled=$enabled): own=${verified.defaultAppsOwnRestricted}, " +
+                "effective=${verified.defaultAppsRestricted}, error=${errorSummary ?: "none"}"
+        )
+        return SystemPolicyResult(
+            success = ownMatches && effectiveMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun setRecentsLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val pm = appContext.packageManager
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.e(TAG, "setRecentsLock($enabled): DevicePolicyManager unavailable")
+            return SystemPolicyResult(false, status, "DevicePolicyManager unavailable")
+        }
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.w(TAG, "setRecentsLock($enabled): FocusLock is not Device Owner")
+            return SystemPolicyResult(false, status, "FocusLock is not set as Device Owner")
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val preStatus = getSystemPolicyStatus(appContext)
+
+        if (enabled) {
+            // Mandatory 3-point safety gate before suspending One UI Home (com.sec.android.app.launcher)
+            val resolvedHomePkg = BrowserDnsPolicyManager.resolveActivityCompat(
+                pm = pm,
+                intent = buildHomeIntent(),
+                flags = PackageManager.MATCH_DEFAULT_ONLY
+            )?.activityInfo?.packageName
+            val launcherPrefArmed = WatchdogPreferences.isLauncherLockEnabledDirectBoot(appContext)
+
+            if (!preStatus.focusLauncherInstalledAndReady ||
+                resolvedHomePkg != FOCUS_LAUNCHER_PACKAGE ||
+                !launcherPrefArmed
+            ) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "Arm Lock Default Launcher ($FOCUS_LAUNCHER_PACKAGE) first before blocking Recent Apps."
+                )
+            }
+            if (CooldownManager.getPendingCooldown(appContext, CooldownManager.LOCK_KEY_LAUNCHER) != null) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "Cancel the pending unlock on Lock Default Launcher before blocking Recent Apps."
+                )
+            }
+            if (!preStatus.oneUiHomeInstalled) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "One UI Home ($ONE_UI_HOME_PACKAGE) is not installed on this device."
+                )
+            }
+        }
+
+        val errors = ArrayList<String>()
+        var unappliedPackages: Set<String> = emptySet()
+        try {
+            unappliedPackages = dpm.setPackagesSuspended(
+                admin,
+                arrayOf(ONE_UI_HOME_PACKAGE),
+                enabled
+            )?.toSet() ?: emptySet()
+        } catch (e: Exception) {
+            Log.e(TAG, "setRecentsLock($enabled): setPackagesSuspended($ONE_UI_HOME_PACKAGE) failed", e)
+            errors.add("setPackagesSuspended: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        }
+
+        var verified = getSystemPolicyStatus(appContext)
+        val suspendedMatches = !unappliedPackages.contains(ONE_UI_HOME_PACKAGE) &&
+            verified.oneUiHomeSuspended == enabled
+        if (suspendedMatches && errors.isEmpty()) {
+            WatchdogPreferences.setRecentsLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            if (enabled && !preStatus.oneUiHomeSuspended && verified.oneUiHomeSuspended) {
+                runCatching {
+                    dpm.setPackagesSuspended(admin, arrayOf(ONE_UI_HOME_PACKAGE), false)
+                }
+                verified = getSystemPolicyStatus(appContext)
+            }
+            if (!suspendedMatches) {
+                errors.add(
+                    "Verification mismatch: expected $ONE_UI_HOME_PACKAGE suspended=$enabled, " +
+                        "actual=${verified.oneUiHomeSuspended}, unapplied=$unappliedPackages"
+                )
+            }
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setRecentsLock(enabled=$enabled): oneUiHomeSuspended=${verified.oneUiHomeSuspended}, " +
+                "unapplied=$unappliedPackages, error=${errorSummary ?: "none"}"
+        )
+        return SystemPolicyResult(
+            success = suspendedMatches && errors.isEmpty(),
             status = verified,
             errorMessage = errorSummary
         )

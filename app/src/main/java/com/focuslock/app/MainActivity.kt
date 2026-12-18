@@ -699,7 +699,8 @@ private data class LockPolicySnapshot(
     val pendingCooldowns: Map<String, PendingCooldown>,
     val remainingByKey: Map<String, Long>,
     val armedDurations: Map<String, Long>,
-    val preferredDurations: Map<String, Long>
+    val preferredDurations: Map<String, Long>,
+    val autoSuspendedBrowsers: Boolean = false
 )
 
 private data class LockMutationOutcome(
@@ -719,11 +720,31 @@ private fun lockDisplayTitle(lockKey: String): String {
         CooldownManager.LOCK_KEY_PROFILE -> "Block Private Space & New Users"
         CooldownManager.LOCK_KEY_SAFE_BOOT -> "Safe Mode Lock"
         CooldownManager.LOCK_KEY_ADB -> "ADB Debugging Lock"
+        CooldownManager.LOCK_KEY_LAUNCHER -> "Lock Default Launcher"
+        CooldownManager.LOCK_KEY_DEFAULT_APPS -> "Lock Default Apps Settings"
+        CooldownManager.LOCK_KEY_RECENTS -> "Block Recent Apps"
+        CooldownManager.LOCK_KEY_BROWSER -> "Chrome-Only Browser Lock"
+        CooldownManager.LOCK_KEY_CHROME_POLICY -> "Managed Chrome Policy Lock"
+        CooldownManager.LOCK_KEY_DNS -> "Custom Private DNS & VPN Lock"
         else -> lockKey
     }
 }
 
+private fun batchExecutionOrder(lockKey: String): Int {
+    return when (lockKey) {
+        CooldownManager.LOCK_KEY_LAUNCHER -> 10
+        CooldownManager.LOCK_KEY_BROWSER -> 20
+        CooldownManager.LOCK_KEY_CHROME_POLICY -> 25
+        CooldownManager.LOCK_KEY_DNS -> 30
+        CooldownManager.LOCK_KEY_DEFAULT_APPS -> 40
+        CooldownManager.LOCK_KEY_RECENTS -> 50
+        CooldownManager.LOCK_KEY_ADB -> 100
+        else -> 60
+    }
+}
+
 private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
+    val autoSuspendedBrowsers = BrowserDnsPolicyManager.sweepAndEnforceSecondaryBrowsersIfArmed(appContext)
     val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
     val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
     val bootShieldNow = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)
@@ -762,14 +783,16 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
         pendingCooldowns = pending,
         remainingByKey = remaining,
         armedDurations = armed,
-        preferredDurations = preferred
+        preferredDurations = preferred,
+        autoSuspendedBrowsers = autoSuspendedBrowsers
     )
 }
 
 private fun armLockKeyOnIo(
     appContext: Context,
     lockKey: String,
-    requestedDurationMs: Long
+    requestedDurationMs: Long,
+    dnsHostOverride: String? = null
 ): LockMutationOutcome {
     val preStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
     val wasAlreadyArmed = SystemPolicyManager.getActiveLockKeys(
@@ -893,6 +916,60 @@ private fun armLockKeyOnIo(
             )
         }
 
+        CooldownManager.LOCK_KEY_LAUNCHER -> {
+            val res = SystemPolicyManager.setLauncherLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isLauncherLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_DEFAULT_APPS -> {
+            val res = SystemPolicyManager.setDefaultAppsLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isDefaultAppsLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_RECENTS -> {
+            val res = SystemPolicyManager.setRecentsLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isRecentsLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_BROWSER -> {
+            val res = BrowserDnsPolicyManager.setBrowserLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.isArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_CHROME_POLICY -> {
+            val res = BrowserDnsPolicyManager.setChromePolicyLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.isArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_DNS -> {
+            val res = BrowserDnsPolicyManager.armDnsLock(appContext, dnsHostOverride)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.isArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
         else -> LockMutationOutcome(
             success = false,
             verifiedArmed = false,
@@ -914,6 +991,13 @@ private fun unlockLockKeyOnIo(
     appContext: Context,
     lockKey: String
 ): Pair<Boolean, String?> {
+    if (lockKey == CooldownManager.LOCK_KEY_LAUNCHER) {
+        val liveStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
+        if (liveStatus.isRecentsLockArmed) {
+            return false to "Unlock Block Recent Apps first before releasing the default launcher."
+        }
+    }
+
     if (!CooldownManager.isReadyToUnlock(appContext, lockKey)) {
         val rem = CooldownManager.getRemainingMs(appContext, lockKey)
         return false to "Cooldown still active (${CooldownManager.formatRemainingTime(rem)} remaining)."
@@ -965,6 +1049,36 @@ private fun unlockLockKeyOnIo(
         CooldownManager.LOCK_KEY_ADB -> {
             val res = SystemPolicyManager.setAdbLock(appContext, false)
             (!res.status.isAdbLockArmed) to (res.errorMessage ?: "Failed to unlock ADB Debugging Lock")
+        }
+
+        CooldownManager.LOCK_KEY_LAUNCHER -> {
+            val res = SystemPolicyManager.setLauncherLock(appContext, false)
+            (!res.status.isLauncherLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Default Launcher Lock")
+        }
+
+        CooldownManager.LOCK_KEY_DEFAULT_APPS -> {
+            val res = SystemPolicyManager.setDefaultAppsLock(appContext, false)
+            (!res.status.isDefaultAppsLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Default Apps Lock")
+        }
+
+        CooldownManager.LOCK_KEY_RECENTS -> {
+            val res = SystemPolicyManager.setRecentsLock(appContext, false)
+            (!res.status.isRecentsLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Recent Apps Block")
+        }
+
+        CooldownManager.LOCK_KEY_BROWSER -> {
+            val res = BrowserDnsPolicyManager.setBrowserLock(appContext, false)
+            (!res.isArmed && res.success) to (res.errorMessage ?: "Failed to unlock Chrome-Only Browser Lock")
+        }
+
+        CooldownManager.LOCK_KEY_CHROME_POLICY -> {
+            val res = BrowserDnsPolicyManager.setChromePolicyLock(appContext, false)
+            (!res.isArmed && res.success) to (res.errorMessage ?: "Failed to unlock Managed Chrome Policy Lock")
+        }
+
+        CooldownManager.LOCK_KEY_DNS -> {
+            val res = BrowserDnsPolicyManager.disarmDnsLock(appContext)
+            (!res.isArmed && res.success) to (res.errorMessage ?: "Failed to unlock Private DNS & VPN Lock")
         }
 
         else -> false to "Unknown lock key: $lockKey"
@@ -1040,6 +1154,10 @@ private fun FocusLockApp(
     var batchDurationMs by rememberSaveable { mutableLongStateOf(CooldownManager.DURATION_30S_MS) }
     var batchSelectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingConfirmation by remember { mutableStateOf<PendingArmConfirmation?>(null) }
+    var dnsHostInput by rememberSaveable {
+        mutableStateOf(WatchdogPreferences.DEFAULT_DNS_PROVIDER_HOSTNAME)
+    }
+    var dnsHostEditedLocally by rememberSaveable { mutableStateOf(false) }
 
     var isUnhidingAll by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -1076,15 +1194,6 @@ private fun FocusLockApp(
         )
     }
 
-    fun applyLockSnapshot(snapshot: LockPolicySnapshot) {
-        systemPolicyStatus = snapshot.policyStatus
-        pendingCooldowns = snapshot.pendingCooldowns
-        cooldownRemainingByKey = snapshot.remainingByKey
-        armedDurations = snapshot.armedDurations
-        preferredDurations = snapshot.preferredDurations
-        hasLoadedPolicyOnce = true
-    }
-
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -1104,6 +1213,23 @@ private fun FocusLockApp(
                 hasLoadedAppsOnce = true
                 isRefreshingApps = false
             }
+        }
+    }
+
+    fun applyLockSnapshot(snapshot: LockPolicySnapshot) {
+        systemPolicyStatus = snapshot.policyStatus
+        pendingCooldowns = snapshot.pendingCooldowns
+        cooldownRemainingByKey = snapshot.remainingByKey
+        armedDurations = snapshot.armedDurations
+        preferredDurations = snapshot.preferredDurations
+        if (!dnsHostEditedLocally || snapshot.policyStatus.isDnsLockArmed) {
+            dnsHostInput = snapshot.policyStatus.browserDns.livePrivateDnsHost
+                ?: snapshot.policyStatus.browserDns.configuredDnsHost
+            dnsHostEditedLocally = false
+        }
+        hasLoadedPolicyOnce = true
+        if (snapshot.autoSuspendedBrowsers && busyPackages.isEmpty()) {
+            triggerAppsRefresh(showSystemApps)
         }
     }
 
@@ -1133,7 +1259,11 @@ private fun FocusLockApp(
         }
     }
 
-    fun executeSingleArm(lockKey: String, explicitDurationMs: Long? = null) {
+    fun executeSingleArm(
+        lockKey: String,
+        explicitDurationMs: Long? = null,
+        dnsHostOverride: String? = null
+    ) {
         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(lockKey)) return
         errorMessage = null
         jobHolder.refreshJob?.cancel()
@@ -1146,15 +1276,24 @@ private fun FocusLockApp(
                         lockKey,
                         explicitDurationMs ?: CooldownManager.getPreferredDurationMs(appContext, lockKey)
                     )
-                    val res = armLockKeyOnIo(appContext, lockKey, targetMs)
+                    val res = armLockKeyOnIo(appContext, lockKey, targetMs, dnsHostOverride)
                     val snap = loadFullLockSnapshotOnIo(appContext)
                     val owner = AppSuspensionManager.isDeviceOwner(appContext)
                     Triple(res, snap, owner)
                 }
                 isDeviceOwner = ownerNow
+                if (lockKey == CooldownManager.LOCK_KEY_DNS && outcome.verifiedArmed) {
+                    dnsHostEditedLocally = false
+                }
                 applyLockSnapshot(snapshot)
                 if (outcome.verifiedArmed) {
                     batchSelectedKeys = batchSelectedKeys - lockKey
+                    if ((lockKey == CooldownManager.LOCK_KEY_BROWSER ||
+                            lockKey == CooldownManager.LOCK_KEY_RECENTS) &&
+                        busyPackages.isEmpty()
+                    ) {
+                        triggerAppsRefresh(showSystemApps)
+                    }
                 }
                 if (!outcome.success) {
                     errorMessage = outcome.errorMessage ?: "Failed to arm ${lockDisplayTitle(lockKey)}"
@@ -1165,7 +1304,11 @@ private fun FocusLockApp(
         }
     }
 
-    fun executeBatchArm(keysToArm: List<String>, requestedBatchDurationMs: Long) {
+    fun executeBatchArm(
+        keysToArm: List<String>,
+        requestedBatchDurationMs: Long,
+        dnsHostOverride: String? = null
+    ) {
         if (!hasLoadedPolicyOnce || keysToArm.isEmpty() || isBatchArming || busyLockKeys.isNotEmpty()) return
         errorMessage = null
         jobHolder.refreshJob?.cancel()
@@ -1176,11 +1319,16 @@ private fun FocusLockApp(
                 val (armedNowKeys, failures, snapshot) = withContext(Dispatchers.IO) {
                     val succeeded = ArrayList<String>()
                     val failedMessages = ArrayList<String>()
-                    // Arm non-ADB locks before ADB Lock so all policies apply cleanly in sequence
-                    val orderedKeys = keysToArm.sortedBy { key ->
-                        if (key == CooldownManager.LOCK_KEY_ADB) 1 else 0
-                    }
+                    // Deterministic dependency order: launcher -> browser/chrome/dns -> default_apps -> recents -> core -> adb
+                    val orderedKeys = keysToArm.sortedBy(::batchExecutionOrder)
+                    var launcherFailedInBatch = false
                     for (lockKey in orderedKeys) {
+                        if (lockKey == CooldownManager.LOCK_KEY_RECENTS && launcherFailedInBatch) {
+                            failedMessages.add(
+                                "${lockDisplayTitle(lockKey)}: Skipped because Lock Default Launcher failed to arm"
+                            )
+                            continue
+                        }
                         val liveStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
                         val liveActive = SystemPolicyManager.getActiveLockKeys(
                             status = liveStatus,
@@ -1195,9 +1343,16 @@ private fun FocusLockApp(
                             lockKey,
                             requestedBatchDurationMs
                         )
-                        val res = armLockKeyOnIo(appContext, lockKey, resolvedMs)
+                        val res = armLockKeyOnIo(
+                            appContext = appContext,
+                            lockKey = lockKey,
+                            requestedDurationMs = resolvedMs,
+                            dnsHostOverride = if (lockKey == CooldownManager.LOCK_KEY_DNS) dnsHostOverride else null
+                        )
                         if (res.verifiedArmed) {
                             succeeded.add(lockKey)
+                        } else if (lockKey == CooldownManager.LOCK_KEY_LAUNCHER) {
+                            launcherFailedInBatch = true
                         }
                         if (!res.success) {
                             failedMessages.add(
@@ -1209,9 +1364,18 @@ private fun FocusLockApp(
                     Triple(succeeded, failedMessages, snap)
                 }
                 isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                if (armedNowKeys.contains(CooldownManager.LOCK_KEY_DNS)) {
+                    dnsHostEditedLocally = false
+                }
                 applyLockSnapshot(snapshot)
                 if (armedNowKeys.isNotEmpty()) {
                     batchSelectedKeys = batchSelectedKeys - armedNowKeys.toSet()
+                    if ((armedNowKeys.contains(CooldownManager.LOCK_KEY_BROWSER) ||
+                            armedNowKeys.contains(CooldownManager.LOCK_KEY_RECENTS)) &&
+                        busyPackages.isEmpty()
+                    ) {
+                        triggerAppsRefresh(showSystemApps)
+                    }
                 }
                 if (failures.isNotEmpty()) {
                     errorMessage =
@@ -1396,11 +1560,47 @@ private fun FocusLockApp(
                         busyPackages = busyPackages + appItem.packageName
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
-                                AppSuspensionManager.setPackageSuspended(
-                                    appContext,
-                                    appItem.packageName,
-                                    shouldSuspend
-                                )
+                                if (!shouldSuspend &&
+                                    BrowserDnsPolicyManager.isManagedSecondaryBrowserWhileArmed(
+                                        appContext,
+                                        appItem.packageName
+                                    )
+                                ) {
+                                    Result.failure(
+                                        IllegalStateException(
+                                            "Cannot unsuspend ${appItem.label} while Chrome-Only Browser Lock is armed."
+                                        )
+                                    )
+                                } else if (shouldSuspend &&
+                                    appItem.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE &&
+                                    BrowserDnsPolicyManager.getBrowserDnsStatus(appContext).isBrowserLockArmed
+                                ) {
+                                    Result.failure(
+                                        IllegalStateException(
+                                            "Cannot suspend Google Chrome while Chrome-Only Browser Lock is armed."
+                                        )
+                                    )
+                                } else {
+                                    val suspendRes = AppSuspensionManager.setPackageSuspended(
+                                        appContext,
+                                        appItem.packageName,
+                                        shouldSuspend
+                                    )
+                                    if (suspendRes.isSuccess) {
+                                        if (shouldSuspend) {
+                                            WatchdogPreferences.addUserSuspendedPackageDirectBoot(
+                                                appContext,
+                                                appItem.packageName
+                                            )
+                                        } else {
+                                            WatchdogPreferences.removeUserSuspendedPackageDirectBoot(
+                                                appContext,
+                                                appItem.packageName
+                                            )
+                                        }
+                                    }
+                                    suspendRes
+                                }
                             }
                             result.onSuccess {
                                 installedApps = installedApps.map { existing ->
@@ -1502,6 +1702,7 @@ private fun FocusLockApp(
                     batchExpanded = batchExpanded,
                     batchDurationMs = batchDurationMs,
                     batchSelectedKeys = batchSelectedKeys,
+                    dnsHostInput = dnsHostInput,
                     showExitLockTaskButton = showExitLockTaskButton,
                     isLockTaskActive = isLockTaskActive,
                     isLockTaskStarting = isLockTaskStarting,
@@ -1542,6 +1743,18 @@ private fun FocusLockApp(
                             .map { it.lockKey }
                         if (eligibleKeys.isEmpty()) return@LocksTab
 
+                        val dnsIncluded = eligibleKeys.contains(CooldownManager.LOCK_KEY_DNS)
+                        val validatedDnsHost = if (dnsIncluded) {
+                            val validation = BrowserDnsPolicyManager.validateDotHostname(dnsHostInput)
+                            if (!validation.isValid) {
+                                errorMessage = "Private DNS & VPN Lock: ${validation.errorMessage ?: "Invalid DoT hostname"}"
+                                return@LocksTab
+                            }
+                            validation.normalizedHost
+                        } else {
+                            null
+                        }
+
                         val adbIncluded = eligibleKeys.contains(CooldownManager.LOCK_KEY_ADB)
                         val resolvedInstallBatchMs = CooldownManager.resolveLockDurationMs(
                             CooldownManager.LOCK_KEY_INSTALL,
@@ -1549,8 +1762,14 @@ private fun FocusLockApp(
                         )
                         val installHighIncluded = eligibleKeys.contains(CooldownManager.LOCK_KEY_INSTALL) &&
                             resolvedInstallBatchMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS
+                        val resolvedDnsBatchMs = CooldownManager.resolveLockDurationMs(
+                            CooldownManager.LOCK_KEY_DNS,
+                            batchDurationMs
+                        )
+                        val dnsHighIncluded = dnsIncluded &&
+                            resolvedDnsBatchMs >= CooldownManager.DNS_LOCK_CONFIRM_MIN_DURATION_MS
 
-                        if (adbIncluded || installHighIncluded) {
+                        if (adbIncluded || installHighIncluded || dnsHighIncluded) {
                             pendingConfirmation = PendingArmConfirmation.BatchHighImpact(
                                 selectedLockKeys = eligibleKeys,
                                 batchDurationMs = batchDurationMs,
@@ -1563,11 +1782,13 @@ private fun FocusLockApp(
                                     null
                                 },
                                 installResolvedMs = if (installHighIncluded) resolvedInstallBatchMs else null,
+                                dnsResolvedMs = if (dnsHighIncluded) resolvedDnsBatchMs else null,
+                                dnsHostname = validatedDnsHost,
                                 isAdbAlreadyArmed = systemPolicyStatus.isAdbLockArmed,
                                 isInstallAlreadyArmed = systemPolicyStatus.isInstallLockArmed
                             )
                         } else {
-                            executeBatchArm(eligibleKeys, batchDurationMs)
+                            executeBatchArm(eligibleKeys, batchDurationMs, validatedDnsHost)
                         }
                     },
                     onSelectLockDuration = { lockKey, nextDurationMs ->
@@ -1626,37 +1847,66 @@ private fun FocusLockApp(
                                     )
                                 }
 
+                                lockKey == CooldownManager.LOCK_KEY_DNS -> {
+                                    val validation = BrowserDnsPolicyManager.validateDotHostname(dnsHostInput)
+                                    if (!validation.isValid) {
+                                        errorMessage = validation.errorMessage ?: "Invalid Private DNS hostname."
+                                        return@LocksTab
+                                    }
+                                    if (resolvedMs >= CooldownManager.DNS_LOCK_CONFIRM_MIN_DURATION_MS) {
+                                        pendingConfirmation = PendingArmConfirmation.SingleDns(
+                                            resolvedDurationMs = resolvedMs,
+                                            hostname = validation.normalizedHost
+                                        )
+                                    } else {
+                                        executeSingleArm(lockKey, resolvedMs, validation.normalizedHost)
+                                    }
+                                }
+
                                 else -> {
                                     executeSingleArm(lockKey, resolvedMs)
                                 }
                             }
                         } else {
+                            if (lockKey == CooldownManager.LOCK_KEY_LAUNCHER &&
+                                systemPolicyStatus.isRecentsLockArmed
+                            ) {
+                                errorMessage = "Unlock Block Recent Apps first before releasing the default launcher."
+                                return@LocksTab
+                            }
                             jobHolder.refreshJob?.cancel()
                             jobHolder.policyRequestId++
                             busyLockKeys = busyLockKeys + lockKey
                             scope.launch {
                                 try {
-                                    val snapshot = withContext(Dispatchers.IO) {
+                                    val (interlockBlocked, snapshot) = withContext(Dispatchers.IO) {
                                         val liveStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
-                                        val liveActive = SystemPolicyManager.getActiveLockKeys(
-                                            status = liveStatus,
-                                            bootShieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext),
-                                            hideBootShieldExitButton = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
-                                        )
-                                        if (liveActive.contains(lockKey)) {
-                                            CooldownManager.startSnapshottedUnlockCooldown(
-                                                context = appContext,
-                                                lockKey = lockKey,
-                                                fallbackDurationMs = CooldownManager.getPreferredDurationMs(appContext, lockKey),
-                                                minDurationMs = CooldownManager.minimumDurationForLockKey(lockKey)
+                                        val blockedByRecents = lockKey == CooldownManager.LOCK_KEY_LAUNCHER &&
+                                            liveStatus.isRecentsLockArmed
+                                        if (!blockedByRecents) {
+                                            val liveActive = SystemPolicyManager.getActiveLockKeys(
+                                                status = liveStatus,
+                                                bootShieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext),
+                                                hideBootShieldExitButton = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
                                             )
-                                        } else {
-                                            CooldownManager.cancelCooldown(appContext, lockKey)
-                                            CooldownManager.clearArmedDuration(appContext, lockKey)
+                                            if (liveActive.contains(lockKey)) {
+                                                CooldownManager.startSnapshottedUnlockCooldown(
+                                                    context = appContext,
+                                                    lockKey = lockKey,
+                                                    fallbackDurationMs = CooldownManager.getPreferredDurationMs(appContext, lockKey),
+                                                    minDurationMs = CooldownManager.minimumDurationForLockKey(lockKey)
+                                                )
+                                            } else {
+                                                CooldownManager.cancelCooldown(appContext, lockKey)
+                                                CooldownManager.clearArmedDuration(appContext, lockKey)
+                                            }
                                         }
-                                        loadFullLockSnapshotOnIo(appContext)
+                                        blockedByRecents to loadFullLockSnapshotOnIo(appContext)
                                     }
                                     applyLockSnapshot(snapshot)
+                                    if (interlockBlocked) {
+                                        errorMessage = "Unlock Block Recent Apps first before releasing the default launcher."
+                                    }
                                 } finally {
                                     busyLockKeys = busyLockKeys - lockKey
                                 }
@@ -1697,11 +1947,88 @@ private fun FocusLockApp(
                                 }
                                 isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
                                 applyLockSnapshot(snapshot)
+                                if (unlocked &&
+                                    (lockKey == CooldownManager.LOCK_KEY_BROWSER ||
+                                        lockKey == CooldownManager.LOCK_KEY_RECENTS) &&
+                                    busyPackages.isEmpty()
+                                ) {
+                                    triggerAppsRefresh(showSystemApps)
+                                }
                                 if (!unlocked && errMsg != null) {
                                     errorMessage = errMsg
                                 }
                             } finally {
                                 busyLockKeys = busyLockKeys - lockKey
+                            }
+                        }
+                    },
+                    onUpdateChromePolicyConfig = { nextConfig ->
+                        val policyKey = CooldownManager.LOCK_KEY_CHROME_POLICY
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(policyKey)) {
+                            return@LocksTab
+                        }
+                        errorMessage = null
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + policyKey
+                        scope.launch {
+                            try {
+                                val (res, snapshot) = withContext(Dispatchers.IO) {
+                                    val outcome = BrowserDnsPolicyManager.updateChromePolicyConfig(
+                                        appContext,
+                                        nextConfig
+                                    )
+                                    val snap = loadFullLockSnapshotOnIo(appContext)
+                                    outcome to snap
+                                }
+                                applyLockSnapshot(snapshot)
+                                if (!res.success) {
+                                    errorMessage = res.errorMessage ?: "Failed to update Chrome policy configuration."
+                                }
+                            } finally {
+                                busyLockKeys = busyLockKeys - policyKey
+                            }
+                        }
+                    },
+                    onDnsHostInputChange = { nextHost ->
+                        if (!hasLoadedPolicyOnce || isBatchArming ||
+                            busyLockKeys.contains(CooldownManager.LOCK_KEY_DNS) ||
+                            systemPolicyStatus.isDnsLockArmed ||
+                            pendingCooldowns.containsKey(CooldownManager.LOCK_KEY_DNS)
+                        ) {
+                            return@LocksTab
+                        }
+                        dnsHostEditedLocally = true
+                        dnsHostInput = nextHost
+                    },
+                    onSelectDnsPresetHost = { presetHost ->
+                        val dnsKey = CooldownManager.LOCK_KEY_DNS
+                        if (!hasLoadedPolicyOnce || isBatchArming ||
+                            busyLockKeys.contains(dnsKey) ||
+                            systemPolicyStatus.isDnsLockArmed ||
+                            pendingCooldowns.containsKey(dnsKey)
+                        ) {
+                            return@LocksTab
+                        }
+                        errorMessage = null
+                        dnsHostEditedLocally = false
+                        dnsHostInput = presetHost
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + dnsKey
+                        scope.launch {
+                            try {
+                                val (validation, snapshot) = withContext(Dispatchers.IO) {
+                                    val res = BrowserDnsPolicyManager.savePreferredDnsHost(appContext, presetHost)
+                                    val snap = loadFullLockSnapshotOnIo(appContext)
+                                    res to snap
+                                }
+                                applyLockSnapshot(snapshot)
+                                if (!validation.isValid) {
+                                    errorMessage = validation.errorMessage
+                                }
+                            } finally {
+                                busyLockKeys = busyLockKeys - dnsKey
                             }
                         }
                     },
@@ -1739,10 +2066,19 @@ private fun FocusLockApp(
                         )
                     }
 
+                    is PendingArmConfirmation.SingleDns -> {
+                        executeSingleArm(
+                            CooldownManager.LOCK_KEY_DNS,
+                            confirmation.resolvedDurationMs,
+                            confirmation.hostname
+                        )
+                    }
+
                     is PendingArmConfirmation.BatchHighImpact -> {
                         executeBatchArm(
                             confirmation.selectedLockKeys,
-                            confirmation.batchDurationMs
+                            confirmation.batchDurationMs,
+                            confirmation.dnsHostname
                         )
                     }
                 }
@@ -2250,6 +2586,7 @@ private fun LocksTab(
     batchExpanded: Boolean,
     batchDurationMs: Long,
     batchSelectedKeys: Set<String>,
+    dnsHostInput: String,
     showExitLockTaskButton: Boolean,
     isLockTaskActive: Boolean,
     isLockTaskStarting: Boolean,
@@ -2267,15 +2604,71 @@ private fun LocksTab(
     onToggleLock: (LockFeatureSpec, Boolean) -> Unit,
     onCancelCooldown: (String) -> Unit,
     onConfirmCooldownUnlock: (String) -> Unit,
+    onUpdateChromePolicyConfig: (ChromePolicyConfig) -> Unit,
+    onDnsHostInputChange: (String) -> Unit,
+    onSelectDnsPresetHost: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val appAndBootSpecs = remember(lockSpecs) {
-        lockSpecs.filter { it.section == LockSectionGroup.APP_AND_BOOT }
+    val coreSpecs = remember(lockSpecs) {
+        lockSpecs.filter { it.section == LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER }
     }
-    val systemHardeningSpecs = remember(lockSpecs) {
-        lockSpecs.filter { it.section == LockSectionGroup.SYSTEM_HARDENING }
+    val launcherNavSpecs = remember(lockSpecs) {
+        lockSpecs.filter { it.section == LockSectionGroup.LAUNCHER_AND_NAVIGATION }
+    }
+    val browserDnsSpecs = remember(lockSpecs) {
+        lockSpecs.filter { it.section == LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS }
     }
     val isAnyMutationBusy = isHydrating || isBatchArming || busyLockKeys.isNotEmpty()
+
+    @Composable
+    fun renderCard(spec: LockFeatureSpec) {
+        val lockKey = spec.lockKey
+        val isCardBusy = isHydrating || isBatchArming || busyLockKeys.contains(lockKey)
+        val prefMs = preferredDurations[lockKey]
+            ?: CooldownManager.defaultDurationForLockKey(lockKey)
+        val extra: (@Composable () -> Unit)? = when (lockKey) {
+            CooldownManager.LOCK_KEY_CHROME_POLICY -> {
+                {
+                    ChromePolicyConfigPanel(
+                        config = systemPolicyStatus.browserDns.chromePolicyConfig,
+                        isPolicyLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isBusy = isCardBusy,
+                        onUpdateConfig = onUpdateChromePolicyConfig
+                    )
+                }
+            }
+
+            CooldownManager.LOCK_KEY_DNS -> {
+                {
+                    PrivateDnsConfigPanel(
+                        dnsHostInput = dnsHostInput,
+                        livePrivateDnsHost = systemPolicyStatus.browserDns.livePrivateDnsHost,
+                        isDnsLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isBusy = isCardBusy,
+                        onHostInputChange = onDnsHostInputChange,
+                        onSelectPresetHost = onSelectDnsPresetHost
+                    )
+                }
+            }
+
+            else -> null
+        }
+
+        GuardedLockCard(
+            spec = spec,
+            preferredDurationMs = prefMs,
+            armedDurationMs = armedDurations[lockKey],
+            pendingCooldown = pendingCooldowns[lockKey],
+            cooldownRemainingMs = cooldownRemainingByKey[lockKey] ?: 0L,
+            isTimeTamperLockArmed = systemPolicyStatus.isTimeTamperLockArmed,
+            isBusy = isCardBusy,
+            onSelectDuration = { nextMs -> onSelectLockDuration(lockKey, nextMs) },
+            onToggleLock = { shouldEnable -> onToggleLock(spec, shouldEnable) },
+            onConfirmUnlock = { onConfirmCooldownUnlock(lockKey) },
+            onCancelCooldown = { onCancelCooldown(lockKey) },
+            extraContent = extra
+        )
+    }
 
     Column(
         modifier = modifier
@@ -2318,74 +2711,47 @@ private fun LocksTab(
             hideBootShieldExitButton = hideBootShieldExitButton
         )
 
-        Text(
-            text = "APP & BOOT PROTECTIONS",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            color = TextSecondary,
-            modifier = Modifier.padding(top = 4.dp)
-        )
+        LockSectionHeader("CORE SYSTEM & ANTI-TAMPER")
 
-        for (spec in appAndBootSpecs) {
-            val lockKey = spec.lockKey
-            val isCardBusy = isHydrating || isBatchArming || busyLockKeys.contains(lockKey)
-            val prefMs = preferredDurations[lockKey]
-                ?: CooldownManager.defaultDurationForLockKey(lockKey)
-            GuardedLockCard(
-                spec = spec,
-                preferredDurationMs = prefMs,
-                armedDurationMs = armedDurations[lockKey],
-                pendingCooldown = pendingCooldowns[lockKey],
-                cooldownRemainingMs = cooldownRemainingByKey[lockKey] ?: 0L,
-                isTimeTamperLockArmed = systemPolicyStatus.isTimeTamperLockArmed,
-                isBusy = isCardBusy,
-                onSelectDuration = { nextMs -> onSelectLockDuration(lockKey, nextMs) },
-                onToggleLock = { shouldEnable -> onToggleLock(spec, shouldEnable) },
-                onConfirmUnlock = { onConfirmCooldownUnlock(lockKey) },
-                onCancelCooldown = { onCancelCooldown(lockKey) }
-            )
+        for (spec in coreSpecs) {
+            renderCard(spec)
+            if (spec.lockKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) {
+                LockTaskTestCard(
+                    isLockTaskActive = isLockTaskActive,
+                    isLockTaskStarting = isLockTaskStarting,
+                    remainingSeconds = lockTaskRemainingSeconds,
+                    statusMessage = lockTaskStatusMessage,
+                    showExitButton = showExitLockTaskButton,
+                    onStartTest = onStartLockTaskTest,
+                    onExitLockTask = onExitLockTask
+                )
+            }
         }
 
-        LockTaskTestCard(
-            isLockTaskActive = isLockTaskActive,
-            isLockTaskStarting = isLockTaskStarting,
-            remainingSeconds = lockTaskRemainingSeconds,
-            statusMessage = lockTaskStatusMessage,
-            showExitButton = showExitLockTaskButton,
-            onStartTest = onStartLockTaskTest,
-            onExitLockTask = onExitLockTask
-        )
+        LockSectionHeader("LAUNCHER & NAVIGATION")
 
-        Text(
-            text = "SYSTEM & HARDWARE HARDENING",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            color = TextSecondary,
-            modifier = Modifier.padding(top = 4.dp)
-        )
+        for (spec in launcherNavSpecs) {
+            renderCard(spec)
+        }
 
-        for (spec in systemHardeningSpecs) {
-            val lockKey = spec.lockKey
-            val isCardBusy = isHydrating || isBatchArming || busyLockKeys.contains(lockKey)
-            val prefMs = preferredDurations[lockKey]
-                ?: CooldownManager.defaultDurationForLockKey(lockKey)
-            GuardedLockCard(
-                spec = spec,
-                preferredDurationMs = prefMs,
-                armedDurationMs = armedDurations[lockKey],
-                pendingCooldown = pendingCooldowns[lockKey],
-                cooldownRemainingMs = cooldownRemainingByKey[lockKey] ?: 0L,
-                isTimeTamperLockArmed = systemPolicyStatus.isTimeTamperLockArmed,
-                isBusy = isCardBusy,
-                onSelectDuration = { nextMs -> onSelectLockDuration(lockKey, nextMs) },
-                onToggleLock = { shouldEnable -> onToggleLock(spec, shouldEnable) },
-                onConfirmUnlock = { onConfirmCooldownUnlock(lockKey) },
-                onCancelCooldown = { onCancelCooldown(lockKey) }
-            )
+        LockSectionHeader("BROWSER & NETWORK FORTRESS")
+
+        for (spec in browserDnsSpecs) {
+            renderCard(spec)
         }
     }
+}
+
+@Composable
+private fun LockSectionHeader(title: String) {
+    Text(
+        text = title,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.Monospace,
+        color = TextSecondary,
+        modifier = Modifier.padding(top = 4.dp)
+    )
 }
 
 @Composable

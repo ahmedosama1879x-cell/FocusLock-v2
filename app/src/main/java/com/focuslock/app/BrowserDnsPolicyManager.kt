@@ -1,0 +1,1466 @@
+package com.focuslock.app
+
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.UserManager
+import android.provider.Settings
+import android.provider.Telephony
+import android.telecom.TelecomManager
+import android.util.Log
+import android.view.inputmethod.InputMethodManager
+import android.webkit.WebView
+import androidx.compose.runtime.Immutable
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+@Immutable
+data class ChromePolicyConfig(
+    val forceSafeSearch: Boolean = true,
+    val youtubeRestrictMode: Int = BrowserDnsPolicyManager.YOUTUBE_RESTRICT_MODERATE,
+    val allowlistOnlyMode: Boolean = false,
+    val urlBlocklist: List<String> = emptyList(),
+    val urlAllowlist: List<String> = emptyList()
+)
+
+@Immutable
+data class BulkRuleParseResult(
+    val mergedRules: List<String>,
+    val addedCount: Int,
+    val duplicateCount: Int,
+    val rejectedCount: Int,
+    val truncatedCount: Int
+)
+
+@Immutable
+data class DotHostnameValidation(
+    val isValid: Boolean,
+    val normalizedHost: String,
+    val errorMessage: String? = null
+)
+
+@Immutable
+data class DiscoveredBrowserApp(
+    val packageName: String,
+    val label: String,
+    val isSuspended: Boolean
+)
+
+@Immutable
+data class BrowserDnsStatus(
+    val activeBrowserDisplay: String = "Unset / Resolver",
+    val activeBrowserPackage: String? = null,
+    val chromeInstalled: Boolean = false,
+    val chromeInstalledAndReady: Boolean = false,
+    val browserLockPrefEnabled: Boolean = false,
+    val browserOwnedSuspendedPackages: Set<String> = emptySet(),
+    val discoveredSecondaryBrowsers: List<DiscoveredBrowserApp> = emptyList(),
+    val suspendedSecondaryBrowserLabels: List<String> = emptyList(),
+    val chromeRestrictionsActive: Boolean = false,
+    val chromePolicyConfig: ChromePolicyConfig = ChromePolicyConfig(),
+    val dnsLockSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+    val configuredDnsHost: String = WatchdogPreferences.DEFAULT_DNS_PROVIDER_HOSTNAME,
+    val livePrivateDnsMode: Int = 0,
+    val livePrivateDnsHost: String? = null,
+    val privateDnsOwnRestricted: Boolean = false,
+    val privateDnsRestricted: Boolean = false,
+    val vpnOwnRestricted: Boolean = false,
+    val vpnRestricted: Boolean = false
+) {
+    val isBrowserLockArmed: Boolean
+        get() = (browserLockPrefEnabled && chromeInstalledAndReady) ||
+            browserOwnedSuspendedPackages.isNotEmpty()
+
+    val isChromePolicyLockArmed: Boolean
+        get() = chromeRestrictionsActive
+
+    val isDnsLockArmed: Boolean
+        get() = dnsLockSupported &&
+            (privateDnsOwnRestricted || privateDnsRestricted || vpnOwnRestricted || vpnRestricted)
+}
+
+@Immutable
+data class BrowserDnsMutationResult(
+    val success: Boolean,
+    val isArmed: Boolean,
+    val errorMessage: String? = null,
+    val noticeMessage: String? = null
+)
+
+object BrowserDnsPolicyManager {
+
+    private const val TAG = "FocusLock"
+    const val CHROME_PACKAGE = "com.android.chrome"
+    const val MAX_CHROME_URL_RULES = 1000
+
+    const val YOUTUBE_RESTRICT_OFF = 0
+    const val YOUTUBE_RESTRICT_MODERATE = 1
+    const val YOUTUBE_RESTRICT_STRICT = 2
+
+    const val DNS_HOST_ADGUARD_FAMILY = WatchdogPreferences.DEFAULT_DNS_PROVIDER_HOSTNAME
+    const val DNS_HOST_CLOUDFLARE_FAMILY = "family.cloudflare-dns.com"
+
+    private const val FIELD_FORCE_SAFE_SEARCH = "forceSafeSearch"
+    private const val FIELD_YOUTUBE_RESTRICT_MODE = "youtubeRestrictMode"
+    private const val FIELD_ALLOWLIST_ONLY_MODE = "allowlistOnlyMode"
+    private const val FIELD_URL_BLOCKLIST = "urlBlocklist"
+    private const val FIELD_URL_ALLOWLIST = "urlAllowlist"
+
+    private const val CHROME_PREF_INCOGNITO_MODE = "IncognitoModeAvailability"
+    private const val CHROME_PREF_DOH_MODE = "DnsOverHttpsMode"
+    private const val CHROME_PREF_SAFE_SEARCH = "ForceGoogleSafeSearch"
+    private const val CHROME_PREF_YOUTUBE_RESTRICT = "ForceYouTubeRestrict"
+    private const val CHROME_PREF_URL_BLOCKLIST = "URLBlocklist"
+    private const val CHROME_PREF_URL_ALLOWLIST = "URLAllowlist"
+
+    private val DNS_LABEL_REGEX = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    private val SCHEME_PREFIX_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]*$")
+
+    private val BROWSER_DISCOVERY_PROBES = listOf(
+        "https://example.com",
+        "http://example.com",
+        "https://www.example.invalid/",
+        "http://www.example.invalid/"
+    )
+
+    private val NON_BROWSER_EXCLUSIONS = setOf(
+        CHROME_PACKAGE,
+        "com.focus.launcher",
+        "com.sec.android.app.launcher",
+        "com.sec.android.emergencylauncher",
+        "android",
+        "com.android.intentresolver",
+        "com.android.settings",
+        "com.android.systemui",
+        "com.android.phone",
+        "com.android.server.telecom",
+        "com.android.emergency",
+        "com.samsung.android.dialer",
+        "com.samsung.android.incallui",
+        "com.samsung.android.emergency",
+        "com.google.android.gms",
+        "com.android.vending",
+        "com.android.webview",
+        "com.google.android.webview",
+        "com.android.captiveportallogin",
+        "com.google.android.captiveportallogin",
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.samsung.android.packageinstaller",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.samsung.android.permissioncontroller"
+    )
+
+    private val chromePolicyLock = Any()
+
+    internal fun queryIntentActivitiesCompat(
+        pm: PackageManager,
+        intent: Intent,
+        flags: Int
+    ): List<ResolveInfo> {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(flags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, flags)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun resolveActivityCompat(
+        pm: PackageManager,
+        intent: Intent,
+        flags: Int
+    ): ResolveInfo? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveActivity(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(flags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.resolveActivity(intent, flags)
+            }
+        }.getOrNull()
+    }
+
+    internal fun getApplicationInfoCompat(
+        pm: PackageManager,
+        packageName: String,
+        flags: Int = 0
+    ): ApplicationInfo? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(
+                    packageName,
+                    PackageManager.ApplicationInfoFlags.of(flags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, flags)
+            }
+        }.getOrNull()
+    }
+
+    internal fun isPackageInstalledAndEnabled(pm: PackageManager, packageName: String): Boolean {
+        val appInfo = getApplicationInfoCompat(pm, packageName, 0) ?: return false
+        return (appInfo.flags and ApplicationInfo.FLAG_INSTALLED) != 0 && appInfo.enabled
+    }
+
+    internal fun isPackageInstalled(pm: PackageManager, packageName: String): Boolean {
+        val appInfo = getApplicationInfoCompat(pm, packageName, 0) ?: return false
+        return (appInfo.flags and ApplicationInfo.FLAG_INSTALLED) != 0
+    }
+
+    internal fun isPackageHiddenOrSuspended(
+        dpm: DevicePolicyManager?,
+        admin: ComponentName?,
+        packageName: String
+    ): Pair<Boolean, Boolean> {
+        if (dpm == null || admin == null) return false to false
+        val hidden = runCatching { dpm.isApplicationHidden(admin, packageName) }.getOrDefault(false)
+        val suspended = runCatching { dpm.isPackageSuspended(admin, packageName) }.getOrDefault(false)
+        return hidden to suspended
+    }
+
+    internal fun resolveDefaultAppDisplay(
+        pm: PackageManager,
+        intent: Intent
+    ): Pair<String, String?> {
+        val resolved = resolveActivityCompat(pm, intent, PackageManager.MATCH_DEFAULT_ONLY)
+            ?: return "Unset / Resolver" to null
+        val ai = resolved.activityInfo ?: return "Unset / Resolver" to null
+        val pkg = ai.packageName?.takeIf { it.isNotBlank() }
+            ?: return "Unset / Resolver" to null
+        if (pkg == "android" ||
+            pkg == "com.android.intentresolver" ||
+            ai.name.endsWith("ResolverActivity")
+        ) {
+            return "Unset / Resolver" to null
+        }
+        val appLabel = runCatching {
+            ai.applicationInfo?.let { pm.getApplicationLabel(it)?.toString()?.trim() }
+                ?.takeIf { it.isNotEmpty() }
+                ?: resolved.loadLabel(pm)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull() ?: pkg
+        return "$appLabel ($pkg)" to pkg
+    }
+
+    private fun buildBrowserViewIntent(url: String): Intent {
+        return Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+    }
+
+    private fun getEssentialBrowserDiscoveryExclusions(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        val excluded = HashSet<String>(NON_BROWSER_EXCLUSIONS.size + 16)
+        excluded.addAll(NON_BROWSER_EXCLUSIONS)
+        excluded.add(appContext.packageName)
+
+        runCatching {
+            WebView.getCurrentWebViewPackage()?.packageName
+        }.getOrNull()?.takeIf { it.isNotBlank() }?.let { excluded.add(it) }
+
+        runCatching {
+            val defaultIme = Settings.Secure.getString(
+                appContext.contentResolver,
+                Settings.Secure.DEFAULT_INPUT_METHOD
+            )
+            defaultIme?.let { ComponentName.unflattenFromString(it)?.packageName }
+        }.getOrNull()?.takeIf { it.isNotBlank() }?.let { excluded.add(it) }
+
+        runCatching {
+            val imm = appContext.getSystemService(InputMethodManager::class.java)
+            imm?.enabledInputMethodList?.forEach { info ->
+                info.packageName?.takeIf { it.isNotBlank() }?.let { excluded.add(it) }
+            }
+        }
+
+        runCatching {
+            val tm = appContext.getSystemService(TelecomManager::class.java)
+            tm?.defaultDialerPackage?.takeIf { it.isNotBlank() }?.let { excluded.add(it) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                tm?.systemDialerPackage?.takeIf { it.isNotBlank() }?.let { excluded.add(it) }
+            }
+        }
+
+        runCatching {
+            @Suppress("DEPRECATION")
+            Telephony.Sms.getDefaultSmsPackage(appContext)
+        }.getOrNull()?.takeIf { it.isNotBlank() }?.let { excluded.add(it) }
+
+        runCatching {
+            val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            dpm?.activeAdmins?.forEach { excluded.add(it.packageName) }
+        }
+
+        runCatching {
+            WatchdogPreferences.getGuardedServicesDirectBoot(appContext).forEach { flattened ->
+                ComponentName.unflattenFromString(flattened.trim())
+                    ?.packageName
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { excluded.add(it) }
+            }
+        }
+
+        return excluded
+    }
+
+    fun discoverSecondaryBrowsers(context: Context): List<DiscoveredBrowserApp> {
+        val appContext = context.applicationContext
+        val pm = appContext.packageManager
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+        val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+        val exclusions = getEssentialBrowserDiscoveryExclusions(appContext)
+
+        val candidateMaps = BROWSER_DISCOVERY_PROBES.map { probeUrl ->
+            val map = LinkedHashMap<String, ResolveInfo>()
+            val infos = queryIntentActivitiesCompat(
+                pm = pm,
+                intent = buildBrowserViewIntent(probeUrl),
+                flags = PackageManager.MATCH_ALL
+            )
+            for (info in infos) {
+                val ai = info.activityInfo ?: continue
+                val pkg = ai.packageName?.takeIf { it.isNotBlank() } ?: continue
+                val appFlags = ai.applicationInfo?.flags ?: 0
+                if ((appFlags and ApplicationInfo.FLAG_INSTALLED) == 0) continue
+                if (!ai.enabled || !ai.exported || ai.applicationInfo?.enabled != true) continue
+                if (exclusions.contains(pkg) || pkg.startsWith("com.android.internal.")) continue
+                if (!map.containsKey(pkg)) {
+                    map[pkg] = info
+                }
+            }
+            map
+        }
+
+        val firstProbe = candidateMaps.firstOrNull() ?: return emptyList()
+        val intersection = firstProbe.keys.filter { pkg ->
+            candidateMaps.drop(1).all { it.containsKey(pkg) }
+        }
+
+        return intersection.map { pkg ->
+            val info = firstProbe[pkg]
+            val label = runCatching {
+                info?.activityInfo?.applicationInfo?.let {
+                    pm.getApplicationLabel(it)?.toString()?.trim()
+                }?.takeIf { it.isNotEmpty() }
+                    ?: info?.loadLabel(pm)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            }.getOrNull() ?: pkg
+            val suspended = if (isOwner && dpm != null && admin != null) {
+                runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
+            } else {
+                false
+            }
+            DiscoveredBrowserApp(
+                packageName = pkg,
+                label = label,
+                isSuspended = suspended
+            )
+        }.sortedBy { it.label.lowercase(Locale.US) }
+    }
+
+    private fun resolveChromeViewComponent(
+        pm: PackageManager,
+        url: String
+    ): ComponentName? {
+        val intent = buildBrowserViewIntent(url)
+        val candidates = ArrayList<ResolveInfo>()
+        candidates.addAll(queryIntentActivitiesCompat(pm, intent, PackageManager.MATCH_DEFAULT_ONLY))
+        if (candidates.none { it.activityInfo?.packageName == CHROME_PACKAGE }) {
+            candidates.addAll(queryIntentActivitiesCompat(pm, intent, PackageManager.MATCH_ALL))
+        }
+        val best = candidates
+            .filter { info ->
+                val ai = info.activityInfo ?: return@filter false
+                ai.packageName == CHROME_PACKAGE &&
+                    ai.enabled &&
+                    ai.exported &&
+                    ai.applicationInfo?.enabled == true &&
+                    ai.name.isNotBlank()
+            }
+            .maxWithOrNull(compareBy<ResolveInfo> { it.priority }.thenBy { it.preferredOrder })
+            ?: return null
+        val ai = best.activityInfo ?: return null
+        return ComponentName(ai.packageName, ai.name)
+    }
+
+    fun getBrowserDnsStatus(context: Context): BrowserDnsStatus {
+        val appContext = context.applicationContext
+        val pm = appContext.packageManager
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        val um = appContext.getSystemService(UserManager::class.java)
+        val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+        val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+        val isApi29 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+        val (activeBrowserDisplay, activeBrowserPkg) = resolveDefaultAppDisplay(
+            pm,
+            buildBrowserViewIntent("https://example.com")
+        )
+        val chromeInstalled = isPackageInstalled(pm, CHROME_PACKAGE)
+        val chromeEnabled = isPackageInstalledAndEnabled(pm, CHROME_PACKAGE)
+        val (chromeHidden, chromeSuspended) = isPackageHiddenOrSuspended(dpm, admin, CHROME_PACKAGE)
+        val chromeReady = chromeEnabled && !chromeHidden && !chromeSuspended
+
+        val browserPref = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext)
+        val ownedSuspended = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
+        val discovered = discoverSecondaryBrowsers(appContext)
+        val suspendedLabels = discovered.filter { it.isSuspended }.map { it.label }
+
+        val config = loadChromePolicyConfig(appContext)
+        val chromeRestrictionsActive = if (isOwner && dpm != null && admin != null && chromeInstalled) {
+            isChromeRestrictionsBundleActive(
+                runCatching { dpm.getApplicationRestrictions(admin, CHROME_PACKAGE) }.getOrNull()
+            )
+        } else {
+            false
+        }
+
+        val ownRestrictions = if (isOwner && dpm != null && admin != null) {
+            runCatching { dpm.getUserRestrictions(admin) }.getOrNull()
+        } else {
+            null
+        }
+        val privateDnsOwnRestricted = if (isApi29) {
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_CONFIG_PRIVATE_DNS, false) == true
+        } else {
+            false
+        }
+        val privateDnsRestricted = if (isApi29) {
+            runCatching {
+                um?.hasUserRestriction(UserManager.DISALLOW_CONFIG_PRIVATE_DNS) == true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        val vpnOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_CONFIG_VPN, false) == true
+        val vpnRestricted = runCatching {
+            um?.hasUserRestriction(UserManager.DISALLOW_CONFIG_VPN) == true
+        }.getOrDefault(false)
+
+        val livePrivateDnsMode = if (isApi29 && isOwner && dpm != null && admin != null) {
+            runCatching { dpm.getGlobalPrivateDnsMode(admin) }
+                .getOrDefault(DevicePolicyManager.PRIVATE_DNS_MODE_UNKNOWN)
+        } else {
+            0
+        }
+        val livePrivateDnsHost = if (isApi29 && isOwner && dpm != null && admin != null) {
+            runCatching { dpm.getGlobalPrivateDnsHost(admin) }.getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val configuredDnsHost = WatchdogPreferences.getDnsProviderHostnameDirectBoot(appContext)
+
+        return BrowserDnsStatus(
+            activeBrowserDisplay = activeBrowserDisplay,
+            activeBrowserPackage = activeBrowserPkg,
+            chromeInstalled = chromeInstalled,
+            chromeInstalledAndReady = chromeReady,
+            browserLockPrefEnabled = browserPref,
+            browserOwnedSuspendedPackages = ownedSuspended,
+            discoveredSecondaryBrowsers = discovered,
+            suspendedSecondaryBrowserLabels = suspendedLabels,
+            chromeRestrictionsActive = chromeRestrictionsActive,
+            chromePolicyConfig = config,
+            dnsLockSupported = isApi29,
+            configuredDnsHost = configuredDnsHost,
+            livePrivateDnsMode = livePrivateDnsMode,
+            livePrivateDnsHost = livePrivateDnsHost,
+            privateDnsOwnRestricted = privateDnsOwnRestricted,
+            privateDnsRestricted = privateDnsRestricted,
+            vpnOwnRestricted = vpnOwnRestricted,
+            vpnRestricted = vpnRestricted
+        )
+    }
+
+    fun sweepAndEnforceSecondaryBrowsersIfArmed(context: Context): Boolean {
+        val appContext = context.applicationContext
+        if (!WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext)) return false
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return false
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) return false
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+
+        val discovered = discoverSecondaryBrowsers(appContext)
+        val newlyUnsuspended = discovered
+            .filter { !it.isSuspended }
+            .map { it.packageName }
+        if (newlyUnsuspended.isEmpty()) return false
+
+        return try {
+            val failed = dpm.setPackagesSuspended(admin, newlyUnsuspended.toTypedArray(), true)
+                ?.toSet()
+                ?: emptySet()
+            val actuallySuspended = newlyUnsuspended.filter { pkg ->
+                !failed.contains(pkg) &&
+                    runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
+            }
+            if (actuallySuspended.isNotEmpty()) {
+                WatchdogPreferences.addBrowserLockSuspendedPackagesDirectBoot(
+                    appContext,
+                    actuallySuspended
+                )
+                for (pkg in actuallySuspended) {
+                    Log.i(TAG, "Auto-suspended newly detected browser: $pkg")
+                }
+            }
+            if (failed.isNotEmpty()) {
+                Log.w(
+                    TAG,
+                    "sweepAndEnforceSecondaryBrowsersIfArmed: failed suspending ${failed.joinToString(", ")}"
+                )
+            }
+            actuallySuspended.isNotEmpty()
+        } catch (e: Exception) {
+            Log.e(TAG, "sweepAndEnforceSecondaryBrowsersIfArmed failed", e)
+            false
+        }
+    }
+
+    fun isManagedSecondaryBrowserWhileArmed(context: Context, packageName: String): Boolean {
+        val appContext = context.applicationContext
+        if (packageName == CHROME_PACKAGE) return false
+        val status = getBrowserDnsStatus(appContext)
+        if (!status.isBrowserLockArmed) return false
+        return status.discoveredSecondaryBrowsers.any { it.packageName == packageName }
+    }
+
+    fun setBrowserLock(context: Context, enabled: Boolean): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isBrowserLockArmed,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isBrowserLockArmed,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val pm = appContext.packageManager
+
+        return if (enabled) {
+            val chromeEnabled = isPackageInstalledAndEnabled(pm, CHROME_PACKAGE)
+            val (chromeHidden, chromeSuspended) = isPackageHiddenOrSuspended(dpm, admin, CHROME_PACKAGE)
+            if (!chromeEnabled || chromeHidden || chromeSuspended) {
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = getBrowserDnsStatus(appContext).isBrowserLockArmed,
+                    errorMessage = "Install and unsuspend Google Chrome before arming Chrome-Only Browser Lock."
+                )
+            }
+
+            val httpsComponent = resolveChromeViewComponent(pm, "https://www.example.invalid/")
+                ?: resolveChromeViewComponent(pm, "https://example.com")
+            val httpComponent = resolveChromeViewComponent(pm, "http://www.example.invalid/")
+                ?: resolveChromeViewComponent(pm, "http://example.com")
+                ?: httpsComponent
+            if (httpsComponent == null || httpComponent == null) {
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = getBrowserDnsStatus(appContext).isBrowserLockArmed,
+                    errorMessage = "Could not resolve an exported Google Chrome browser activity."
+                )
+            }
+
+            val secondary = discoverSecondaryBrowsers(appContext)
+            val toSuspendNow = secondary
+                .filter { !it.isSuspended }
+                .map { it.packageName }
+
+            val newlySuspended = ArrayList<String>()
+            var preferredPinned = false
+            try {
+                val httpsFilter = IntentFilter(Intent.ACTION_VIEW).apply {
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addDataScheme("https")
+                }
+                val httpFilter = IntentFilter(Intent.ACTION_VIEW).apply {
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addDataScheme("http")
+                }
+                dpm.addPersistentPreferredActivity(admin, httpsFilter, httpsComponent)
+                dpm.addPersistentPreferredActivity(admin, httpFilter, httpComponent)
+                preferredPinned = true
+
+                if (toSuspendNow.isNotEmpty()) {
+                    val unapplied = dpm.setPackagesSuspended(
+                        admin,
+                        toSuspendNow.toTypedArray(),
+                        true
+                    )?.toSet() ?: emptySet()
+                    for (pkg in toSuspendNow) {
+                        val isNowSuspended = !unapplied.contains(pkg) &&
+                            runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
+                        if (isNowSuspended) {
+                            newlySuspended.add(pkg)
+                        }
+                    }
+                    if (unapplied.isNotEmpty() || newlySuspended.size != toSuspendNow.size) {
+                        runCatching { dpm.clearPackagePersistentPreferredActivities(admin, CHROME_PACKAGE) }
+                        if (newlySuspended.isNotEmpty()) {
+                            runCatching {
+                                dpm.setPackagesSuspended(admin, newlySuspended.toTypedArray(), false)
+                            }
+                        }
+                        val failedList = toSuspendNow.filterNot { newlySuspended.contains(it) }
+                        return BrowserDnsMutationResult(
+                            success = false,
+                            isArmed = getBrowserDnsStatus(appContext).isBrowserLockArmed,
+                            errorMessage = "Failed to suspend secondary browser(s): ${failedList.joinToString(", ")}"
+                        )
+                    }
+                }
+
+                val resolvedHttpsPkg = resolveActivityCompat(
+                    pm,
+                    buildBrowserViewIntent("https://example.com"),
+                    PackageManager.MATCH_DEFAULT_ONLY
+                )?.activityInfo?.packageName
+                val resolvedHttpPkg = resolveActivityCompat(
+                    pm,
+                    buildBrowserViewIntent("http://example.com"),
+                    PackageManager.MATCH_DEFAULT_ONLY
+                )?.activityInfo?.packageName
+
+                if (resolvedHttpsPkg != CHROME_PACKAGE || resolvedHttpPkg != CHROME_PACKAGE) {
+                    runCatching { dpm.clearPackagePersistentPreferredActivities(admin, CHROME_PACKAGE) }
+                    if (newlySuspended.isNotEmpty()) {
+                        runCatching {
+                            dpm.setPackagesSuspended(admin, newlySuspended.toTypedArray(), false)
+                        }
+                    }
+                    return BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = getBrowserDnsStatus(appContext).isBrowserLockArmed,
+                        errorMessage = "Chrome pinning verification failed (https=$resolvedHttpsPkg, http=$resolvedHttpPkg)."
+                    )
+                }
+
+                val existingOwned = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
+                WatchdogPreferences.setBrowserLockSuspendedPackagesDirectBoot(
+                    appContext,
+                    existingOwned + newlySuspended
+                )
+                WatchdogPreferences.setBrowserLockEnabledDirectBoot(appContext, true)
+                Log.i(
+                    TAG,
+                    "setBrowserLock(true): Chrome pinned ($httpsComponent), newlySuspended=$newlySuspended"
+                )
+                BrowserDnsMutationResult(success = true, isArmed = true)
+            } catch (e: Exception) {
+                Log.e(TAG, "setBrowserLock(true) failed", e)
+                if (preferredPinned) {
+                    runCatching { dpm.clearPackagePersistentPreferredActivities(admin, CHROME_PACKAGE) }
+                }
+                if (newlySuspended.isNotEmpty()) {
+                    runCatching {
+                        dpm.setPackagesSuspended(admin, newlySuspended.toTypedArray(), false)
+                    }
+                }
+                BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = getBrowserDnsStatus(appContext).isBrowserLockArmed,
+                    errorMessage = "Chrome-Only Browser Lock failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                )
+            }
+        } else {
+            val errors = ArrayList<String>()
+            try {
+                dpm.clearPackagePersistentPreferredActivities(admin, CHROME_PACKAGE)
+            } catch (e: Exception) {
+                Log.e(TAG, "setBrowserLock(false): clearPackagePersistentPreferredActivities failed", e)
+                errors.add("clearPersistentPreferredActivities: ${e.localizedMessage ?: e.javaClass.simpleName}")
+            }
+
+            val owned = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
+            val suspendTabOwned = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext) +
+                WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
+            val toRestore = owned.filter { pkg ->
+                !suspendTabOwned.contains(pkg) && isPackageInstalled(pm, pkg)
+            }
+            val failedToRestore = HashSet<String>()
+
+            if (toRestore.isNotEmpty()) {
+                try {
+                    val unapplied = dpm.setPackagesSuspended(
+                        admin,
+                        toRestore.toTypedArray(),
+                        false
+                    )?.toSet() ?: emptySet()
+                    for (pkg in toRestore) {
+                        val stillSuspended = unapplied.contains(pkg) ||
+                            runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
+                        if (stillSuspended) {
+                            failedToRestore.add(pkg)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "setBrowserLock(false): setPackagesSuspended(false) failed", e)
+                    failedToRestore.addAll(toRestore)
+                    errors.add("unsuspend: ${e.localizedMessage ?: e.javaClass.simpleName}")
+                }
+            }
+
+            if (failedToRestore.isEmpty() && errors.isEmpty()) {
+                WatchdogPreferences.clearBrowserLockSuspendedPackagesDirectBoot(appContext)
+                WatchdogPreferences.setBrowserLockEnabledDirectBoot(appContext, false)
+                Log.i(TAG, "setBrowserLock(false): Chrome unpinned, restored=$toRestore")
+                BrowserDnsMutationResult(success = true, isArmed = false)
+            } else {
+                WatchdogPreferences.setBrowserLockSuspendedPackagesDirectBoot(appContext, failedToRestore)
+                if (failedToRestore.isNotEmpty()) {
+                    errors.add("Failed to unsuspend: ${failedToRestore.joinToString(", ")}")
+                }
+                val afterStatus = getBrowserDnsStatus(appContext)
+                BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = afterStatus.isBrowserLockArmed,
+                    errorMessage = errors.joinToString("; ")
+                )
+            }
+        }
+    }
+
+    fun normalizeSingleChromeUrlRule(rawToken: String): String? {
+        val trimmed = rawToken.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { ch -> ch.code < 0x20 || ch.code == 0x7F || ch.isWhitespace() }) {
+            return null
+        }
+        if (trimmed == "*") return "*"
+
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep >= 0) {
+            val schemePart = trimmed.substring(0, schemeSep)
+            if (schemePart != "*" && !SCHEME_PREFIX_REGEX.matches(schemePart)) {
+                return null
+            }
+            val afterScheme = schemeSep + 3
+            val rest = trimmed.substring(afterScheme)
+            if (rest.isEmpty()) return null
+            val boundary = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+            val authorityEnd = if (boundary >= 0) afterScheme + boundary else trimmed.length
+            return trimmed.substring(0, authorityEnd).lowercase(Locale.US) +
+                trimmed.substring(authorityEnd)
+        }
+
+        val colonIdx = trimmed.indexOf(':')
+        val firstDelim = trimmed.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        if (colonIdx > 0 && (firstDelim < 0 || colonIdx < firstDelim)) {
+            val candidateScheme = trimmed.substring(0, colonIdx)
+            val afterColon = trimmed.substring(colonIdx + 1)
+            val looksLikePort = afterColon.firstOrNull()?.isDigit() == true
+            if (!looksLikePort && SCHEME_PREFIX_REGEX.matches(candidateScheme)) {
+                return candidateScheme.lowercase(Locale.US) + ":" + afterColon
+            }
+        }
+
+        val hostEnd = if (firstDelim >= 0) firstDelim else trimmed.length
+        return trimmed.substring(0, hostEnd).lowercase(Locale.US) +
+            trimmed.substring(hostEnd)
+    }
+
+    fun parseBulkUrlRules(
+        rawInput: String,
+        existingRules: List<String> = emptyList()
+    ): BulkRuleParseResult {
+        val merged = LinkedHashSet<String>(existingRules.size + 16)
+        for (rule in existingRules) {
+            val normalized = normalizeSingleChromeUrlRule(rule)
+            if (normalized != null && merged.size < MAX_CHROME_URL_RULES) {
+                merged.add(normalized)
+            }
+        }
+
+        var added = 0
+        var duplicates = 0
+        var rejected = 0
+        var truncated = 0
+
+        val rawTokens = rawInput.split('\n', '\r', ',')
+        for (token in rawTokens) {
+            if (token.isBlank()) continue
+            val normalized = normalizeSingleChromeUrlRule(token)
+            if (normalized == null) {
+                rejected++
+                continue
+            }
+            if (merged.contains(normalized)) {
+                duplicates++
+                continue
+            }
+            if (merged.size >= MAX_CHROME_URL_RULES) {
+                truncated++
+                continue
+            }
+            merged.add(normalized)
+            added++
+        }
+
+        return BulkRuleParseResult(
+            mergedRules = merged.toList(),
+            addedCount = added,
+            duplicateCount = duplicates,
+            rejectedCount = rejected,
+            truncatedCount = truncated
+        )
+    }
+
+    fun loadChromePolicyConfig(context: Context): ChromePolicyConfig {
+        val appContext = context.applicationContext
+        val raw = WatchdogPreferences.getChromePolicyConfigJsonDirectBoot(appContext)
+        if (raw.isBlank() || raw == "{}") {
+            return ChromePolicyConfig()
+        }
+        return try {
+            val obj = JSONObject(raw)
+            val blocklist = readNormalizedJsonStringArray(obj.optJSONArray(FIELD_URL_BLOCKLIST))
+            val allowlist = readNormalizedJsonStringArray(obj.optJSONArray(FIELD_URL_ALLOWLIST))
+            ChromePolicyConfig(
+                forceSafeSearch = obj.optBoolean(FIELD_FORCE_SAFE_SEARCH, true),
+                youtubeRestrictMode = obj.optInt(FIELD_YOUTUBE_RESTRICT_MODE, YOUTUBE_RESTRICT_MODERATE)
+                    .coerceIn(YOUTUBE_RESTRICT_OFF, YOUTUBE_RESTRICT_STRICT),
+                allowlistOnlyMode = obj.optBoolean(FIELD_ALLOWLIST_ONLY_MODE, false),
+                urlBlocklist = blocklist,
+                urlAllowlist = allowlist
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to parse chromePolicyConfig JSON; falling back to defaults", e)
+            ChromePolicyConfig()
+        }
+    }
+
+    private fun saveChromePolicyConfigLocked(context: Context, config: ChromePolicyConfig): Boolean {
+        val normalized = normalizeConfig(config)
+        val root = JSONObject().apply {
+            put(FIELD_FORCE_SAFE_SEARCH, normalized.forceSafeSearch)
+            put(FIELD_YOUTUBE_RESTRICT_MODE, normalized.youtubeRestrictMode)
+            put(FIELD_ALLOWLIST_ONLY_MODE, normalized.allowlistOnlyMode)
+            put(FIELD_URL_BLOCKLIST, JSONArray().apply {
+                normalized.urlBlocklist.forEach { put(it) }
+            })
+            put(FIELD_URL_ALLOWLIST, JSONArray().apply {
+                normalized.urlAllowlist.forEach { put(it) }
+            })
+        }
+        return WatchdogPreferences.setChromePolicyConfigJsonDirectBoot(
+            context.applicationContext,
+            root.toString()
+        )
+    }
+
+    private fun readNormalizedJsonStringArray(arr: JSONArray?): List<String> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val seen = LinkedHashSet<String>(minOf(arr.length(), MAX_CHROME_URL_RULES))
+        for (i in 0 until arr.length()) {
+            if (seen.size >= MAX_CHROME_URL_RULES) break
+            val normalized = normalizeSingleChromeUrlRule(arr.optString(i, ""))
+            if (normalized != null) {
+                seen.add(normalized)
+            }
+        }
+        return seen.toList()
+    }
+
+    private fun normalizeConfig(config: ChromePolicyConfig): ChromePolicyConfig {
+        val blocklist = parseBulkUrlRules("", config.urlBlocklist).mergedRules
+        val allowlist = parseBulkUrlRules("", config.urlAllowlist).mergedRules
+        return ChromePolicyConfig(
+            forceSafeSearch = config.forceSafeSearch,
+            youtubeRestrictMode = config.youtubeRestrictMode
+                .coerceIn(YOUTUBE_RESTRICT_OFF, YOUTUBE_RESTRICT_STRICT),
+            allowlistOnlyMode = config.allowlistOnlyMode,
+            urlBlocklist = blocklist,
+            urlAllowlist = allowlist
+        )
+    }
+
+    private fun buildChromeRestrictionsBundle(config: ChromePolicyConfig): Bundle {
+        val normalized = normalizeConfig(config)
+        val effectiveBlocklist = if (normalized.allowlistOnlyMode) {
+            arrayOf("*")
+        } else {
+            normalized.urlBlocklist.toTypedArray()
+        }
+        val effectiveAllowlist = normalized.urlAllowlist.toTypedArray()
+        return Bundle().apply {
+            putInt(CHROME_PREF_INCOGNITO_MODE, 1)
+            putString(CHROME_PREF_DOH_MODE, "off")
+            putBoolean(CHROME_PREF_SAFE_SEARCH, normalized.forceSafeSearch)
+            putInt(CHROME_PREF_YOUTUBE_RESTRICT, normalized.youtubeRestrictMode)
+            putStringArray(CHROME_PREF_URL_BLOCKLIST, effectiveBlocklist)
+            putStringArray(CHROME_PREF_URL_ALLOWLIST, effectiveAllowlist)
+        }
+    }
+
+    private fun isChromeRestrictionsBundleActive(bundle: Bundle?): Boolean {
+        if (bundle == null || bundle.isEmpty) return false
+        return bundle.getInt(CHROME_PREF_INCOGNITO_MODE, -1) == 1 &&
+            bundle.getString(CHROME_PREF_DOH_MODE) == "off"
+    }
+
+    private fun verifyChromeRestrictionsApplied(
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        expectedConfig: ChromePolicyConfig
+    ): Boolean {
+        val applied = runCatching { dpm.getApplicationRestrictions(admin, CHROME_PACKAGE) }
+            .getOrNull() ?: return false
+        val expectedBlocklist = if (expectedConfig.allowlistOnlyMode) {
+            listOf("*")
+        } else {
+            expectedConfig.urlBlocklist
+        }
+        val actualBlocklist = applied.getStringArray(CHROME_PREF_URL_BLOCKLIST)?.toList().orEmpty()
+        val actualAllowlist = applied.getStringArray(CHROME_PREF_URL_ALLOWLIST)?.toList().orEmpty()
+        return applied.getInt(CHROME_PREF_INCOGNITO_MODE, -1) == 1 &&
+            applied.getString(CHROME_PREF_DOH_MODE) == "off" &&
+            applied.getBoolean(CHROME_PREF_SAFE_SEARCH, false) == expectedConfig.forceSafeSearch &&
+            applied.getInt(CHROME_PREF_YOUTUBE_RESTRICT, -1) == expectedConfig.youtubeRestrictMode &&
+            actualBlocklist == expectedBlocklist &&
+            actualAllowlist == expectedConfig.urlAllowlist
+    }
+
+    fun updateChromePolicyConfig(
+        context: Context,
+        proposedConfig: ChromePolicyConfig
+    ): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        val proposed = normalizeConfig(proposedConfig)
+        synchronized(chromePolicyLock) {
+            val current = loadChromePolicyConfig(appContext)
+            val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+            val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+            val liveArmed = if (isOwner && dpm != null && admin != null) {
+                isChromeRestrictionsBundleActive(
+                    runCatching { dpm.getApplicationRestrictions(admin, CHROME_PACKAGE) }.getOrNull()
+                )
+            } else {
+                false
+            }
+            val coolingDown =
+                CooldownManager.getPendingCooldown(appContext, CooldownManager.LOCK_KEY_CHROME_POLICY) != null
+
+            if (liveArmed || coolingDown) {
+                if (current.forceSafeSearch && !proposed.forceSafeSearch) {
+                    return BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = liveArmed,
+                        errorMessage = "Cannot disable Force Google SafeSearch while Managed Chrome Policy Lock is active."
+                    )
+                }
+                if (proposed.youtubeRestrictMode < current.youtubeRestrictMode) {
+                    return BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = liveArmed,
+                        errorMessage = "Cannot lower YouTube Restrict mode while Managed Chrome Policy Lock is active."
+                    )
+                }
+                if (current.allowlistOnlyMode && !proposed.allowlistOnlyMode) {
+                    return BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = liveArmed,
+                        errorMessage = "Cannot disable Allowlist-Only Study Mode while Managed Chrome Policy Lock is active."
+                    )
+                }
+                if (!proposed.urlBlocklist.toSet().containsAll(current.urlBlocklist)) {
+                    return BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = liveArmed,
+                        errorMessage = "Cannot remove URLBlocklist entries while Managed Chrome Policy Lock is active."
+                    )
+                }
+                if (!current.urlAllowlist.toSet().containsAll(proposed.urlAllowlist)) {
+                    return BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = liveArmed,
+                        errorMessage = "Cannot add new URLAllowlist entries while Managed Chrome Policy Lock is active."
+                    )
+                }
+            }
+
+            if (liveArmed) {
+                if (dpm == null || admin == null) {
+                    return BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = liveArmed,
+                        errorMessage = "FocusLock is not set as Device Owner"
+                    )
+                }
+                return try {
+                    val bundle = buildChromeRestrictionsBundle(proposed)
+                    dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, bundle)
+                    val verified = verifyChromeRestrictionsApplied(dpm, admin, proposed)
+                    if (!verified) {
+                        runCatching {
+                            dpm.setApplicationRestrictions(
+                                admin,
+                                CHROME_PACKAGE,
+                                buildChromeRestrictionsBundle(current)
+                            )
+                        }
+                        BrowserDnsMutationResult(
+                            success = false,
+                            isArmed = true,
+                            errorMessage = "Verification failed after updating Chrome restrictions."
+                        )
+                    } else {
+                        saveChromePolicyConfigLocked(appContext, proposed)
+                        Log.i(
+                            TAG,
+                            "updateChromePolicyConfig: live-pushed (safeSearch=${proposed.forceSafeSearch}, yt=${proposed.youtubeRestrictMode}, allowlistOnly=${proposed.allowlistOnlyMode}, block=${proposed.urlBlocklist.size}, allow=${proposed.urlAllowlist.size})"
+                        )
+                        BrowserDnsMutationResult(success = true, isArmed = true)
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "updateChromePolicyConfig live push failed", e)
+                    BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = liveArmed,
+                        errorMessage = "Failed to push Chrome policy update: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                    )
+                }
+            } else {
+                val saved = saveChromePolicyConfigLocked(appContext, proposed)
+                return BrowserDnsMutationResult(
+                    success = saved,
+                    isArmed = false,
+                    errorMessage = if (saved) null else "Failed to persist Chrome policy configuration"
+                )
+            }
+        }
+    }
+
+    fun setChromePolicyLock(context: Context, enabled: Boolean): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isChromePolicyLockArmed,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isChromePolicyLockArmed,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val pm = appContext.packageManager
+
+        synchronized(chromePolicyLock) {
+            return if (enabled) {
+                if (!isPackageInstalled(pm, CHROME_PACKAGE)) {
+                    return BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = false,
+                        errorMessage = "Google Chrome ($CHROME_PACKAGE) is not installed."
+                    )
+                }
+                val config = normalizeConfig(loadChromePolicyConfig(appContext))
+                val previousBundle = runCatching {
+                    dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
+                }.getOrNull() ?: Bundle()
+
+                try {
+                    dpm.setApplicationRestrictions(
+                        admin,
+                        CHROME_PACKAGE,
+                        buildChromeRestrictionsBundle(config)
+                    )
+                    val verified = verifyChromeRestrictionsApplied(dpm, admin, config)
+                    if (!verified) {
+                        runCatching {
+                            dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, previousBundle)
+                        }
+                        return BrowserDnsMutationResult(
+                            success = false,
+                            isArmed = isChromeRestrictionsBundleActive(previousBundle),
+                            errorMessage = "Chrome managed configuration verification failed."
+                        )
+                    }
+                    saveChromePolicyConfigLocked(appContext, config)
+                    WatchdogPreferences.setChromePolicyLockEnabledDirectBoot(appContext, true)
+                    Log.i(
+                        TAG,
+                        "setChromePolicyLock(true): applied & verified (safeSearch=${config.forceSafeSearch}, yt=${config.youtubeRestrictMode}, allowlistOnly=${config.allowlistOnlyMode}, block=${config.urlBlocklist.size}, allow=${config.urlAllowlist.size})"
+                    )
+                    BrowserDnsMutationResult(success = true, isArmed = true)
+                } catch (e: Exception) {
+                    Log.e(TAG, "setChromePolicyLock(true) failed", e)
+                    runCatching {
+                        dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, previousBundle)
+                    }
+                    BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = isChromeRestrictionsBundleActive(previousBundle),
+                        errorMessage = "Failed to arm Chrome policy lock: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                    )
+                }
+            } else {
+                try {
+                    dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, Bundle())
+                    val remaining = runCatching {
+                        dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
+                    }.getOrNull()
+                    val cleared = remaining == null || remaining.isEmpty
+                    if (!cleared) {
+                        return BrowserDnsMutationResult(
+                            success = false,
+                            isArmed = isChromeRestrictionsBundleActive(remaining),
+                            errorMessage = "Chrome restrictions did not clear cleanly."
+                        )
+                    }
+                    WatchdogPreferences.setChromePolicyLockEnabledDirectBoot(appContext, false)
+                    Log.i(TAG, "setChromePolicyLock(false): cleared Chrome restrictions (saved rules preserved)")
+                    BrowserDnsMutationResult(success = true, isArmed = false)
+                } catch (e: Exception) {
+                    Log.e(TAG, "setChromePolicyLock(false) failed", e)
+                    BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = getBrowserDnsStatus(appContext).isChromePolicyLockArmed,
+                        errorMessage = "Failed to unlock Chrome policy lock: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun validateDotHostname(input: String): DotHostnameValidation {
+        val normalized = input.trim().lowercase(Locale.US)
+        if (normalized.isEmpty()) {
+            return DotHostnameValidation(false, normalized, "Enter a DNS-over-TLS hostname.")
+        }
+        if (normalized.contains("://") ||
+            normalized.contains('/') ||
+            normalized.contains(':') ||
+            normalized.contains('?') ||
+            normalized.contains('#') ||
+            normalized.any { it.isWhitespace() || it.code < 0x20 || it.code >= 0x7F }
+        ) {
+            return DotHostnameValidation(
+                false,
+                normalized,
+                "Use a bare TLS hostname only (no http://, paths, ports, spaces, or IP literals)."
+            )
+        }
+        if (normalized.length > 253 ||
+            normalized.startsWith('.') ||
+            normalized.endsWith('.') ||
+            normalized.contains("..")
+        ) {
+            return DotHostnameValidation(
+                false,
+                normalized,
+                "Invalid hostname format (RFC 7858 TLS hostname required)."
+            )
+        }
+        val labels = normalized.split('.')
+        if (labels.size < 2) {
+            return DotHostnameValidation(
+                false,
+                normalized,
+                "Hostname must contain at least one dot (e.g., family.adguard-dns.com)."
+            )
+        }
+        if (labels.all { label -> label.all { it.isDigit() } } ||
+            labels.last().all { it.isDigit() }
+        ) {
+            return DotHostnameValidation(
+                false,
+                normalized,
+                "Android Private DNS requires a TLS domain hostname, not a bare IP address."
+            )
+        }
+        for (label in labels) {
+            if (!DNS_LABEL_REGEX.matches(label)) {
+                return DotHostnameValidation(
+                    false,
+                    normalized,
+                    "Invalid DNS label '$label'. Use lowercase letters, digits, and internal hyphens."
+                )
+            }
+        }
+        return DotHostnameValidation(true, normalized, null)
+    }
+
+    fun savePreferredDnsHost(context: Context, rawHost: String): DotHostnameValidation {
+        val appContext = context.applicationContext
+        val validation = validateDotHostname(rawHost)
+        if (!validation.isValid) return validation
+        val status = getBrowserDnsStatus(appContext)
+        if (status.isDnsLockArmed ||
+            CooldownManager.getPendingCooldown(appContext, CooldownManager.LOCK_KEY_DNS) != null
+        ) {
+            return DotHostnameValidation(
+                false,
+                validation.normalizedHost,
+                "Unlock Private DNS & VPN Lock before changing the Private DNS hostname."
+            )
+        }
+        WatchdogPreferences.setDnsProviderHostnameDirectBoot(appContext, validation.normalizedHost)
+        return validation
+    }
+
+    fun armDnsLock(context: Context, requestedHost: String? = null): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = false,
+                errorMessage = "Private DNS lock requires Android 10 (API 29+)"
+            )
+        }
+        val hostCandidate = requestedHost ?: WatchdogPreferences.getDnsProviderHostnameDirectBoot(appContext)
+        val validation = validateDotHostname(hostCandidate)
+        if (!validation.isValid) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                errorMessage = validation.errorMessage ?: "Invalid DNS-over-TLS hostname."
+            )
+        }
+        val validHost = validation.normalizedHost
+
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return BrowserDnsMutationResult(
+                success = false,
+                isArmed = false,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        val um = appContext.getSystemService(UserManager::class.java)
+            ?: return BrowserDnsMutationResult(
+                success = false,
+                isArmed = false,
+                errorMessage = "UserManager unavailable"
+            )
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val preStatus = getBrowserDnsStatus(appContext)
+        val hadPrevDnsRestriction = preStatus.privateDnsOwnRestricted
+        val hadPrevVpnRestriction = preStatus.vpnOwnRestricted
+
+        // Step 1: Set Private DNS hostname FIRST before adding any user restrictions
+        val dnsSetResult = try {
+            dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, validHost)
+        } catch (e: Exception) {
+            Log.e(TAG, "armDnsLock: setGlobalPrivateDnsModeSpecifiedHost($validHost) threw", e)
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                errorMessage = "Failed to set Private DNS host ($validHost): ${e.localizedMessage ?: e.javaClass.simpleName}"
+            )
+        }
+
+        when (dnsSetResult) {
+            DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR -> Unit
+
+            DevicePolicyManager.PRIVATE_DNS_SET_ERROR_HOST_NOT_SERVING -> {
+                Log.w(
+                    TAG,
+                    "armDnsLock($validHost): PRIVATE_DNS_SET_ERROR_HOST_NOT_SERVING (code=$dnsSetResult)"
+                )
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                    errorMessage = "Could not verify DNS-over-TLS host on port 853. Check internet connection or hostname and retry."
+                )
+            }
+
+            else -> {
+                Log.e(
+                    TAG,
+                    "armDnsLock($validHost): setGlobalPrivateDnsModeSpecifiedHost failed (code=$dnsSetResult)"
+                )
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                    errorMessage = "Private DNS setting failed (code=$dnsSetResult). No restrictions were applied."
+                )
+            }
+        }
+
+        // Step 2: Add DISALLOW_CONFIG_PRIVATE_DNS and DISALLOW_CONFIG_VPN; roll back atomically on failure
+        try {
+            dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
+            dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
+
+            val modeNow = dpm.getGlobalPrivateDnsMode(admin)
+            val hostNow = dpm.getGlobalPrivateDnsHost(admin)
+            val ownRestrictions = dpm.getUserRestrictions(admin)
+            val dnsOwnOk = ownRestrictions.getBoolean(UserManager.DISALLOW_CONFIG_PRIVATE_DNS, false)
+            val vpnOwnOk = ownRestrictions.getBoolean(UserManager.DISALLOW_CONFIG_VPN, false)
+            val dnsEffectiveOk = um.hasUserRestriction(UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
+            val vpnEffectiveOk = um.hasUserRestriction(UserManager.DISALLOW_CONFIG_VPN)
+
+            val allVerified = modeNow == DevicePolicyManager.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME &&
+                hostNow?.equals(validHost, ignoreCase = true) == true &&
+                dnsOwnOk && vpnOwnOk && dnsEffectiveOk && vpnEffectiveOk
+
+            if (!allVerified) {
+                rollbackDnsLockOnFailure(
+                    appContext = appContext,
+                    dpm = dpm,
+                    admin = admin,
+                    hadPrevDnsRestriction = hadPrevDnsRestriction,
+                    hadPrevVpnRestriction = hadPrevVpnRestriction
+                )
+                val msg = "Verification mismatch after arming Private DNS " +
+                    "(mode=$modeNow, host=$hostNow, dnsOwn=$dnsOwnOk, vpnOwn=$vpnOwnOk, " +
+                    "dnsEff=$dnsEffectiveOk, vpnEff=$vpnEffectiveOk)"
+                Log.e(TAG, "armDnsLock($validHost): $msg")
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                    errorMessage = msg
+                )
+            }
+
+            WatchdogPreferences.setDnsProviderHostnameDirectBoot(appContext, validHost)
+            WatchdogPreferences.setDnsLockEnabledDirectBoot(appContext, true)
+            Log.i(TAG, "armDnsLock($validHost): Private DNS + VPN lock active and verified")
+            return BrowserDnsMutationResult(success = true, isArmed = true)
+        } catch (e: Exception) {
+            Log.e(TAG, "armDnsLock($validHost): restriction/verify step failed; rolling back", e)
+            rollbackDnsLockOnFailure(
+                appContext = appContext,
+                dpm = dpm,
+                admin = admin,
+                hadPrevDnsRestriction = hadPrevDnsRestriction,
+                hadPrevVpnRestriction = hadPrevVpnRestriction
+            )
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                errorMessage = "Private DNS lock failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            )
+        }
+    }
+
+    private fun rollbackDnsLockOnFailure(
+        appContext: Context,
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        hadPrevDnsRestriction: Boolean,
+        hadPrevVpnRestriction: Boolean
+    ) {
+        if (!hadPrevDnsRestriction && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS) }
+        }
+        if (!hadPrevVpnRestriction) {
+            runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { dpm.setGlobalPrivateDnsModeOpportunistic(admin) }
+        }
+        if (!hadPrevDnsRestriction && !hadPrevVpnRestriction) {
+            WatchdogPreferences.setDnsLockEnabledDirectBoot(appContext, false)
+        }
+    }
+
+    fun disarmDnsLock(context: Context): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = false,
+                errorMessage = "Private DNS lock requires Android 10 (API 29+)"
+            )
+        }
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val errors = ArrayList<String>()
+
+        runCatching {
+            dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
+        }.onFailure { err ->
+            Log.e(TAG, "disarmDnsLock: clear DISALLOW_CONFIG_PRIVATE_DNS failed", err)
+            errors.add("DISALLOW_CONFIG_PRIVATE_DNS: ${err.localizedMessage ?: err.javaClass.simpleName}")
+        }
+
+        runCatching {
+            dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
+        }.onFailure { err ->
+            Log.e(TAG, "disarmDnsLock: clear DISALLOW_CONFIG_VPN failed", err)
+            errors.add("DISALLOW_CONFIG_VPN: ${err.localizedMessage ?: err.javaClass.simpleName}")
+        }
+
+        val resetCode = runCatching {
+            dpm.setGlobalPrivateDnsModeOpportunistic(admin)
+        }.getOrElse { err ->
+            Log.e(TAG, "disarmDnsLock: setGlobalPrivateDnsModeOpportunistic failed", err)
+            errors.add("Private DNS opportunistic reset: ${err.localizedMessage ?: err.javaClass.simpleName}")
+            -1
+        }
+        if (resetCode != DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR && resetCode != -1) {
+            Log.w(TAG, "disarmDnsLock: setGlobalPrivateDnsModeOpportunistic returned code=$resetCode")
+        }
+
+        val verified = getBrowserDnsStatus(appContext)
+        val restrictionsCleared = !verified.isDnsLockArmed
+        if (restrictionsCleared) {
+            WatchdogPreferences.setDnsLockEnabledDirectBoot(appContext, false)
+        } else {
+            errors.add("Private DNS or VPN restriction remained active")
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "disarmDnsLock: restrictionsCleared=$restrictionsCleared, mode=${verified.livePrivateDnsMode}, error=${errorSummary ?: "none"}"
+        )
+        return BrowserDnsMutationResult(
+            success = restrictionsCleared && errors.isEmpty(),
+            isArmed = !restrictionsCleared,
+            errorMessage = errorSummary
+        )
+    }
+}

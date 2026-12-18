@@ -34,3 +34,10 @@ After editing, always output:
 ## Verification Tooling
 - A `PreToolUse` hook (`.agents/hooks.json` -> `scripts/protected_files_gate.py`) hard-blocks edits to protected files and `DISALLOW_FACTORY_RESET`.
 - Before committing, run `python3 scripts/focuslock_audit.py` (or `python3 scripts/focuslock_audit.py --allow-suspension-manager` ONLY if Patch 2 requires a helper in `AppSuspensionManager.kt`) instead of writing ad-hoc inline Python verification scripts. Fix all `FAIL` and `WARN` items before pushing.
+
+## Milestone 6 (Patch 1 of 2) Snapshot
+- `BrowserDnsPolicyManager.kt` owns `browser_lock` (Chrome http/https persistent preferred + 4-probe generic browser discovery/suspension + foreground auto-sweep), `chrome_policy_lock` (`setApplicationRestrictions` with typed `IncognitoModeAvailability=1`, `DnsOverHttpsMode="off"`, `ForceGoogleSafeSearch`, `ForceYouTubeRestrict`, `String[] URLBlocklist/URLAllowlist`), and `dns_lock` (RFC 7858 validation + atomic DoT host before `DISALLOW_CONFIG_PRIVATE_DNS`/`DISALLOW_CONFIG_VPN`).
+- `CooldownManager.kt` & `WatchdogPreferences.kt` (Direct-Boot `focuslock_watchdog_de`) register all 6 keys (`launcher_lock`, `default_apps_lock`, `recents_lock`, `browser_lock`, `chrome_policy_lock`, `dns_lock`) with `30s`-`7d` presets; `SAFE_BATCH_EXCLUDED_LOCK_KEYS` skips `adb_lock`, `install_lock`, `recents_lock`, `default_apps_lock`, `dns_lock`.
+- `launcher_lock` <-> `recents_lock` bidirectional interlock (UI + IO): `recents_lock` requires `com.focus.launcher` installed, ready, and pinned via `launcher_lock` before suspending `com.sec.android.app.launcher` (`setPackagesSuspended` only); `launcher_lock` refuses unlock cooldown & completion while `recents_lock` is armed.
+- Ownership isolation: `browserLockSuspendedPackages` tracks only newly `browser_lock`-suspended browsers and never unsuspends `userSuspendedPackages` or `hiddenPackages`; `chrome_policy_lock` stores JSON config in `DE_KEY_CHROME_POLICY_CONFIG_JSON` and enforces strict monotonic one-way updates while armed or cooling down.
+
