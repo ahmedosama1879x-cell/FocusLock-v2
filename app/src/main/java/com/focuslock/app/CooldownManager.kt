@@ -21,12 +21,15 @@ object CooldownManager {
     private const val TAG = "FocusLock"
 
     const val LOCK_KEY_TIME_TAMPER = "time_lock"
+    const val LOCK_KEY_USER_CONTROL = "user_control_lock"
+    const val LOCK_KEY_BOOT_SHIELD_EXIT = "boot_shield_exit_lock"
     const val LOCK_KEY_ADB = "adb_lock"
     const val LOCK_KEY_PROFILE = "profile_lock"
 
     const val TEST_DURATION_MS = 30_000L
     const val TWELVE_HOURS_MS = 12L * 60L * 60L * 1_000L
     const val TWENTY_FOUR_HOURS_MS = 24L * 60L * 60L * 1_000L
+    const val MINIMUM_HIGH_SECURITY_DURATION_MS = TWELVE_HOURS_MS
 
     private const val FIELD_BOOT_COUNT = "bootCount"
     private const val FIELD_TARGET_ELAPSED_MS = "targetElapsedMs"
@@ -37,13 +40,83 @@ object CooldownManager {
     private val cooldownLock = Any()
     private val loggedRebootFallbacks = HashSet<String>()
 
-    fun startUnlockCooldown(
+    fun recordArmedDuration(
         context: Context,
         lockKey: String,
         durationMs: Long
-    ): PendingCooldown {
+    ): Boolean {
         val appContext = context.applicationContext
         val safeDurationMs = durationMs.coerceAtLeast(1_000L)
+        synchronized(cooldownLock) {
+            val all = readArmedDurationsLocked(appContext).toMutableMap()
+            all[lockKey] = safeDurationMs
+            val saved = writeArmedDurationsLocked(appContext, all)
+            Log.i(
+                TAG,
+                "Cooldown [$lockKey]: recorded armed duration snapshot (durationMs=$safeDurationMs, saved=$saved)"
+            )
+            return saved
+        }
+    }
+
+    fun getArmedDurationMs(
+        context: Context,
+        lockKey: String,
+        fallbackMs: Long
+    ): Long {
+        val appContext = context.applicationContext
+        val safeFallbackMs = fallbackMs.coerceAtLeast(1_000L)
+        synchronized(cooldownLock) {
+            val recorded = readArmedDurationsLocked(appContext)[lockKey]
+            return if (recorded != null && recorded > 0L) {
+                recorded
+            } else {
+                safeFallbackMs
+            }
+        }
+    }
+
+    fun getAllArmedDurations(context: Context): Map<String, Long> {
+        val appContext = context.applicationContext
+        synchronized(cooldownLock) {
+            return readArmedDurationsLocked(appContext)
+        }
+    }
+
+    fun clearArmedDuration(context: Context, lockKey: String): Boolean {
+        val appContext = context.applicationContext
+        synchronized(cooldownLock) {
+            val all = readArmedDurationsLocked(appContext).toMutableMap()
+            if (all.remove(lockKey) == null) return true
+            val saved = writeArmedDurationsLocked(appContext, all)
+            Log.i(TAG, "Cooldown [$lockKey]: cleared armed duration snapshot (saved=$saved)")
+            return saved
+        }
+    }
+
+    fun startSnapshottedUnlockCooldown(
+        context: Context,
+        lockKey: String,
+        fallbackDurationMs: Long,
+        minDurationMs: Long = 0L
+    ): PendingCooldown {
+        val resolvedDurationMs = getArmedDurationMs(context, lockKey, fallbackDurationMs)
+        return startUnlockCooldown(
+            context = context,
+            lockKey = lockKey,
+            durationMs = resolvedDurationMs,
+            minDurationMs = minDurationMs
+        )
+    }
+
+    fun startUnlockCooldown(
+        context: Context,
+        lockKey: String,
+        durationMs: Long,
+        minDurationMs: Long = 0L
+    ): PendingCooldown {
+        val appContext = context.applicationContext
+        val safeDurationMs = maxOf(durationMs.coerceAtLeast(1_000L), minDurationMs.coerceAtLeast(0L))
         synchronized(cooldownLock) {
             val all = readAllLocked(appContext).toMutableMap()
             val existing = all[lockKey]
@@ -74,7 +147,7 @@ object CooldownManager {
             loggedRebootFallbacks.remove(lockKey)
             Log.i(
                 TAG,
-                "Cooldown [$lockKey]: started (durationMs=$safeDurationMs, bootCount=$currentBootCount, targetElapsedMs=${record.targetElapsedMs}, targetWallMs=${record.targetWallMs})"
+                "Cooldown [$lockKey]: started (durationMs=$safeDurationMs, minDurationMs=$minDurationMs, bootCount=$currentBootCount, targetElapsedMs=${record.targetElapsedMs}, targetWallMs=${record.targetWallMs})"
             )
             return record
         }
@@ -179,6 +252,16 @@ object CooldownManager {
         }
     }
 
+    fun formatDurationShort(durationMs: Long): String {
+        val safeMs = durationMs.coerceAtLeast(1_000L)
+        return when {
+            safeMs % 3_600_000L == 0L -> "${safeMs / 3_600_000L}h"
+            safeMs < 60_000L -> "${safeMs / 1_000L}s"
+            safeMs % 60_000L == 0L -> "${safeMs / 60_000L}m"
+            else -> formatRemainingTime(safeMs)
+        }
+    }
+
     private fun computeRemainingMsLocked(appContext: Context, record: PendingCooldown): Long {
         val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
         val sameBoot = record.bootCount != WatchdogPreferences.BOOT_COUNT_UNSET &&
@@ -237,5 +320,36 @@ object CooldownManager {
             root.put(key, obj)
         }
         return WatchdogPreferences.setPendingCooldownsJsonDirectBoot(appContext, root.toString())
+    }
+
+    private fun readArmedDurationsLocked(appContext: Context): Map<String, Long> {
+        val raw = WatchdogPreferences.getArmedLockDurationsJsonDirectBoot(appContext)
+        if (raw.isBlank() || raw == "{}") return emptyMap()
+        return try {
+            val root = JSONObject(raw)
+            val result = LinkedHashMap<String, Long>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = root.optLong(key, 0L)
+                if (value > 0L) {
+                    result[key] = value
+                }
+            }
+            result
+        } catch (e: Exception) {
+            Log.e(TAG, "CooldownManager: failed to parse armed lock durations JSON", e)
+            emptyMap()
+        }
+    }
+
+    private fun writeArmedDurationsLocked(appContext: Context, records: Map<String, Long>): Boolean {
+        val root = JSONObject()
+        for ((key, durationMs) in records) {
+            if (durationMs > 0L) {
+                root.put(key, durationMs)
+            }
+        }
+        return WatchdogPreferences.setArmedLockDurationsJsonDirectBoot(appContext, root.toString())
     }
 }
