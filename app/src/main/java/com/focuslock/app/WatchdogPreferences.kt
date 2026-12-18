@@ -37,6 +37,8 @@ object WatchdogPreferences {
     private const val DE_KEY_ARMED_LOCK_DURATIONS_JSON = "armed_lock_durations_json"
     private const val DE_KEY_USER_CONTROL_LOCK_ENABLED = "user_control_lock_enabled"
     private const val DE_KEY_HIDE_BOOT_SHIELD_EXIT = "hide_boot_shield_exit_button"
+    private const val DE_KEY_ADB_LOCK_ENABLED = "adb_lock_enabled"
+    private const val DE_KEY_SAFE_BOOT_LOCK_ENABLED = "safe_boot_lock_enabled"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -561,6 +563,54 @@ object WatchdogPreferences {
                 Log.i(SHIELD_TAG, "BootShield exit hide preference updated: hide=$hide")
             } else {
                 Log.e(SHIELD_TAG, "Failed to persist hideBootShieldExitButton=$hide to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isAdbLockEnabledDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getBoolean(DE_KEY_ADB_LOCK_ENABLED, false)
+        }
+    }
+
+    fun setAdbLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_ADB_LOCK_ENABLED, enabled)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist adbLockEnabled=$enabled to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isSafeBootLockEnabledDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getBoolean(DE_KEY_SAFE_BOOT_LOCK_ENABLED, false)
+        }
+    }
+
+    fun setSafeBootLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_SAFE_BOOT_LOCK_ENABLED, enabled)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist safeBootLockEnabled=$enabled to DE storage")
             }
             return committed
         }
