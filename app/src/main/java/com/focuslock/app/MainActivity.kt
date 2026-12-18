@@ -37,7 +37,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -47,7 +46,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -57,6 +55,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -94,18 +93,19 @@ private class AsyncJobHolder {
     var refreshJob: Job? = null
     var appsRefreshJob: Job? = null
     var appsRequestId: Long = 0L
+    var policyRequestId: Long = 0L
 }
 
-private val BgCanvas = Color(0xFF0E0F14)
-private val BgSurface = Color(0xFF171923)
-private val BgSurfaceAlt = Color(0xFF1B1E2B)
-private val AccentGreen = Color(0xFF66BB6A)
-private val AccentRed = Color(0xFFEF5350)
-private val AccentAmber = Color(0xFFFFB74D)
-private val TextPrimary = Color(0xFFE6E8F0)
-private val TextSecondary = Color(0xFF94A3B8)
-private val TextMuted = Color(0xFF64748B)
-private val RowShape = RoundedCornerShape(10.dp)
+internal val BgCanvas = Color(0xFF0E0F14)
+internal val BgSurface = Color(0xFF171923)
+internal val BgSurfaceAlt = Color(0xFF1B1E2B)
+internal val AccentGreen = Color(0xFF66BB6A)
+internal val AccentRed = Color(0xFFEF5350)
+internal val AccentAmber = Color(0xFFFFB74D)
+internal val TextPrimary = Color(0xFFE6E8F0)
+internal val TextSecondary = Color(0xFF94A3B8)
+internal val TextMuted = Color(0xFF64748B)
+internal val RowShape = RoundedCornerShape(10.dp)
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -692,6 +692,293 @@ private fun loadInstalledAccessibilityServices(context: Context): List<Installed
         .sortedBy { it.label.lowercase() }
 }
 
+private data class LockPolicySnapshot(
+    val policyStatus: SystemPolicyStatus,
+    val bootShieldEnabled: Boolean,
+    val hideBootShieldExit: Boolean,
+    val pendingCooldowns: Map<String, PendingCooldown>,
+    val remainingByKey: Map<String, Long>,
+    val armedDurations: Map<String, Long>,
+    val preferredDurations: Map<String, Long>
+)
+
+private data class LockMutationOutcome(
+    val success: Boolean,
+    val verifiedArmed: Boolean,
+    val errorMessage: String? = null
+)
+
+private fun lockDisplayTitle(lockKey: String): String {
+    return when (lockKey) {
+        CooldownManager.LOCK_KEY_INSTALL -> "Global Install Lock"
+        CooldownManager.LOCK_KEY_UNINSTALL -> "Global Uninstall Lock"
+        CooldownManager.LOCK_KEY_BOOT_SHIELD -> "Boot Shield (20s on Boot)"
+        CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT -> "Hide Boot Shield Exit Button"
+        CooldownManager.LOCK_KEY_TIME_TAMPER -> "Time Tamper Lock"
+        CooldownManager.LOCK_KEY_USER_CONTROL -> "Force-Stop & Clear-Data Lock"
+        CooldownManager.LOCK_KEY_PROFILE -> "Block Private Space & New Users"
+        CooldownManager.LOCK_KEY_SAFE_BOOT -> "Safe Mode Lock"
+        CooldownManager.LOCK_KEY_ADB -> "ADB Debugging Lock"
+        else -> lockKey
+    }
+}
+
+private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
+    val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+    val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
+    val bootShieldNow = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)
+    val hideExitNow = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+    val activeKeys = SystemPolicyManager.getActiveLockKeys(
+        status = status,
+        bootShieldEnabled = bootShieldNow,
+        hideBootShieldExitButton = hideExitNow
+    )
+
+    // Clean up any orphaned pending cooldowns for locks verified as already disarmed
+    val initialPending = CooldownManager.getAllPendingCooldowns(appContext)
+    var prunedOrphan = false
+    for (pendingKey in initialPending.keys) {
+        val isPrefBackedKey = pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD ||
+            pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT
+        if (!activeKeys.contains(pendingKey) && (isOwner || isPrefBackedKey)) {
+            CooldownManager.cancelCooldown(appContext, pendingKey)
+            CooldownManager.clearArmedDuration(appContext, pendingKey)
+            prunedOrphan = true
+        }
+    }
+
+    val armed = CooldownManager.backfillMissingArmedDurations(appContext, activeKeys)
+    val preferred = CooldownManager.getAllPreferredDurations(appContext)
+    val pending = if (prunedOrphan) {
+        CooldownManager.getAllPendingCooldowns(appContext)
+    } else {
+        initialPending
+    }
+    val remaining = CooldownManager.computeRemainingMap(appContext, pending)
+    return LockPolicySnapshot(
+        policyStatus = status,
+        bootShieldEnabled = bootShieldNow,
+        hideBootShieldExit = hideExitNow,
+        pendingCooldowns = pending,
+        remainingByKey = remaining,
+        armedDurations = armed,
+        preferredDurations = preferred
+    )
+}
+
+private fun armLockKeyOnIo(
+    appContext: Context,
+    lockKey: String,
+    requestedDurationMs: Long
+): LockMutationOutcome {
+    val preStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
+    val wasAlreadyArmed = SystemPolicyManager.getActiveLockKeys(
+        status = preStatus,
+        bootShieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext),
+        hideBootShieldExitButton = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+    ).contains(lockKey)
+    val existingArmedMs = if (wasAlreadyArmed) {
+        CooldownManager.getArmedDurationMs(appContext, lockKey)
+    } else {
+        0L
+    }
+    val resolvedDurationMs = maxOf(
+        CooldownManager.resolveLockDurationMs(lockKey, requestedDurationMs),
+        existingArmedMs
+    )
+    val outcome: LockMutationOutcome = when (lockKey) {
+        CooldownManager.LOCK_KEY_INSTALL -> {
+            val res = SystemPolicyManager.setInstallLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isInstallLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_UNINSTALL -> {
+            val res = SystemPolicyManager.setUninstallLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isUninstallLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_BOOT_SHIELD -> {
+            if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+                LockMutationOutcome(
+                    success = false,
+                    verifiedArmed = false,
+                    errorMessage = "FocusLock is not set as Device Owner"
+                )
+            } else {
+                val saved = WatchdogPreferences.setBootShieldEnabledDirectBoot(appContext, true)
+                val verified = saved && WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)
+                if (verified) {
+                    val permitted = AppSuspensionManager.ensureLockTaskAllowlisted(appContext)
+                    Log.i(
+                        "FocusLock",
+                        "BootShield toggle ON: pre-allowlist complete (permitted=$permitted, elapsedMs=${SystemClock.elapsedRealtime()})"
+                    )
+                }
+                LockMutationOutcome(
+                    success = verified,
+                    verifiedArmed = verified,
+                    errorMessage = if (verified) null else "Failed to persist Boot Shield preference"
+                )
+            }
+        }
+
+        CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT -> {
+            if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+                LockMutationOutcome(
+                    success = false,
+                    verifiedArmed = false,
+                    errorMessage = "FocusLock is not set as Device Owner"
+                )
+            } else {
+                val saved = WatchdogPreferences.setHideBootShieldExitButtonDirectBoot(appContext, true)
+                val verified = saved && WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+                LockMutationOutcome(
+                    success = verified,
+                    verifiedArmed = verified,
+                    errorMessage = if (verified) null else "Failed to persist Boot Shield exit hide preference"
+                )
+            }
+        }
+
+        CooldownManager.LOCK_KEY_TIME_TAMPER -> {
+            val res = SystemPolicyManager.setTimeTamperLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isTimeTamperLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_USER_CONTROL -> {
+            val res = SystemPolicyManager.setUserControlLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isUserControlLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_PROFILE -> {
+            val res = SystemPolicyManager.setProfileCreationBlocked(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isProfileBlockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_SAFE_BOOT -> {
+            val res = SystemPolicyManager.setSafeBootLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isSafeBootLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_ADB -> {
+            val res = SystemPolicyManager.setAdbLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isAdbLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        else -> LockMutationOutcome(
+            success = false,
+            verifiedArmed = false,
+            errorMessage = "Unknown lock key: $lockKey"
+        )
+    }
+
+    if (outcome.verifiedArmed && !wasAlreadyArmed) {
+        CooldownManager.cancelCooldown(appContext, lockKey)
+        CooldownManager.recordArmedDuration(appContext, lockKey, resolvedDurationMs)
+        CooldownManager.setPreferredDurationMs(appContext, lockKey, resolvedDurationMs)
+    } else if (outcome.verifiedArmed) {
+        CooldownManager.backfillMissingArmedDurations(appContext, setOf(lockKey))
+    }
+    return outcome
+}
+
+private fun unlockLockKeyOnIo(
+    appContext: Context,
+    lockKey: String
+): Pair<Boolean, String?> {
+    if (!CooldownManager.isReadyToUnlock(appContext, lockKey)) {
+        val rem = CooldownManager.getRemainingMs(appContext, lockKey)
+        return false to "Cooldown still active (${CooldownManager.formatRemainingTime(rem)} remaining)."
+    }
+
+    val (verifiedDisarmed, errorMsg) = when (lockKey) {
+        CooldownManager.LOCK_KEY_INSTALL -> {
+            val res = SystemPolicyManager.setInstallLock(appContext, false)
+            (!res.status.isInstallLockArmed) to (res.errorMessage ?: "Failed to unlock Global Install Lock")
+        }
+
+        CooldownManager.LOCK_KEY_UNINSTALL -> {
+            val res = SystemPolicyManager.setUninstallLock(appContext, false)
+            (!res.status.isUninstallLockArmed) to (res.errorMessage ?: "Failed to unlock Global Uninstall Lock")
+        }
+
+        CooldownManager.LOCK_KEY_BOOT_SHIELD -> {
+            val saved = WatchdogPreferences.setBootShieldEnabledDirectBoot(appContext, false)
+            val verifiedOff = saved && !WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)
+            verifiedOff to "Failed to disable Boot Shield preference"
+        }
+
+        CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT -> {
+            val saved = WatchdogPreferences.setHideBootShieldExitButtonDirectBoot(appContext, false)
+            val verifiedOff = saved && !WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+            verifiedOff to "Failed to restore Boot Shield exit button"
+        }
+
+        CooldownManager.LOCK_KEY_TIME_TAMPER -> {
+            val res = SystemPolicyManager.setTimeTamperLock(appContext, false)
+            (!res.status.isTimeTamperLockArmed) to (res.errorMessage ?: "Failed to unlock Time Tamper Lock")
+        }
+
+        CooldownManager.LOCK_KEY_USER_CONTROL -> {
+            val res = SystemPolicyManager.setUserControlLock(appContext, false)
+            (!res.status.isUserControlLockArmed) to (res.errorMessage ?: "Failed to unlock Force-Stop Lock")
+        }
+
+        CooldownManager.LOCK_KEY_PROFILE -> {
+            val res = SystemPolicyManager.setProfileCreationBlocked(appContext, false)
+            (!res.status.isProfileBlockArmed) to (res.errorMessage ?: "Failed to unlock Profile & User Block")
+        }
+
+        CooldownManager.LOCK_KEY_SAFE_BOOT -> {
+            val res = SystemPolicyManager.setSafeBootLock(appContext, false)
+            (!res.status.isSafeBootLockArmed) to (res.errorMessage ?: "Failed to unlock Safe Mode Lock")
+        }
+
+        CooldownManager.LOCK_KEY_ADB -> {
+            val res = SystemPolicyManager.setAdbLock(appContext, false)
+            (!res.status.isAdbLockArmed) to (res.errorMessage ?: "Failed to unlock ADB Debugging Lock")
+        }
+
+        else -> false to "Unknown lock key: $lockKey"
+    }
+
+    return if (verifiedDisarmed) {
+        CooldownManager.consumeAndClearCooldown(appContext, lockKey)
+        CooldownManager.clearArmedDuration(appContext, lockKey)
+        true to null
+    } else {
+        false to errorMsg
+    }
+}
+
 @Composable
 private fun FocusLockApp(
     isLockTaskActive: Boolean,
@@ -741,26 +1028,32 @@ private fun FocusLockApp(
     var isRefreshingApps by remember { mutableStateOf(false) }
     var busyPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    var lockState by remember { mutableStateOf(DeviceLockState()) }
-    var isLockBusy by remember { mutableStateOf(false) }
     var systemPolicyStatus by remember { mutableStateOf(SystemPolicyStatus()) }
+    var hasLoadedPolicyOnce by remember { mutableStateOf(false) }
     var pendingCooldowns by remember { mutableStateOf<Map<String, PendingCooldown>>(emptyMap()) }
     var cooldownRemainingByKey by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var armedDurations by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
-    var isPolicyBusy by remember { mutableStateOf(false) }
-    var showAdbLockConfirmDialog by remember { mutableStateOf(false) }
+    var preferredDurations by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var busyLockKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var isBatchArming by remember { mutableStateOf(false) }
+    var batchExpanded by rememberSaveable { mutableStateOf(false) }
+    var batchDurationMs by rememberSaveable { mutableLongStateOf(CooldownManager.DURATION_30S_MS) }
+    var batchSelectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingConfirmation by remember { mutableStateOf<PendingArmConfirmation?>(null) }
+
     var isUnhidingAll by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     val isWatchdogRunning by AccessibilityWatchdogService.isRunning.collectAsState()
     val guardedServices by WatchdogPreferences.guardedServicesFlow(appContext)
         .collectAsState(initial = emptySet())
+    val initialBootShieldEnabled = remember(appContext) {
+        WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)
+    }
     val bootShieldEnabled by WatchdogPreferences.bootShieldEnabledFlow(appContext)
-        .collectAsState(initial = false)
+        .collectAsState(initial = initialBootShieldEnabled)
     val hiddenPackages by WatchdogPreferences.hiddenPackagesFlow(appContext)
         .collectAsState(initial = emptySet())
-    val selectedCooldownMs by WatchdogPreferences.unlockCooldownMsFlow(appContext)
-        .collectAsState(initial = CooldownManager.TEST_DURATION_MS)
     val initialHideBootShieldExit = remember(appContext) {
         WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
     }
@@ -768,34 +1061,34 @@ private fun FocusLockApp(
         .collectAsState(initial = initialHideBootShieldExit)
 
     val showExitLockTaskButton = !(hideBootShieldExitButton && isLockTaskBootShield)
-    val isDurationSelectorLocked =
-        systemPolicyStatus.dateTimeRestricted ||
-            systemPolicyStatus.focusLockUserControlDisabled ||
-            hideBootShieldExitButton ||
-            systemPolicyStatus.adbOwnRestricted ||
-            systemPolicyStatus.adbRestricted ||
-            systemPolicyStatus.safeBootOwnRestricted ||
-            systemPolicyStatus.safeBootRestricted ||
-            pendingCooldowns.isNotEmpty()
+
+    val lockSpecs = remember(
+        isDeviceOwner,
+        systemPolicyStatus,
+        bootShieldEnabled,
+        hideBootShieldExitButton
+    ) {
+        buildLockFeatureSpecs(
+            isDeviceOwner = isDeviceOwner,
+            policyStatus = systemPolicyStatus,
+            bootShieldEnabled = bootShieldEnabled,
+            hideBootShieldExitButton = hideBootShieldExitButton
+        )
+    }
+
+    fun applyLockSnapshot(snapshot: LockPolicySnapshot) {
+        systemPolicyStatus = snapshot.policyStatus
+        pendingCooldowns = snapshot.pendingCooldowns
+        cooldownRemainingByKey = snapshot.remainingByKey
+        armedDurations = snapshot.armedDurations
+        preferredDurations = snapshot.preferredDurations
+        hasLoadedPolicyOnce = true
+    }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasNotifications = granted
-    }
-
-    suspend fun refreshCooldownSnapshot() {
-        val (allPending, remainingMap, armedMap) = withContext(Dispatchers.IO) {
-            val pending = CooldownManager.getAllPendingCooldowns(appContext)
-            val remaining = pending.keys.associateWith { key ->
-                CooldownManager.getRemainingMs(appContext, key)
-            }
-            val armed = CooldownManager.getAllArmedDurations(appContext)
-            Triple(pending, remaining, armed)
-        }
-        pendingCooldowns = allPending
-        cooldownRemainingByKey = remainingMap
-        armedDurations = armedMap
     }
 
     fun triggerAppsRefresh(includeSystem: Boolean) {
@@ -816,35 +1109,130 @@ private fun FocusLockApp(
 
     fun triggerRefresh() {
         jobHolder.refreshJob?.cancel()
+        val policyReqId = ++jobHolder.policyRequestId
         jobHolder.refreshJob = scope.launch {
+            if (busyLockKeys.isEmpty() && !isBatchArming) {
+                val snapshot = withContext(Dispatchers.IO) {
+                    loadFullLockSnapshotOnIo(appContext)
+                }
+                if (policyReqId == jobHolder.policyRequestId &&
+                    busyLockKeys.isEmpty() &&
+                    !isBatchArming
+                ) {
+                    applyLockSnapshot(snapshot)
+                }
+            }
+
             val services = withContext(Dispatchers.IO) {
                 loadInstalledAccessibilityServices(appContext)
             }
             installedServices = services
-
-            lockState = withContext(Dispatchers.IO) {
-                AppSuspensionManager.getLockState(appContext)
-            }
-            systemPolicyStatus = withContext(Dispatchers.IO) {
-                SystemPolicyManager.getSystemPolicyStatus(appContext)
-            }
-            refreshCooldownSnapshot()
         }
         if (busyPackages.isEmpty()) {
             triggerAppsRefresh(showSystemApps)
         }
     }
 
-    LaunchedEffect(pendingCooldowns.keys, selectedTab) {
-        if (pendingCooldowns.isEmpty() || selectedTab != 2) return@LaunchedEffect
-        while (isActive) {
-            val keysSnapshot = pendingCooldowns.keys.toList()
-            val remainingMap = withContext(Dispatchers.IO) {
-                keysSnapshot.associateWith { key ->
-                    CooldownManager.getRemainingMs(appContext, key)
+    fun executeSingleArm(lockKey: String, explicitDurationMs: Long? = null) {
+        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(lockKey)) return
+        errorMessage = null
+        jobHolder.refreshJob?.cancel()
+        jobHolder.policyRequestId++
+        busyLockKeys = busyLockKeys + lockKey
+        scope.launch {
+            try {
+                val (outcome, snapshot, ownerNow) = withContext(Dispatchers.IO) {
+                    val targetMs = CooldownManager.resolveLockDurationMs(
+                        lockKey,
+                        explicitDurationMs ?: CooldownManager.getPreferredDurationMs(appContext, lockKey)
+                    )
+                    val res = armLockKeyOnIo(appContext, lockKey, targetMs)
+                    val snap = loadFullLockSnapshotOnIo(appContext)
+                    val owner = AppSuspensionManager.isDeviceOwner(appContext)
+                    Triple(res, snap, owner)
                 }
+                isDeviceOwner = ownerNow
+                applyLockSnapshot(snapshot)
+                if (outcome.verifiedArmed) {
+                    batchSelectedKeys = batchSelectedKeys - lockKey
+                }
+                if (!outcome.success) {
+                    errorMessage = outcome.errorMessage ?: "Failed to arm ${lockDisplayTitle(lockKey)}"
+                }
+            } finally {
+                busyLockKeys = busyLockKeys - lockKey
             }
-            cooldownRemainingByKey = remainingMap
+        }
+    }
+
+    fun executeBatchArm(keysToArm: List<String>, requestedBatchDurationMs: Long) {
+        if (!hasLoadedPolicyOnce || keysToArm.isEmpty() || isBatchArming || busyLockKeys.isNotEmpty()) return
+        errorMessage = null
+        jobHolder.refreshJob?.cancel()
+        jobHolder.policyRequestId++
+        isBatchArming = true
+        scope.launch {
+            try {
+                val (armedNowKeys, failures, snapshot) = withContext(Dispatchers.IO) {
+                    val succeeded = ArrayList<String>()
+                    val failedMessages = ArrayList<String>()
+                    // Arm non-ADB locks before ADB Lock so all policies apply cleanly in sequence
+                    val orderedKeys = keysToArm.sortedBy { key ->
+                        if (key == CooldownManager.LOCK_KEY_ADB) 1 else 0
+                    }
+                    for (lockKey in orderedKeys) {
+                        val liveStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
+                        val liveActive = SystemPolicyManager.getActiveLockKeys(
+                            status = liveStatus,
+                            bootShieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext),
+                            hideBootShieldExitButton = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+                        )
+                        if (liveActive.contains(lockKey)) {
+                            // Already armed: skip without overwriting existing armed snapshot
+                            continue
+                        }
+                        val resolvedMs = CooldownManager.resolveLockDurationMs(
+                            lockKey,
+                            requestedBatchDurationMs
+                        )
+                        val res = armLockKeyOnIo(appContext, lockKey, resolvedMs)
+                        if (res.verifiedArmed) {
+                            succeeded.add(lockKey)
+                        }
+                        if (!res.success) {
+                            failedMessages.add(
+                                "${lockDisplayTitle(lockKey)}: ${res.errorMessage ?: "failed"}"
+                            )
+                        }
+                    }
+                    val snap = loadFullLockSnapshotOnIo(appContext)
+                    Triple(succeeded, failedMessages, snap)
+                }
+                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                applyLockSnapshot(snapshot)
+                if (armedNowKeys.isNotEmpty()) {
+                    batchSelectedKeys = batchSelectedKeys - armedNowKeys.toSet()
+                }
+                if (failures.isNotEmpty()) {
+                    errorMessage =
+                        "Armed ${armedNowKeys.size} lock(s); failed (${failures.size}): ${failures.joinToString(" | ")}"
+                }
+            } finally {
+                isBatchArming = false
+            }
+        }
+    }
+
+    LaunchedEffect(pendingCooldowns, selectedTab) {
+        if (pendingCooldowns.isEmpty() || selectedTab != 2) return@LaunchedEffect
+        val recordsSnapshot = pendingCooldowns
+        while (isActive) {
+            val remainingMap = withContext(Dispatchers.IO) {
+                CooldownManager.computeRemainingMap(appContext, recordsSnapshot)
+            }
+            if (cooldownRemainingByKey != remainingMap) {
+                cooldownRemainingByKey = remainingMap
+            }
             if (remainingMap.values.all { it <= 0L }) break
             delay(1_000L)
         }
@@ -1099,428 +1487,222 @@ private fun FocusLockApp(
 
                 else -> LocksTab(
                     isDeviceOwner = isDeviceOwner,
-                    isBusy = isLockBusy,
-                    isPolicyBusy = isPolicyBusy,
+                    isHydrating = !hasLoadedPolicyOnce,
                     packageName = appContext.packageName,
-                    lockState = lockState,
+                    lockSpecs = lockSpecs,
                     systemPolicyStatus = systemPolicyStatus,
-                    selectedCooldownMs = selectedCooldownMs,
-                    isDurationSelectorLocked = isDurationSelectorLocked,
+                    bootShieldEnabled = bootShieldEnabled,
+                    hideBootShieldExitButton = hideBootShieldExitButton,
+                    preferredDurations = preferredDurations,
+                    armedDurations = armedDurations,
                     pendingCooldowns = pendingCooldowns,
                     cooldownRemainingByKey = cooldownRemainingByKey,
-                    armedDurations = armedDurations,
-                    hideBootShieldExitButton = hideBootShieldExitButton,
+                    busyLockKeys = busyLockKeys,
+                    isBatchArming = isBatchArming,
+                    batchExpanded = batchExpanded,
+                    batchDurationMs = batchDurationMs,
+                    batchSelectedKeys = batchSelectedKeys,
                     showExitLockTaskButton = showExitLockTaskButton,
-                    onSelectCooldownDuration = { durationMs ->
-                        if (isDurationSelectorLocked || isPolicyBusy) return@LocksTab
-                        scope.launch {
-                            WatchdogPreferences.setUnlockCooldownMs(appContext, durationMs)
-                        }
-                    },
-                    onToggleTimeTamperLock = { shouldEnable ->
-                        if (isPolicyBusy) return@LocksTab
-                        errorMessage = null
-                        isPolicyBusy = true
-                        scope.launch {
-                            if (shouldEnable) {
-                                val result = withContext(Dispatchers.IO) {
-                                    CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
-                                    val enableResult = SystemPolicyManager.setTimeTamperLock(appContext, true)
-                                    if (enableResult.status.dateTimeRestricted) {
-                                        CooldownManager.recordArmedDuration(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_TIME_TAMPER,
-                                            selectedCooldownMs
-                                        )
-                                    }
-                                    enableResult
-                                }
-                                systemPolicyStatus = result.status
-                                refreshCooldownSnapshot()
-                                if (!result.success) {
-                                    isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                    errorMessage = result.errorMessage ?: "Failed to enable Time Tamper Lock"
-                                }
-                            } else {
-                                val statusNow = withContext(Dispatchers.IO) {
-                                    val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
-                                    if (status.dateTimeRestricted) {
-                                        CooldownManager.startSnapshottedUnlockCooldown(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_TIME_TAMPER,
-                                            fallbackDurationMs = selectedCooldownMs
-                                        )
-                                    } else {
-                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
-                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_TIME_TAMPER)
-                                    }
-                                    status
-                                }
-                                systemPolicyStatus = statusNow
-                                refreshCooldownSnapshot()
-                            }
-                            isPolicyBusy = false
-                        }
-                    },
-                    onToggleUserControlLock = { shouldEnable ->
-                        if (isPolicyBusy) return@LocksTab
-                        errorMessage = null
-                        isPolicyBusy = true
-                        scope.launch {
-                            if (shouldEnable) {
-                                val result = withContext(Dispatchers.IO) {
-                                    CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_USER_CONTROL)
-                                    val enableResult = SystemPolicyManager.setUserControlLock(appContext, true)
-                                    if (enableResult.status.focusLockUserControlDisabled) {
-                                        CooldownManager.recordArmedDuration(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_USER_CONTROL,
-                                            selectedCooldownMs
-                                        )
-                                    }
-                                    enableResult
-                                }
-                                systemPolicyStatus = result.status
-                                refreshCooldownSnapshot()
-                                if (!result.success) {
-                                    isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                    errorMessage = result.errorMessage ?: "Failed to enable Force-Stop Lock"
-                                }
-                            } else {
-                                val statusNow = withContext(Dispatchers.IO) {
-                                    val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
-                                    if (status.focusLockUserControlDisabled) {
-                                        CooldownManager.startSnapshottedUnlockCooldown(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_USER_CONTROL,
-                                            fallbackDurationMs = selectedCooldownMs
-                                        )
-                                    } else {
-                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_USER_CONTROL)
-                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_USER_CONTROL)
-                                    }
-                                    status
-                                }
-                                systemPolicyStatus = statusNow
-                                refreshCooldownSnapshot()
-                            }
-                            isPolicyBusy = false
-                        }
-                    },
-                    onToggleHideBootShieldExit = { shouldHide ->
-                        if (isPolicyBusy) return@LocksTab
-                        errorMessage = null
-                        isPolicyBusy = true
-                        scope.launch {
-                            if (shouldHide) {
-                                val committed = withContext(Dispatchers.IO) {
-                                    CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
-                                    val saved = WatchdogPreferences.setHideBootShieldExitButtonDirectBoot(appContext, true)
-                                    if (saved) {
-                                        CooldownManager.recordArmedDuration(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT,
-                                            selectedCooldownMs
-                                        )
-                                    }
-                                    saved
-                                }
-                                refreshCooldownSnapshot()
-                                if (!committed) {
-                                    errorMessage = "Failed to save Boot Shield exit hide preference"
-                                }
-                            } else {
-                                withContext(Dispatchers.IO) {
-                                    if (WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)) {
-                                        CooldownManager.startSnapshottedUnlockCooldown(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT,
-                                            fallbackDurationMs = selectedCooldownMs
-                                        )
-                                    } else {
-                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
-                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
-                                    }
-                                }
-                                refreshCooldownSnapshot()
-                            }
-                            isPolicyBusy = false
-                        }
-                    },
-                    onToggleSafeBootLock = { shouldEnable ->
-                        if (isPolicyBusy) return@LocksTab
-                        errorMessage = null
-                        isPolicyBusy = true
-                        scope.launch {
-                            if (shouldEnable) {
-                                val resolvedDurationMs = CooldownManager.resolveLockDurationMs(
-                                    CooldownManager.LOCK_KEY_SAFE_BOOT,
-                                    selectedCooldownMs
-                                )
-                                val result = withContext(Dispatchers.IO) {
-                                    CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_SAFE_BOOT)
-                                    val enableResult = SystemPolicyManager.setSafeBootLock(appContext, true)
-                                    if (enableResult.status.safeBootOwnRestricted || enableResult.status.safeBootRestricted) {
-                                        CooldownManager.recordArmedDuration(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_SAFE_BOOT,
-                                            resolvedDurationMs
-                                        )
-                                    }
-                                    enableResult
-                                }
-                                systemPolicyStatus = result.status
-                                refreshCooldownSnapshot()
-                                if (!result.success) {
-                                    isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                    errorMessage = result.errorMessage ?: "Failed to enable Safe Mode Lock"
-                                }
-                            } else {
-                                val statusNow = withContext(Dispatchers.IO) {
-                                    val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
-                                    if (status.safeBootOwnRestricted || status.safeBootRestricted) {
-                                        CooldownManager.startSnapshottedUnlockCooldown(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_SAFE_BOOT,
-                                            fallbackDurationMs = selectedCooldownMs,
-                                            minDurationMs = CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS
-                                        )
-                                    } else {
-                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_SAFE_BOOT)
-                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_SAFE_BOOT)
-                                    }
-                                    status
-                                }
-                                systemPolicyStatus = statusNow
-                                refreshCooldownSnapshot()
-                            }
-                            isPolicyBusy = false
-                        }
-                    },
-                    onToggleAdbLock = { shouldEnable ->
-                        if (isPolicyBusy) return@LocksTab
-                        errorMessage = null
-                        if (shouldEnable) {
-                            showAdbLockConfirmDialog = true
-                        } else {
-                            isPolicyBusy = true
-                            scope.launch {
-                                val statusNow = withContext(Dispatchers.IO) {
-                                    val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
-                                    if (status.adbOwnRestricted || status.adbRestricted) {
-                                        CooldownManager.startSnapshottedUnlockCooldown(
-                                            appContext,
-                                            CooldownManager.LOCK_KEY_ADB,
-                                            fallbackDurationMs = selectedCooldownMs,
-                                            minDurationMs = CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS
-                                        )
-                                    } else {
-                                        CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_ADB)
-                                        CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_ADB)
-                                    }
-                                    status
-                                }
-                                systemPolicyStatus = statusNow
-                                refreshCooldownSnapshot()
-                                isPolicyBusy = false
-                            }
-                        }
-                    },
-                    onCancelCooldown = { lockKey ->
-                        if (isPolicyBusy) return@LocksTab
-                        errorMessage = null
-                        isPolicyBusy = true
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                // Cancel pending unlock only; NEVER clear armed duration snapshot on cancel
-                                CooldownManager.cancelCooldown(appContext, lockKey)
-                            }
-                            refreshCooldownSnapshot()
-                            isPolicyBusy = false
-                        }
-                    },
-                    onConfirmCooldownUnlock = { lockKey ->
-                        if (isPolicyBusy) return@LocksTab
-                        errorMessage = null
-                        isPolicyBusy = true
-                        scope.launch {
-                            val (ready, remainingNow) = withContext(Dispatchers.IO) {
-                                val isReady = CooldownManager.isReadyToUnlock(appContext, lockKey)
-                                val rem = CooldownManager.getRemainingMs(appContext, lockKey)
-                                isReady to rem
-                            }
-                            if (!ready) {
-                                refreshCooldownSnapshot()
-                                errorMessage =
-                                    "Cooldown still active (${CooldownManager.formatRemainingTime(remainingNow)} remaining)."
-                                isPolicyBusy = false
-                                return@launch
-                            }
-
-                            when (lockKey) {
-                                CooldownManager.LOCK_KEY_TIME_TAMPER -> {
-                                    val result = withContext(Dispatchers.IO) {
-                                        val unlockResult = SystemPolicyManager.setTimeTamperLock(appContext, false)
-                                        if (!unlockResult.status.dateTimeRestricted) {
-                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
-                                            CooldownManager.clearArmedDuration(appContext, lockKey)
-                                        }
-                                        unlockResult
-                                    }
-                                    systemPolicyStatus = result.status
-                                    refreshCooldownSnapshot()
-                                    if (!result.success) {
-                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                        errorMessage = result.errorMessage ?: "Failed to unlock Time Tamper Lock"
-                                    }
-                                }
-
-                                CooldownManager.LOCK_KEY_USER_CONTROL -> {
-                                    val result = withContext(Dispatchers.IO) {
-                                        val unlockResult = SystemPolicyManager.setUserControlLock(appContext, false)
-                                        if (!unlockResult.status.focusLockUserControlDisabled) {
-                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
-                                            CooldownManager.clearArmedDuration(appContext, lockKey)
-                                        }
-                                        unlockResult
-                                    }
-                                    systemPolicyStatus = result.status
-                                    refreshCooldownSnapshot()
-                                    if (!result.success) {
-                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                        errorMessage = result.errorMessage ?: "Failed to unlock Force-Stop Lock"
-                                    }
-                                }
-
-                                CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT -> {
-                                    val unlocked = withContext(Dispatchers.IO) {
-                                        val saved = WatchdogPreferences.setHideBootShieldExitButtonDirectBoot(
-                                            appContext,
-                                            false
-                                        )
-                                        val verifiedOff = !WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
-                                        if (saved && verifiedOff) {
-                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
-                                            CooldownManager.clearArmedDuration(appContext, lockKey)
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    refreshCooldownSnapshot()
-                                    if (!unlocked) {
-                                        errorMessage = "Failed to restore Boot Shield exit button"
-                                    }
-                                }
-
-                                CooldownManager.LOCK_KEY_SAFE_BOOT -> {
-                                    val result = withContext(Dispatchers.IO) {
-                                        val unlockResult = SystemPolicyManager.setSafeBootLock(appContext, false)
-                                        if (!unlockResult.status.safeBootOwnRestricted) {
-                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
-                                            CooldownManager.clearArmedDuration(appContext, lockKey)
-                                        }
-                                        unlockResult
-                                    }
-                                    systemPolicyStatus = result.status
-                                    refreshCooldownSnapshot()
-                                    if (!result.success) {
-                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                        errorMessage = result.errorMessage ?: "Failed to unlock Safe Mode Lock"
-                                    }
-                                }
-
-                                CooldownManager.LOCK_KEY_ADB -> {
-                                    val result = withContext(Dispatchers.IO) {
-                                        val unlockResult = SystemPolicyManager.setAdbLock(appContext, false)
-                                        if (!unlockResult.status.adbOwnRestricted) {
-                                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
-                                            CooldownManager.clearArmedDuration(appContext, lockKey)
-                                        }
-                                        unlockResult
-                                    }
-                                    systemPolicyStatus = result.status
-                                    refreshCooldownSnapshot()
-                                    if (!result.success) {
-                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                        errorMessage = result.errorMessage ?: "Failed to unlock ADB Debugging Lock"
-                                    }
-                                }
-                            }
-                            isPolicyBusy = false
-                        }
-                    },
-                    onToggleProfileBlock = { shouldBlock ->
-                        if (isPolicyBusy) return@LocksTab
-                        errorMessage = null
-                        isPolicyBusy = true
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                SystemPolicyManager.setProfileCreationBlocked(appContext, shouldBlock)
-                            }
-                            systemPolicyStatus = result.status
-                            if (!result.success) {
-                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                errorMessage = result.errorMessage ?: "Failed to update profile creation block"
-                            }
-                            isPolicyBusy = false
-                        }
-                    },
-                    bootShieldEnabled = bootShieldEnabled,
-                    onToggleBootShield = { enabled ->
-                        scope.launch {
-                            WatchdogPreferences.setBootShieldEnabled(appContext, enabled)
-                            if (enabled) {
-                                withContext(Dispatchers.IO) {
-                                    val permitted = AppSuspensionManager.ensureLockTaskAllowlisted(appContext)
-                                    Log.i(
-                                        "FocusLock",
-                                        "BootShield toggle ON: pre-allowlist complete (permitted=$permitted, elapsedMs=${SystemClock.elapsedRealtime()})"
-                                    )
-                                }
-                            }
-                        }
-                    },
                     isLockTaskActive = isLockTaskActive,
                     isLockTaskStarting = isLockTaskStarting,
                     lockTaskRemainingSeconds = lockTaskRemainingSeconds,
                     lockTaskStatusMessage = lockTaskStatusMessage,
                     onStartLockTaskTest = onStartLockTaskTest,
                     onExitLockTask = onExitLockTask,
-                    onToggleInstallLock = { shouldLock ->
-                        if (isLockBusy) return@LocksTab
-                        errorMessage = null
-                        isLockBusy = true
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                AppSuspensionManager.setInstallLocked(appContext, shouldLock)
-                            }
-                            result.onFailure { err ->
-                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                errorMessage = err.localizedMessage ?: "Install lock update failed"
-                            }
-                            lockState = withContext(Dispatchers.IO) {
-                                AppSuspensionManager.getLockState(appContext)
-                            }
-                            isLockBusy = false
+                    onToggleBatchExpanded = { batchExpanded = !batchExpanded },
+                    onSelectBatchDuration = { nextMs ->
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
+                        batchDurationMs = nextMs
+                    },
+                    onToggleBatchKey = { lockKey ->
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
+                        val spec = lockSpecs.firstOrNull { it.lockKey == lockKey } ?: return@LocksTab
+                        if (spec.isArmed || !spec.canArm) return@LocksTab
+                        batchSelectedKeys = if (batchSelectedKeys.contains(lockKey)) {
+                            batchSelectedKeys - lockKey
+                        } else {
+                            batchSelectedKeys + lockKey
                         }
                     },
-                    onToggleUninstallLock = { shouldLock ->
-                        if (isLockBusy) return@LocksTab
+                    onSelectAllSafeBatch = {
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
+                        batchSelectedKeys = lockSpecs
+                            .filter { !it.isArmed && it.canArm && !it.excludedFromSafeBatch }
+                            .map { it.lockKey }
+                            .toSet()
+                    },
+                    onClearBatchSelection = {
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
+                        batchSelectedKeys = emptySet()
+                    },
+                    onRequestBatchArm = {
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
+                        val eligibleKeys = lockSpecs
+                            .filter { !it.isArmed && it.canArm && batchSelectedKeys.contains(it.lockKey) }
+                            .map { it.lockKey }
+                        if (eligibleKeys.isEmpty()) return@LocksTab
+
+                        val adbIncluded = eligibleKeys.contains(CooldownManager.LOCK_KEY_ADB)
+                        val resolvedInstallBatchMs = CooldownManager.resolveLockDurationMs(
+                            CooldownManager.LOCK_KEY_INSTALL,
+                            batchDurationMs
+                        )
+                        val installHighIncluded = eligibleKeys.contains(CooldownManager.LOCK_KEY_INSTALL) &&
+                            resolvedInstallBatchMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS
+
+                        if (adbIncluded || installHighIncluded) {
+                            pendingConfirmation = PendingArmConfirmation.BatchHighImpact(
+                                selectedLockKeys = eligibleKeys,
+                                batchDurationMs = batchDurationMs,
+                                adbResolvedMs = if (adbIncluded) {
+                                    CooldownManager.resolveLockDurationMs(
+                                        CooldownManager.LOCK_KEY_ADB,
+                                        batchDurationMs
+                                    )
+                                } else {
+                                    null
+                                },
+                                installResolvedMs = if (installHighIncluded) resolvedInstallBatchMs else null,
+                                isAdbAlreadyArmed = systemPolicyStatus.isAdbLockArmed,
+                                isInstallAlreadyArmed = systemPolicyStatus.isInstallLockArmed
+                            )
+                        } else {
+                            executeBatchArm(eligibleKeys, batchDurationMs)
+                        }
+                    },
+                    onSelectLockDuration = { lockKey, nextDurationMs ->
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(lockKey)) return@LocksTab
+                        val spec = lockSpecs.firstOrNull { it.lockKey == lockKey } ?: return@LocksTab
+                        if (spec.isArmed || pendingCooldowns.containsKey(lockKey)) return@LocksTab
                         errorMessage = null
-                        isLockBusy = true
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + lockKey
                         scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                AppSuspensionManager.setUninstallLocked(appContext, shouldLock)
+                            try {
+                                val snapshot = withContext(Dispatchers.IO) {
+                                    val liveStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
+                                    val liveActive = SystemPolicyManager.getActiveLockKeys(
+                                        status = liveStatus,
+                                        bootShieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext),
+                                        hideBootShieldExitButton = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+                                    )
+                                    val hasPending = CooldownManager.getPendingCooldown(appContext, lockKey) != null
+                                    if (!liveActive.contains(lockKey) && !hasPending) {
+                                        CooldownManager.setPreferredDurationMs(
+                                            appContext,
+                                            lockKey,
+                                            nextDurationMs
+                                        )
+                                    }
+                                    loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                            } finally {
+                                busyLockKeys = busyLockKeys - lockKey
                             }
-                            result.onFailure { err ->
+                        }
+                    },
+                    onToggleLock = { spec, shouldEnable ->
+                        val lockKey = spec.lockKey
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(lockKey)) return@LocksTab
+                        errorMessage = null
+                        if (shouldEnable) {
+                            val selectedMs = preferredDurations[lockKey]
+                                ?: CooldownManager.defaultDurationForLockKey(lockKey)
+                            val resolvedMs = CooldownManager.resolveLockDurationMs(lockKey, selectedMs)
+                            when {
+                                lockKey == CooldownManager.LOCK_KEY_ADB -> {
+                                    pendingConfirmation = PendingArmConfirmation.SingleAdb(
+                                        resolvedDurationMs = resolvedMs
+                                    )
+                                }
+
+                                lockKey == CooldownManager.LOCK_KEY_INSTALL &&
+                                    resolvedMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS -> {
+                                    pendingConfirmation = PendingArmConfirmation.SingleInstall(
+                                        resolvedDurationMs = resolvedMs,
+                                        isAdbAlreadyArmed = systemPolicyStatus.isAdbLockArmed
+                                    )
+                                }
+
+                                else -> {
+                                    executeSingleArm(lockKey, resolvedMs)
+                                }
+                            }
+                        } else {
+                            jobHolder.refreshJob?.cancel()
+                            jobHolder.policyRequestId++
+                            busyLockKeys = busyLockKeys + lockKey
+                            scope.launch {
+                                try {
+                                    val snapshot = withContext(Dispatchers.IO) {
+                                        val liveStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
+                                        val liveActive = SystemPolicyManager.getActiveLockKeys(
+                                            status = liveStatus,
+                                            bootShieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext),
+                                            hideBootShieldExitButton = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
+                                        )
+                                        if (liveActive.contains(lockKey)) {
+                                            CooldownManager.startSnapshottedUnlockCooldown(
+                                                context = appContext,
+                                                lockKey = lockKey,
+                                                fallbackDurationMs = CooldownManager.getPreferredDurationMs(appContext, lockKey),
+                                                minDurationMs = CooldownManager.minimumDurationForLockKey(lockKey)
+                                            )
+                                        } else {
+                                            CooldownManager.cancelCooldown(appContext, lockKey)
+                                            CooldownManager.clearArmedDuration(appContext, lockKey)
+                                        }
+                                        loadFullLockSnapshotOnIo(appContext)
+                                    }
+                                    applyLockSnapshot(snapshot)
+                                } finally {
+                                    busyLockKeys = busyLockKeys - lockKey
+                                }
+                            }
+                        }
+                    },
+                    onCancelCooldown = { lockKey ->
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(lockKey)) return@LocksTab
+                        errorMessage = null
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + lockKey
+                        scope.launch {
+                            try {
+                                val snapshot = withContext(Dispatchers.IO) {
+                                    // Cancel pending unlock only; NEVER clear armed duration snapshot on cancel
+                                    CooldownManager.cancelCooldown(appContext, lockKey)
+                                    loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                            } finally {
+                                busyLockKeys = busyLockKeys - lockKey
+                            }
+                        }
+                    },
+                    onConfirmCooldownUnlock = { lockKey ->
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(lockKey)) return@LocksTab
+                        errorMessage = null
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + lockKey
+                        scope.launch {
+                            try {
+                                val (unlocked, errMsg, snapshot) = withContext(Dispatchers.IO) {
+                                    val (ok, err) = unlockLockKeyOnIo(appContext, lockKey)
+                                    val snap = loadFullLockSnapshotOnIo(appContext)
+                                    Triple(ok, err, snap)
+                                }
                                 isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                errorMessage = err.localizedMessage ?: "Uninstall lock update failed"
+                                applyLockSnapshot(snapshot)
+                                if (!unlocked && errMsg != null) {
+                                    errorMessage = errMsg
+                                }
+                            } finally {
+                                busyLockKeys = busyLockKeys - lockKey
                             }
-                            lockState = withContext(Dispatchers.IO) {
-                                AppSuspensionManager.getLockState(appContext)
-                            }
-                            isLockBusy = false
                         }
                     },
                     modifier = Modifier.weight(1f)
@@ -1529,77 +1711,40 @@ private fun FocusLockApp(
         }
     }
 
-    if (showAdbLockConfirmDialog) {
-        val resolvedAdbMs = CooldownManager.resolveLockDurationMs(
-            CooldownManager.LOCK_KEY_ADB,
-            selectedCooldownMs
-        )
-        val resolvedAdbLabel = CooldownManager.formatDurationShort(resolvedAdbMs)
-        AlertDialog(
-            onDismissRequest = {
-                if (!isPolicyBusy) {
-                    showAdbLockConfirmDialog = false
+    pendingConfirmation?.let { confirmation ->
+        val isDialogBusy = !hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()
+        HighImpactLockConfirmDialog(
+            confirmation = confirmation,
+            isBusy = isDialogBusy,
+            onDismiss = {
+                if (!isDialogBusy) {
+                    pendingConfirmation = null
                 }
             },
-            containerColor = BgSurface,
-            titleContentColor = TextPrimary,
-            textContentColor = TextSecondary,
-            title = {
-                Text(
-                    text = "Lock ADB Debugging ($resolvedAdbLabel)?",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
-                )
-            },
-            text = {
-                Text(
-                    text = "USB and Wireless ADB will cut off immediately.\n\n" +
-                        "Unlocking requires waiting out the full $resolvedAdbLabel cooldown (minimum 12h enforced). " +
-                        "While locked, future APK updates require local on-device install or waiting out the cooldown.",
-                    fontSize = 13.sp
-                )
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showAdbLockConfirmDialog = false },
-                    enabled = !isPolicyBusy
-                ) {
-                    Text("Cancel", color = TextSecondary)
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (isPolicyBusy) return@Button
-                        showAdbLockConfirmDialog = false
-                        errorMessage = null
-                        isPolicyBusy = true
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                CooldownManager.cancelCooldown(appContext, CooldownManager.LOCK_KEY_ADB)
-                                val enableResult = SystemPolicyManager.setAdbLock(appContext, true)
-                                if (enableResult.status.adbOwnRestricted || enableResult.status.adbRestricted) {
-                                    CooldownManager.recordArmedDuration(
-                                        appContext,
-                                        CooldownManager.LOCK_KEY_ADB,
-                                        resolvedAdbMs
-                                    )
-                                }
-                                enableResult
-                            }
-                            systemPolicyStatus = result.status
-                            refreshCooldownSnapshot()
-                            if (!result.success) {
-                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                errorMessage = result.errorMessage ?: "Failed to enable ADB Debugging Lock"
-                            }
-                            isPolicyBusy = false
-                        }
-                    },
-                    enabled = !isPolicyBusy,
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
-                ) {
-                    Text("Lock ADB ($resolvedAdbLabel)")
+            onConfirm = {
+                if (isDialogBusy) return@HighImpactLockConfirmDialog
+                pendingConfirmation = null
+                when (confirmation) {
+                    is PendingArmConfirmation.SingleAdb -> {
+                        executeSingleArm(
+                            CooldownManager.LOCK_KEY_ADB,
+                            confirmation.resolvedDurationMs
+                        )
+                    }
+
+                    is PendingArmConfirmation.SingleInstall -> {
+                        executeSingleArm(
+                            CooldownManager.LOCK_KEY_INSTALL,
+                            confirmation.resolvedDurationMs
+                        )
+                    }
+
+                    is PendingArmConfirmation.BatchHighImpact -> {
+                        executeBatchArm(
+                            confirmation.selectedLockKeys,
+                            confirmation.batchDurationMs
+                        )
+                    }
                 }
             }
         )
@@ -2090,39 +2235,48 @@ private fun AppSuspendRow(
 @Composable
 private fun LocksTab(
     isDeviceOwner: Boolean,
-    isBusy: Boolean,
-    isPolicyBusy: Boolean,
+    isHydrating: Boolean,
     packageName: String,
-    lockState: DeviceLockState,
+    lockSpecs: List<LockFeatureSpec>,
     systemPolicyStatus: SystemPolicyStatus,
-    selectedCooldownMs: Long,
-    isDurationSelectorLocked: Boolean,
+    bootShieldEnabled: Boolean,
+    hideBootShieldExitButton: Boolean,
+    preferredDurations: Map<String, Long>,
+    armedDurations: Map<String, Long>,
     pendingCooldowns: Map<String, PendingCooldown>,
     cooldownRemainingByKey: Map<String, Long>,
-    armedDurations: Map<String, Long>,
-    hideBootShieldExitButton: Boolean,
+    busyLockKeys: Set<String>,
+    isBatchArming: Boolean,
+    batchExpanded: Boolean,
+    batchDurationMs: Long,
+    batchSelectedKeys: Set<String>,
     showExitLockTaskButton: Boolean,
-    onSelectCooldownDuration: (Long) -> Unit,
-    onToggleTimeTamperLock: (Boolean) -> Unit,
-    onToggleUserControlLock: (Boolean) -> Unit,
-    onToggleHideBootShieldExit: (Boolean) -> Unit,
-    onToggleSafeBootLock: (Boolean) -> Unit,
-    onToggleAdbLock: (Boolean) -> Unit,
-    onCancelCooldown: (String) -> Unit,
-    onConfirmCooldownUnlock: (String) -> Unit,
-    onToggleProfileBlock: (Boolean) -> Unit,
-    bootShieldEnabled: Boolean,
-    onToggleBootShield: (Boolean) -> Unit,
     isLockTaskActive: Boolean,
     isLockTaskStarting: Boolean,
     lockTaskRemainingSeconds: Int,
     lockTaskStatusMessage: String?,
     onStartLockTaskTest: () -> Unit,
     onExitLockTask: () -> Unit,
-    onToggleInstallLock: (Boolean) -> Unit,
-    onToggleUninstallLock: (Boolean) -> Unit,
+    onToggleBatchExpanded: () -> Unit,
+    onSelectBatchDuration: (Long) -> Unit,
+    onToggleBatchKey: (String) -> Unit,
+    onSelectAllSafeBatch: () -> Unit,
+    onClearBatchSelection: () -> Unit,
+    onRequestBatchArm: () -> Unit,
+    onSelectLockDuration: (String, Long) -> Unit,
+    onToggleLock: (LockFeatureSpec, Boolean) -> Unit,
+    onCancelCooldown: (String) -> Unit,
+    onConfirmCooldownUnlock: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val appAndBootSpecs = remember(lockSpecs) {
+        lockSpecs.filter { it.section == LockSectionGroup.APP_AND_BOOT }
+    }
+    val systemHardeningSpecs = remember(lockSpecs) {
+        lockSpecs.filter { it.section == LockSectionGroup.SYSTEM_HARDENING }
+    }
+    val isAnyMutationBusy = isHydrating || isBatchArming || busyLockKeys.isNotEmpty()
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -2140,37 +2294,58 @@ private fun LocksTab(
             )
         }
 
-        LockControlRow(
-            title = "Global Install Lock",
-            subtitle = "Blocks Play Store downloads and sideloaded APK installs (DISALLOW_INSTALL_APPS).",
-            checked = lockState.installLocked,
-            enabled = isDeviceOwner && !isBusy,
-            onToggle = onToggleInstallLock
+        BatchArmCard(
+            specs = lockSpecs,
+            armedDurations = armedDurations,
+            preferredDurations = preferredDurations,
+            expanded = batchExpanded,
+            batchDurationMs = batchDurationMs,
+            selectedLockKeys = batchSelectedKeys,
+            isDeviceOwner = isDeviceOwner,
+            isTimeTamperLockArmed = systemPolicyStatus.isTimeTamperLockArmed,
+            isBusy = isAnyMutationBusy,
+            onToggleExpanded = onToggleBatchExpanded,
+            onSelectBatchDuration = onSelectBatchDuration,
+            onToggleBatchKey = onToggleBatchKey,
+            onSelectAllSafe = onSelectAllSafeBatch,
+            onClearSelection = onClearBatchSelection,
+            onArmSelected = onRequestBatchArm
         )
 
-        if (lockState.installLocked) {
-            InfoBanner(
-                title = "ADB Update Reminder",
-                body = "Install Lock also blocks adb install updates for FocusLock itself. Switch Global Install Lock OFF before pushing your next Milestone APK.",
-                accentColor = AccentAmber
+        PolicyStatusOverviewCard(
+            policyStatus = systemPolicyStatus,
+            bootShieldEnabled = bootShieldEnabled,
+            hideBootShieldExitButton = hideBootShieldExitButton
+        )
+
+        Text(
+            text = "APP & BOOT PROTECTIONS",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            color = TextSecondary,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+
+        for (spec in appAndBootSpecs) {
+            val lockKey = spec.lockKey
+            val isCardBusy = isHydrating || isBatchArming || busyLockKeys.contains(lockKey)
+            val prefMs = preferredDurations[lockKey]
+                ?: CooldownManager.defaultDurationForLockKey(lockKey)
+            GuardedLockCard(
+                spec = spec,
+                preferredDurationMs = prefMs,
+                armedDurationMs = armedDurations[lockKey],
+                pendingCooldown = pendingCooldowns[lockKey],
+                cooldownRemainingMs = cooldownRemainingByKey[lockKey] ?: 0L,
+                isTimeTamperLockArmed = systemPolicyStatus.isTimeTamperLockArmed,
+                isBusy = isCardBusy,
+                onSelectDuration = { nextMs -> onSelectLockDuration(lockKey, nextMs) },
+                onToggleLock = { shouldEnable -> onToggleLock(spec, shouldEnable) },
+                onConfirmUnlock = { onConfirmCooldownUnlock(lockKey) },
+                onCancelCooldown = { onCancelCooldown(lockKey) }
             )
         }
-
-        LockControlRow(
-            title = "Global Uninstall Lock",
-            subtitle = "Blocks uninstalling FocusLock and all other apps from Settings or the launcher (DISALLOW_UNINSTALL_APPS + self-lock).",
-            checked = lockState.uninstallLocked,
-            enabled = isDeviceOwner && !isBusy,
-            onToggle = onToggleUninstallLock
-        )
-
-        LockControlRow(
-            title = "Boot Shield (20s on Boot)",
-            subtitle = "Runs the 20s Lock Task shield once after device unlock on boot (opt-in, Device Owner only).",
-            checked = bootShieldEnabled,
-            enabled = isDeviceOwner || bootShieldEnabled,
-            onToggle = onToggleBootShield
-        )
 
         LockTaskTestCard(
             isLockTaskActive = isLockTaskActive,
@@ -2182,86 +2357,8 @@ private fun LocksTab(
             onExitLockTask = onExitLockTask
         )
 
-        SystemHardeningSection(
-            isDeviceOwner = isDeviceOwner,
-            isPolicyBusy = isPolicyBusy,
-            policyStatus = systemPolicyStatus,
-            selectedCooldownMs = selectedCooldownMs,
-            isDurationSelectorLocked = isDurationSelectorLocked,
-            pendingCooldowns = pendingCooldowns,
-            cooldownRemainingByKey = cooldownRemainingByKey,
-            armedDurations = armedDurations,
-            hideBootShieldExitButton = hideBootShieldExitButton,
-            onSelectCooldownDuration = onSelectCooldownDuration,
-            onToggleTimeTamperLock = onToggleTimeTamperLock,
-            onToggleUserControlLock = onToggleUserControlLock,
-            onToggleHideBootShieldExit = onToggleHideBootShieldExit,
-            onToggleSafeBootLock = onToggleSafeBootLock,
-            onToggleAdbLock = onToggleAdbLock,
-            onCancelCooldown = onCancelCooldown,
-            onConfirmCooldownUnlock = onConfirmCooldownUnlock,
-            onToggleProfileBlock = onToggleProfileBlock
-        )
-    }
-}
-
-@Composable
-private fun SystemHardeningSection(
-    isDeviceOwner: Boolean,
-    isPolicyBusy: Boolean,
-    policyStatus: SystemPolicyStatus,
-    selectedCooldownMs: Long,
-    isDurationSelectorLocked: Boolean,
-    pendingCooldowns: Map<String, PendingCooldown>,
-    cooldownRemainingByKey: Map<String, Long>,
-    armedDurations: Map<String, Long>,
-    hideBootShieldExitButton: Boolean,
-    onSelectCooldownDuration: (Long) -> Unit,
-    onToggleTimeTamperLock: (Boolean) -> Unit,
-    onToggleUserControlLock: (Boolean) -> Unit,
-    onToggleHideBootShieldExit: (Boolean) -> Unit,
-    onToggleSafeBootLock: (Boolean) -> Unit,
-    onToggleAdbLock: (Boolean) -> Unit,
-    onCancelCooldown: (String) -> Unit,
-    onConfirmCooldownUnlock: (String) -> Unit,
-    onToggleProfileBlock: (Boolean) -> Unit
-) {
-    val profileBlockActive = policyStatus.addUserRestricted &&
-        (!policyStatus.isApi35OrHigher || policyStatus.privateProfileOwnRestricted)
-    val privateSpaceLabel = when {
-        !policyStatus.isApi35OrHigher -> "N/A (< API 35)"
-        policyStatus.privateProfileOwnRestricted -> "BLOCKED (API 35)"
-        policyStatus.addPrivateProfileRestricted -> "OS-blocked (FocusLock: OPEN)"
-        else -> "OPEN (API 35)"
-    }
-    val userControlLabel = when {
-        !policyStatus.userControlSupported -> "N/A (< API 30)"
-        policyStatus.focusLockUserControlDisabled -> "LOCKED"
-        else -> "OPEN"
-    }
-    val safeBootLocked = policyStatus.safeBootOwnRestricted || policyStatus.safeBootRestricted
-    val adbLocked = policyStatus.adbOwnRestricted || policyStatus.adbRestricted
-
-    val timeLockCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_TIME_TAMPER]
-    val userControlCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_USER_CONTROL]
-    val bootShieldExitCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT]
-    val safeBootCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_SAFE_BOOT]
-    val adbCooldown = pendingCooldowns[CooldownManager.LOCK_KEY_ADB]
-
-    fun armedBadgeText(lockKey: String): String {
-        val ms = CooldownManager.resolveLockDurationMs(
-            lockKey = lockKey,
-            selectedDurationMs = armedDurations[lockKey] ?: selectedCooldownMs
-        )
-        return "Locked with ${CooldownManager.formatDurationShort(ms)}"
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
         Text(
-            text = "SYSTEM HARDENING & COOLDOWNS",
+            text = "SYSTEM & HARDWARE HARDENING",
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
@@ -2269,319 +2366,25 @@ private fun SystemHardeningSection(
             modifier = Modifier.padding(top = 4.dp)
         )
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RowShape)
-                .background(BgSurface)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            PolicyStatusLine(
-                label = "Auto Time",
-                value = if (policyStatus.autoTimeEnabled) "ON" else "OFF",
-                valueColor = if (policyStatus.autoTimeEnabled) AccentGreen else TextMuted
-            )
-            PolicyStatusLine(
-                label = "Auto Time Zone",
-                value = if (policyStatus.autoTimeZoneEnabled) "ON" else "OFF",
-                valueColor = if (policyStatus.autoTimeZoneEnabled) AccentGreen else TextMuted
-            )
-            PolicyStatusLine(
-                label = "Date/Time Lock",
-                value = if (policyStatus.dateTimeRestricted) "LOCKED" else "OPEN",
-                valueColor = if (policyStatus.dateTimeRestricted) AccentRed else TextMuted
-            )
-            PolicyStatusLine(
-                label = "Force-Stop Lock",
-                value = userControlLabel,
-                valueColor = if (policyStatus.focusLockUserControlDisabled) AccentRed else TextMuted
-            )
-            PolicyStatusLine(
-                label = "Boot Shield Exit Button",
-                value = if (hideBootShieldExitButton) "HIDDEN" else "VISIBLE",
-                valueColor = if (hideBootShieldExitButton) AccentAmber else TextMuted
-            )
-            PolicyStatusLine(
-                label = "Safe Mode Lock",
-                value = if (safeBootLocked) "LOCKED" else "OPEN",
-                valueColor = if (safeBootLocked) AccentRed else TextMuted
-            )
-            PolicyStatusLine(
-                label = "ADB Debugging Lock",
-                value = if (adbLocked) "LOCKED" else "OPEN",
-                valueColor = if (adbLocked) AccentRed else TextMuted
-            )
-            PolicyStatusLine(
-                label = "Add User Block",
-                value = if (policyStatus.addUserRestricted) "BLOCKED" else "OPEN",
-                valueColor = if (policyStatus.addUserRestricted) AccentRed else TextMuted
-            )
-            PolicyStatusLine(
-                label = "Private Space Block",
-                value = privateSpaceLabel,
-                valueColor = when {
-                    !policyStatus.isApi35OrHigher -> TextMuted
-                    policyStatus.privateProfileOwnRestricted -> AccentRed
-                    policyStatus.addPrivateProfileRestricted -> AccentAmber
-                    else -> TextMuted
-                }
+        for (spec in systemHardeningSpecs) {
+            val lockKey = spec.lockKey
+            val isCardBusy = isHydrating || isBatchArming || busyLockKeys.contains(lockKey)
+            val prefMs = preferredDurations[lockKey]
+                ?: CooldownManager.defaultDurationForLockKey(lockKey)
+            GuardedLockCard(
+                spec = spec,
+                preferredDurationMs = prefMs,
+                armedDurationMs = armedDurations[lockKey],
+                pendingCooldown = pendingCooldowns[lockKey],
+                cooldownRemainingMs = cooldownRemainingByKey[lockKey] ?: 0L,
+                isTimeTamperLockArmed = systemPolicyStatus.isTimeTamperLockArmed,
+                isBusy = isCardBusy,
+                onSelectDuration = { nextMs -> onSelectLockDuration(lockKey, nextMs) },
+                onToggleLock = { shouldEnable -> onToggleLock(spec, shouldEnable) },
+                onConfirmUnlock = { onConfirmCooldownUnlock(lockKey) },
+                onCancelCooldown = { onCancelCooldown(lockKey) }
             )
         }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RowShape)
-                .background(BgSurface)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                text = "Cooldown Duration",
-                color = TextPrimary,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 14.sp
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterPill(
-                    label = "30s Test",
-                    active = selectedCooldownMs == CooldownManager.TEST_DURATION_MS,
-                    enabled = !isDurationSelectorLocked && !isPolicyBusy,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onSelectCooldownDuration(CooldownManager.TEST_DURATION_MS) }
-                )
-                FilterPill(
-                    label = "12h",
-                    active = selectedCooldownMs == CooldownManager.TWELVE_HOURS_MS,
-                    enabled = !isDurationSelectorLocked && !isPolicyBusy,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onSelectCooldownDuration(CooldownManager.TWELVE_HOURS_MS) }
-                )
-                FilterPill(
-                    label = "24h",
-                    active = selectedCooldownMs == CooldownManager.TWENTY_FOUR_HOURS_MS,
-                    enabled = !isDurationSelectorLocked && !isPolicyBusy,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onSelectCooldownDuration(CooldownManager.TWENTY_FOUR_HOURS_MS) }
-                )
-            }
-            Text(
-                text = if (isDurationSelectorLocked) {
-                    "Duration locked while a protection is armed"
-                } else {
-                    "Delay snapshotted when arming a protection (use 30s Test before switching to 12h/24h)."
-                },
-                color = if (isDurationSelectorLocked) AccentAmber else TextSecondary,
-                fontSize = 11.sp
-            )
-            Text(
-                text = "ADB & Safe Mode always enforce min 12h",
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-
-        LockControlRow(
-            title = "Time Tamper Lock",
-            subtitle = if (policyStatus.dateTimeRestricted) {
-                "${armedBadgeText(CooldownManager.LOCK_KEY_TIME_TAMPER)} · Blocks Date & Time edits (DISALLOW_CONFIG_DATE_TIME)."
-            } else {
-                "Forces automatic time/timezone and blocks Date & Time edits (DISALLOW_CONFIG_DATE_TIME). Disabling requires cooldown."
-            },
-            checked = policyStatus.dateTimeRestricted,
-            enabled = isDeviceOwner && !isPolicyBusy && timeLockCooldown == null,
-            onToggle = onToggleTimeTamperLock
-        )
-
-        if (timeLockCooldown != null) {
-            CooldownActionCard(
-                labelPrefix = "TIME LOCK",
-                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_TIME_TAMPER] ?: 0L,
-                canConfirm = isDeviceOwner && !isPolicyBusy,
-                canCancel = !isPolicyBusy,
-                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_TIME_TAMPER) },
-                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_TIME_TAMPER) }
-            )
-        }
-
-        LockControlRow(
-            title = "Force-Stop & Clear-Data Lock (FocusLock)",
-            subtitle = if (policyStatus.focusLockUserControlDisabled) {
-                "${armedBadgeText(CooldownManager.LOCK_KEY_USER_CONTROL)} · Status: $userControlLabel · Blocks manual Force stop & Clear data for FocusLock."
-            } else {
-                "Status: $userControlLabel · Blocks manual Force stop & Clear data for FocusLock only (setUserControlDisabledPackages)."
-            },
-            checked = policyStatus.focusLockUserControlDisabled,
-            enabled = isDeviceOwner && policyStatus.userControlSupported && !isPolicyBusy && userControlCooldown == null,
-            onToggle = onToggleUserControlLock
-        )
-
-        if (userControlCooldown != null) {
-            CooldownActionCard(
-                labelPrefix = "FORCE-STOP LOCK",
-                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_USER_CONTROL] ?: 0L,
-                canConfirm = isDeviceOwner && !isPolicyBusy,
-                canCancel = !isPolicyBusy,
-                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_USER_CONTROL) },
-                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_USER_CONTROL) }
-            )
-        }
-
-        LockControlRow(
-            title = "Hide Boot Shield Exit Button",
-            subtitle = if (hideBootShieldExitButton) {
-                "${armedBadgeText(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)} · Hides Exit button during Boot Shield only (20s failsafe always active)."
-            } else {
-                "Hides Exit Lock Task Now during Boot Shield only (20s failsafe always active; manual 10s test keeps Exit)."
-            },
-            checked = hideBootShieldExitButton,
-            enabled = (isDeviceOwner || hideBootShieldExitButton) && !isPolicyBusy && bootShieldExitCooldown == null,
-            onToggle = onToggleHideBootShieldExit
-        )
-
-        if (bootShieldExitCooldown != null) {
-            CooldownActionCard(
-                labelPrefix = "BOOT SHIELD EXIT HIDE",
-                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT] ?: 0L,
-                canConfirm = !isPolicyBusy,
-                canCancel = !isPolicyBusy,
-                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) },
-                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) }
-            )
-        }
-
-        LockControlRow(
-            title = "Safe Mode Lock",
-            subtitle = if (safeBootLocked) {
-                "${armedBadgeText(CooldownManager.LOCK_KEY_SAFE_BOOT)} · Status: LOCKED · min 12h enforced · Blocks Safe Mode boot (DISALLOW_SAFE_BOOT)."
-            } else {
-                "Status: OPEN · min 12h enforced · Blocks booting into Safe Mode (DISALLOW_SAFE_BOOT)."
-            },
-            checked = safeBootLocked,
-            enabled = isDeviceOwner && !isPolicyBusy && safeBootCooldown == null,
-            onToggle = onToggleSafeBootLock
-        )
-
-        if (safeBootCooldown != null) {
-            CooldownActionCard(
-                labelPrefix = "SAFE MODE LOCK",
-                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_SAFE_BOOT] ?: 0L,
-                canConfirm = isDeviceOwner && !isPolicyBusy,
-                canCancel = !isPolicyBusy,
-                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_SAFE_BOOT) },
-                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_SAFE_BOOT) }
-            )
-        }
-
-        LockControlRow(
-            title = "ADB Debugging Lock",
-            subtitle = if (adbLocked) {
-                "${armedBadgeText(CooldownManager.LOCK_KEY_ADB)} · Status: LOCKED · min 12h enforced · Blocks USB & Wireless ADB (DISALLOW_DEBUGGING_FEATURES)."
-            } else {
-                "Status: OPEN · min 12h enforced · Blocks USB & Wireless ADB (DISALLOW_DEBUGGING_FEATURES)."
-            },
-            checked = adbLocked,
-            enabled = isDeviceOwner && !isPolicyBusy && adbCooldown == null,
-            onToggle = onToggleAdbLock
-        )
-
-        if (adbCooldown != null) {
-            CooldownActionCard(
-                labelPrefix = "ADB DEBUGGING LOCK",
-                remainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_ADB] ?: 0L,
-                canConfirm = isDeviceOwner && !isPolicyBusy,
-                canCancel = !isPolicyBusy,
-                onConfirm = { onConfirmCooldownUnlock(CooldownManager.LOCK_KEY_ADB) },
-                onCancel = { onCancelCooldown(CooldownManager.LOCK_KEY_ADB) }
-            )
-        }
-
-        LockControlRow(
-            title = "Block Private Space & New Users",
-            subtitle = "Add User: ${if (policyStatus.addUserRestricted) "BLOCKED" else "OPEN"} | Private Space: $privateSpaceLabel",
-            checked = profileBlockActive,
-            enabled = isDeviceOwner && !isPolicyBusy,
-            onToggle = onToggleProfileBlock
-        )
-    }
-}
-
-@Composable
-private fun CooldownActionCard(
-    labelPrefix: String,
-    remainingMs: Long,
-    canConfirm: Boolean,
-    canCancel: Boolean,
-    onConfirm: () -> Unit,
-    onCancel: () -> Unit
-) {
-    val isReady = remainingMs <= 0L
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(Color(0xFF26171C))
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = if (isReady) {
-                "$labelPrefix UNLOCK READY"
-            } else {
-                "$labelPrefix UNLOCK COOLDOWN: ${CooldownManager.formatRemainingTime(remainingMs)}"
-            },
-            color = if (isReady) AccentGreen else AccentAmber,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp
-        )
-        Button(
-            onClick = onConfirm,
-            enabled = canConfirm && isReady,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
-        ) {
-            Text("Confirm Unlock Now")
-        }
-        OutlinedButton(
-            onClick = onCancel,
-            enabled = canCancel,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Cancel Unlock (Keep Locked)")
-        }
-    }
-}
-
-@Composable
-private fun PolicyStatusLine(
-    label: String,
-    value: String,
-    valueColor: Color
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            color = TextSecondary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
-        )
-        Text(
-            text = value,
-            color = valueColor,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace
-        )
     }
 }
 
@@ -2697,50 +2500,6 @@ private fun LockTaskActiveBanner(
                 fontFamily = FontFamily.Monospace
             )
         }
-    }
-}
-
-@Composable
-private fun LockControlRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onToggle: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(if (checked) Color(0xFF26171C) else BgSurface)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = 12.dp)
-        ) {
-            Text(
-                text = title,
-                color = if (checked) AccentRed else TextPrimary,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 14.sp
-            )
-            Spacer(modifier = Modifier.height(3.dp))
-            Text(
-                text = subtitle,
-                color = TextSecondary,
-                fontSize = 11.sp
-            )
-        }
-
-        Switch(
-            checked = checked,
-            onCheckedChange = onToggle,
-            enabled = enabled
-        )
     }
 }
 

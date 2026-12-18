@@ -12,7 +12,9 @@ data class SystemPolicyStatus(
     val autoTimeEnabled: Boolean = false,
     val autoTimeZoneEnabled: Boolean = false,
     val dateTimeRestricted: Boolean = false,
+    val dateTimeOwnRestricted: Boolean = false,
     val addUserRestricted: Boolean = false,
+    val addUserOwnRestricted: Boolean = false,
     val addPrivateProfileRestricted: Boolean = false,
     val privateProfileOwnRestricted: Boolean = false,
     val isApi35OrHigher: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM,
@@ -22,8 +24,35 @@ data class SystemPolicyStatus(
     val adbRestricted: Boolean = false,
     val safeBootRestricted: Boolean = false,
     val adbOwnRestricted: Boolean = false,
-    val safeBootOwnRestricted: Boolean = false
-)
+    val safeBootOwnRestricted: Boolean = false,
+    val installRestricted: Boolean = false,
+    val installOwnRestricted: Boolean = false,
+    val uninstallRestricted: Boolean = false,
+    val uninstallOwnRestricted: Boolean = false,
+    val focusLockUninstallBlocked: Boolean = false
+) {
+    val isInstallLockArmed: Boolean
+        get() = installOwnRestricted || installRestricted
+
+    val isUninstallLockArmed: Boolean
+        get() = uninstallOwnRestricted || uninstallRestricted || focusLockUninstallBlocked
+
+    val isTimeTamperLockArmed: Boolean
+        get() = dateTimeOwnRestricted || dateTimeRestricted
+
+    val isUserControlLockArmed: Boolean
+        get() = focusLockUserControlDisabled
+
+    val isProfileBlockArmed: Boolean
+        get() = addUserOwnRestricted || addUserRestricted ||
+            (isApi35OrHigher && privateProfileOwnRestricted)
+
+    val isSafeBootLockArmed: Boolean
+        get() = safeBootOwnRestricted || safeBootRestricted
+
+    val isAdbLockArmed: Boolean
+        get() = adbOwnRestricted || adbRestricted
+}
 
 @Immutable
 data class SystemPolicyResult(
@@ -55,9 +84,15 @@ object SystemPolicyManager {
             um?.hasUserRestriction(UserManager.DISALLOW_CONFIG_DATE_TIME) == true
         }.getOrDefault(false)
 
+        val dateTimeOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_CONFIG_DATE_TIME, false) == true
+
         val addUserRestricted = runCatching {
             um?.hasUserRestriction(UserManager.DISALLOW_ADD_USER) == true
         }.getOrDefault(false)
+
+        val addUserOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_ADD_USER, false) == true
 
         val addPrivateProfileRestricted = if (isApi35) {
             runCatching {
@@ -87,6 +122,26 @@ object SystemPolicyManager {
         val safeBootOwnRestricted =
             ownRestrictions?.getBoolean(UserManager.DISALLOW_SAFE_BOOT, false) == true
 
+        val installRestricted = runCatching {
+            um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_APPS) == true
+        }.getOrDefault(false)
+
+        val installOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_INSTALL_APPS, false) == true
+
+        val uninstallRestricted = runCatching {
+            um?.hasUserRestriction(UserManager.DISALLOW_UNINSTALL_APPS) == true
+        }.getOrDefault(false)
+
+        val uninstallOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_UNINSTALL_APPS, false) == true
+
+        val focusLockUninstallBlocked = if (isOwner && dpm != null && admin != null) {
+            runCatching { dpm.isUninstallBlocked(admin, appContext.packageName) }.getOrDefault(false)
+        } else {
+            false
+        }
+
         val autoTimeEnabled = if (isApi30 && isOwner && dpm != null && admin != null) {
             runCatching { dpm.getAutoTimeEnabled(admin) }.getOrDefault(false)
         } else {
@@ -113,7 +168,9 @@ object SystemPolicyManager {
             autoTimeEnabled = autoTimeEnabled,
             autoTimeZoneEnabled = autoTimeZoneEnabled,
             dateTimeRestricted = dateTimeRestricted,
+            dateTimeOwnRestricted = dateTimeOwnRestricted,
             addUserRestricted = addUserRestricted,
+            addUserOwnRestricted = addUserOwnRestricted,
             addPrivateProfileRestricted = addPrivateProfileRestricted,
             privateProfileOwnRestricted = privateProfileOwnRestricted,
             isApi35OrHigher = isApi35,
@@ -123,8 +180,31 @@ object SystemPolicyManager {
             adbRestricted = adbRestricted,
             safeBootRestricted = safeBootRestricted,
             adbOwnRestricted = adbOwnRestricted,
-            safeBootOwnRestricted = safeBootOwnRestricted
+            safeBootOwnRestricted = safeBootOwnRestricted,
+            installRestricted = installRestricted,
+            installOwnRestricted = installOwnRestricted,
+            uninstallRestricted = uninstallRestricted,
+            uninstallOwnRestricted = uninstallOwnRestricted,
+            focusLockUninstallBlocked = focusLockUninstallBlocked
         )
+    }
+
+    fun getActiveLockKeys(
+        status: SystemPolicyStatus,
+        bootShieldEnabled: Boolean,
+        hideBootShieldExitButton: Boolean
+    ): Set<String> {
+        val active = LinkedHashSet<String>()
+        if (status.isInstallLockArmed) active.add(CooldownManager.LOCK_KEY_INSTALL)
+        if (status.isUninstallLockArmed) active.add(CooldownManager.LOCK_KEY_UNINSTALL)
+        if (bootShieldEnabled) active.add(CooldownManager.LOCK_KEY_BOOT_SHIELD)
+        if (status.isTimeTamperLockArmed) active.add(CooldownManager.LOCK_KEY_TIME_TAMPER)
+        if (status.isUserControlLockArmed) active.add(CooldownManager.LOCK_KEY_USER_CONTROL)
+        if (hideBootShieldExitButton) active.add(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
+        if (status.isProfileBlockArmed) active.add(CooldownManager.LOCK_KEY_PROFILE)
+        if (status.isSafeBootLockArmed) active.add(CooldownManager.LOCK_KEY_SAFE_BOOT)
+        if (status.isAdbLockArmed) active.add(CooldownManager.LOCK_KEY_ADB)
+        return active
     }
 
     fun setTimeTamperLock(context: Context, enabled: Boolean): SystemPolicyResult {
@@ -501,6 +581,119 @@ object SystemPolicyManager {
 
         return SystemPolicyResult(
             success = ownMatches && effectiveMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun setInstallLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.e(TAG, "setInstallLock($enabled): DevicePolicyManager unavailable")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        }
+
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.w(TAG, "setInstallLock($enabled): FocusLock is not Device Owner")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+
+        val errors = ArrayList<String>()
+        AppSuspensionManager.setInstallLocked(appContext, enabled).onFailure { err ->
+            Log.e(TAG, "setInstallLock($enabled): DISALLOW_INSTALL_APPS update failed", err)
+            errors.add("DISALLOW_INSTALL_APPS: ${err.localizedMessage ?: err.javaClass.simpleName}")
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val ownMatches = verified.installOwnRestricted == enabled
+        val effectiveMatches = verified.installRestricted == enabled
+        if (ownMatches && effectiveMatches) {
+            WatchdogPreferences.setInstallLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            errors.add(
+                "Verification mismatch: expected DISALLOW_INSTALL_APPS=$enabled, " +
+                    "own=${verified.installOwnRestricted}, effective=${verified.installRestricted}"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setInstallLock(enabled=$enabled): installOwnRestricted=${verified.installOwnRestricted}, " +
+                "installRestricted=${verified.installRestricted}, error=${errorSummary ?: "none"}"
+        )
+
+        return SystemPolicyResult(
+            success = ownMatches && effectiveMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun setUninstallLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.e(TAG, "setUninstallLock($enabled): DevicePolicyManager unavailable")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "DevicePolicyManager unavailable"
+            )
+        }
+
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            Log.w(TAG, "setUninstallLock($enabled): FocusLock is not Device Owner")
+            return SystemPolicyResult(
+                success = false,
+                status = status,
+                errorMessage = "FocusLock is not set as Device Owner"
+            )
+        }
+
+        val errors = ArrayList<String>()
+        AppSuspensionManager.setUninstallLocked(appContext, enabled).onFailure { err ->
+            Log.e(TAG, "setUninstallLock($enabled): DISALLOW_UNINSTALL_APPS/self-block update failed", err)
+            errors.add("DISALLOW_UNINSTALL_APPS: ${err.localizedMessage ?: err.javaClass.simpleName}")
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val ownMatches = verified.uninstallOwnRestricted == enabled
+        val effectiveMatches = verified.uninstallRestricted == enabled
+        val selfBlockMatches = verified.focusLockUninstallBlocked == enabled
+        if (ownMatches && effectiveMatches && selfBlockMatches) {
+            WatchdogPreferences.setUninstallLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            errors.add(
+                "Verification mismatch: expected uninstallLock=$enabled, " +
+                    "own=${verified.uninstallOwnRestricted}, effective=${verified.uninstallRestricted}, " +
+                    "selfUninstallBlocked=${verified.focusLockUninstallBlocked}"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setUninstallLock(enabled=$enabled): uninstallOwnRestricted=${verified.uninstallOwnRestricted}, " +
+                "uninstallRestricted=${verified.uninstallRestricted}, " +
+                "focusLockUninstallBlocked=${verified.focusLockUninstallBlocked}, error=${errorSummary ?: "none"}"
+        )
+
+        return SystemPolicyResult(
+            success = ownMatches && effectiveMatches && selfBlockMatches && errors.isEmpty(),
             status = verified,
             errorMessage = errorSummary
         )

@@ -16,26 +16,87 @@ data class PendingCooldown(
     val startedWallMs: Long
 )
 
+@Immutable
+data class CooldownPreset(
+    val durationMs: Long,
+    val label: String
+)
+
 object CooldownManager {
 
     private const val TAG = "FocusLock"
 
+    const val LOCK_KEY_INSTALL = "install_lock"
+    const val LOCK_KEY_UNINSTALL = "uninstall_lock"
+    const val LOCK_KEY_BOOT_SHIELD = "boot_shield_lock"
     const val LOCK_KEY_TIME_TAMPER = "time_lock"
     const val LOCK_KEY_USER_CONTROL = "user_control_lock"
     const val LOCK_KEY_BOOT_SHIELD_EXIT = "boot_shield_exit_lock"
-    const val LOCK_KEY_ADB = "adb_lock"
-    const val LOCK_KEY_SAFE_BOOT = "safe_boot_lock"
     const val LOCK_KEY_PROFILE = "profile_lock"
+    const val LOCK_KEY_SAFE_BOOT = "safe_boot_lock"
+    const val LOCK_KEY_ADB = "adb_lock"
 
-    const val TEST_DURATION_MS = 30_000L
-    const val TWELVE_HOURS_MS = 12L * 60L * 60L * 1_000L
-    const val TWENTY_FOUR_HOURS_MS = 24L * 60L * 60L * 1_000L
-    const val MINIMUM_HIGH_SECURITY_DURATION_MS = TWELVE_HOURS_MS
+    val ALL_LOCK_KEYS: List<String> = listOf(
+        LOCK_KEY_INSTALL,
+        LOCK_KEY_UNINSTALL,
+        LOCK_KEY_BOOT_SHIELD,
+        LOCK_KEY_TIME_TAMPER,
+        LOCK_KEY_USER_CONTROL,
+        LOCK_KEY_BOOT_SHIELD_EXIT,
+        LOCK_KEY_PROFILE,
+        LOCK_KEY_SAFE_BOOT,
+        LOCK_KEY_ADB
+    )
+
+    const val DURATION_30S_MS = 30_000L
+    const val DURATION_1H_MS = 1L * 60L * 60L * 1_000L
+    const val DURATION_6H_MS = 6L * 60L * 60L * 1_000L
+    const val DURATION_12H_MS = 12L * 60L * 60L * 1_000L
+    const val DURATION_24H_MS = 24L * 60L * 60L * 1_000L
+    const val DURATION_3D_MS = 3L * 24L * 60L * 60L * 1_000L
+    const val DURATION_5D_MS = 5L * 24L * 60L * 60L * 1_000L
+    const val DURATION_7D_MS = 7L * 24L * 60L * 60L * 1_000L
+
+    // Backwards-compatible aliases
+    const val TEST_DURATION_MS = DURATION_30S_MS
+    const val TWELVE_HOURS_MS = DURATION_12H_MS
+    const val TWENTY_FOUR_HOURS_MS = DURATION_24H_MS
+    const val MINIMUM_HIGH_SECURITY_DURATION_MS = DURATION_12H_MS
+    const val INSTALL_LOCK_CONFIRM_MIN_DURATION_MS = DURATION_12H_MS
+    const val MULTI_DAY_MIN_DURATION_MS = DURATION_3D_MS
 
     val HIGH_SECURITY_LOCK_KEYS: Set<String> = setOf(
         LOCK_KEY_ADB,
         LOCK_KEY_SAFE_BOOT
     )
+
+    val SAFE_BATCH_EXCLUDED_LOCK_KEYS: Set<String> = setOf(
+        LOCK_KEY_ADB,
+        LOCK_KEY_INSTALL
+    )
+
+    val STANDARD_PRESETS: List<CooldownPreset> = listOf(
+        CooldownPreset(DURATION_30S_MS, "30s"),
+        CooldownPreset(DURATION_1H_MS, "1h"),
+        CooldownPreset(DURATION_6H_MS, "6h"),
+        CooldownPreset(DURATION_12H_MS, "12h"),
+        CooldownPreset(DURATION_24H_MS, "24h"),
+        CooldownPreset(DURATION_3D_MS, "3d"),
+        CooldownPreset(DURATION_5D_MS, "5d"),
+        CooldownPreset(DURATION_7D_MS, "7d")
+    )
+
+    val HIGH_SECURITY_PRESETS: List<CooldownPreset> = listOf(
+        CooldownPreset(DURATION_12H_MS, "12h"),
+        CooldownPreset(DURATION_24H_MS, "24h"),
+        CooldownPreset(DURATION_3D_MS, "3d"),
+        CooldownPreset(DURATION_5D_MS, "5d"),
+        CooldownPreset(DURATION_7D_MS, "7d")
+    )
+
+    private const val SECONDS_PER_MINUTE = 60L
+    private const val SECONDS_PER_HOUR = 3_600L
+    private const val SECONDS_PER_DAY = 86_400L
 
     private const val FIELD_BOOT_COUNT = "bootCount"
     private const val FIELD_TARGET_ELAPSED_MS = "targetElapsedMs"
@@ -46,6 +107,14 @@ object CooldownManager {
     private val cooldownLock = Any()
     private val loggedRebootFallbacks = HashSet<String>()
 
+    fun presetsForLockKey(lockKey: String): List<CooldownPreset> {
+        return if (HIGH_SECURITY_LOCK_KEYS.contains(lockKey)) {
+            HIGH_SECURITY_PRESETS
+        } else {
+            STANDARD_PRESETS
+        }
+    }
+
     fun minimumDurationForLockKey(lockKey: String): Long {
         return if (HIGH_SECURITY_LOCK_KEYS.contains(lockKey)) {
             MINIMUM_HIGH_SECURITY_DURATION_MS
@@ -54,9 +123,72 @@ object CooldownManager {
         }
     }
 
+    fun defaultDurationForLockKey(lockKey: String): Long {
+        return if (HIGH_SECURITY_LOCK_KEYS.contains(lockKey)) {
+            MINIMUM_HIGH_SECURITY_DURATION_MS
+        } else {
+            DURATION_30S_MS
+        }
+    }
+
+    fun isMultiDayDuration(durationMs: Long): Boolean {
+        return durationMs >= MULTI_DAY_MIN_DURATION_MS
+    }
+
     fun resolveLockDurationMs(lockKey: String, selectedDurationMs: Long): Long {
         val safeSelectedMs = selectedDurationMs.coerceAtLeast(1_000L)
         return maxOf(safeSelectedMs, minimumDurationForLockKey(lockKey))
+    }
+
+    fun getPreferredDurationMs(context: Context, lockKey: String): Long {
+        val appContext = context.applicationContext
+        synchronized(cooldownLock) {
+            val stored = readPreferredDurationsLocked(appContext)[lockKey]
+            val candidate = if (stored != null && stored > 0L) {
+                stored
+            } else {
+                defaultDurationForLockKey(lockKey)
+            }
+            return resolveLockDurationMs(lockKey, candidate)
+        }
+    }
+
+    fun getAllPreferredDurations(context: Context): Map<String, Long> {
+        val appContext = context.applicationContext
+        synchronized(cooldownLock) {
+            val stored = readPreferredDurationsLocked(appContext)
+            val resolved = LinkedHashMap<String, Long>(ALL_LOCK_KEYS.size + stored.size)
+            for (lockKey in ALL_LOCK_KEYS) {
+                val raw = stored[lockKey]
+                val candidate = if (raw != null && raw > 0L) raw else defaultDurationForLockKey(lockKey)
+                resolved[lockKey] = resolveLockDurationMs(lockKey, candidate)
+            }
+            for ((extraKey, raw) in stored) {
+                if (!resolved.containsKey(extraKey) && raw > 0L) {
+                    resolved[extraKey] = resolveLockDurationMs(extraKey, raw)
+                }
+            }
+            return resolved
+        }
+    }
+
+    fun setPreferredDurationMs(
+        context: Context,
+        lockKey: String,
+        durationMs: Long
+    ): Boolean {
+        val appContext = context.applicationContext
+        val safeDurationMs = resolveLockDurationMs(lockKey, durationMs)
+        synchronized(cooldownLock) {
+            val all = readPreferredDurationsLocked(appContext).toMutableMap()
+            all[lockKey] = safeDurationMs
+            val saved = writePreferredDurationsLocked(appContext, all)
+            Log.i(
+                TAG,
+                "Cooldown [$lockKey]: updated preferred duration (durationMs=$safeDurationMs, saved=$saved)"
+            )
+            return saved
+        }
     }
 
     fun recordArmedDuration(
@@ -78,20 +210,68 @@ object CooldownManager {
         }
     }
 
+    /**
+     * Upgrade migration helper: ensures any lock that is already active on launch (e.g. armed in an
+     * earlier milestone before per-feature snapshots existed) receives a deterministic snapshot
+     * without ever overwriting an existing armed snapshot.
+     */
+    fun backfillMissingArmedDurations(
+        context: Context,
+        activeLockKeys: Set<String>
+    ): Map<String, Long> {
+        val appContext = context.applicationContext
+        synchronized(cooldownLock) {
+            val armed = readArmedDurationsLocked(appContext).toMutableMap()
+            if (activeLockKeys.isEmpty()) {
+                return armed.mapValues { (k, v) -> resolveLockDurationMs(k, v) }
+            }
+            val preferred = readPreferredDurationsLocked(appContext)
+            var changed = false
+            for (lockKey in activeLockKeys) {
+                val existing = armed[lockKey]
+                if (existing == null || existing <= 0L) {
+                    val prefCandidate = preferred[lockKey]?.takeIf { it > 0L }
+                        ?: defaultDurationForLockKey(lockKey)
+                    val backfilledMs = resolveLockDurationMs(lockKey, prefCandidate)
+                    armed[lockKey] = backfilledMs
+                    changed = true
+                    Log.i(
+                        TAG,
+                        "Cooldown [$lockKey]: backfilled missing armed snapshot on active lock (durationMs=$backfilledMs)"
+                    )
+                } else {
+                    val enforcedMs = resolveLockDurationMs(lockKey, existing)
+                    if (enforcedMs != existing) {
+                        armed[lockKey] = enforcedMs
+                        changed = true
+                    }
+                }
+            }
+            if (changed) {
+                writeArmedDurationsLocked(appContext, armed)
+            }
+            return armed.mapValues { (k, v) -> resolveLockDurationMs(k, v) }
+        }
+    }
+
     fun getArmedDurationMs(
         context: Context,
         lockKey: String,
-        fallbackMs: Long
+        fallbackMs: Long? = null
     ): Long {
         val appContext = context.applicationContext
-        val safeFallbackMs = resolveLockDurationMs(lockKey, fallbackMs)
         synchronized(cooldownLock) {
             val recorded = readArmedDurationsLocked(appContext)[lockKey]
-            return if (recorded != null && recorded > 0L) {
-                resolveLockDurationMs(lockKey, recorded)
-            } else {
-                safeFallbackMs
+            if (recorded != null && recorded > 0L) {
+                return resolveLockDurationMs(lockKey, recorded)
             }
+            val preferred = readPreferredDurationsLocked(appContext)[lockKey]
+            val candidate = when {
+                fallbackMs != null && fallbackMs > 0L -> fallbackMs
+                preferred != null && preferred > 0L -> preferred
+                else -> defaultDurationForLockKey(lockKey)
+            }
+            return resolveLockDurationMs(lockKey, candidate)
         }
     }
 
@@ -99,6 +279,7 @@ object CooldownManager {
         val appContext = context.applicationContext
         synchronized(cooldownLock) {
             return readArmedDurationsLocked(appContext)
+                .mapValues { (key, value) -> resolveLockDurationMs(key, value) }
         }
     }
 
@@ -116,7 +297,7 @@ object CooldownManager {
     fun startSnapshottedUnlockCooldown(
         context: Context,
         lockKey: String,
-        fallbackDurationMs: Long,
+        fallbackDurationMs: Long? = null,
         minDurationMs: Long = 0L
     ): PendingCooldown {
         val enforcedMinMs = maxOf(minDurationMs.coerceAtLeast(0L), minimumDurationForLockKey(lockKey))
@@ -186,6 +367,39 @@ object CooldownManager {
         synchronized(cooldownLock) {
             val record = readAllLocked(appContext)[lockKey] ?: return 0L
             return computeRemainingMsLocked(appContext, record)
+        }
+    }
+
+    fun computeRemainingMap(
+        context: Context,
+        records: Map<String, PendingCooldown>
+    ): Map<String, Long> {
+        if (records.isEmpty()) return emptyMap()
+        val appContext = context.applicationContext
+        val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val nowWallMs = System.currentTimeMillis()
+        synchronized(cooldownLock) {
+            val out = LinkedHashMap<String, Long>(records.size)
+            for ((key, record) in records) {
+                val sameBoot = record.bootCount != WatchdogPreferences.BOOT_COUNT_UNSET &&
+                    currentBootCount == record.bootCount
+                out[key] = if (sameBoot) {
+                    (record.targetElapsedMs - nowElapsedMs).coerceAtLeast(0L)
+                } else {
+                    val maxDurationMs = resolveLockDurationMs(record.lockKey, record.durationMs)
+                    val rawWallRemaining = record.targetWallMs - nowWallMs
+                    val wallRemaining = rawWallRemaining.coerceIn(0L, maxDurationMs)
+                    if (loggedRebootFallbacks.add(record.lockKey)) {
+                        Log.i(
+                            TAG,
+                            "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, rawWallRemainingMs=$rawWallRemaining, clampedRemainingMs=$wallRemaining)"
+                        )
+                    }
+                    wallRemaining
+                }
+            }
+            return out
         }
     }
 
@@ -263,21 +477,46 @@ object CooldownManager {
 
     fun formatRemainingTime(remainingMs: Long): String {
         val totalSeconds = ((remainingMs.coerceAtLeast(0L) + 999L) / 1_000L)
-        val hours = totalSeconds / 3_600L
-        val minutes = (totalSeconds % 3_600L) / 60L
-        val seconds = totalSeconds % 60L
-        return if (hours > 0L) {
-            String.format(java.util.Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
-        } else {
-            String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
+        return when {
+            totalSeconds >= SECONDS_PER_DAY -> {
+                val days = totalSeconds / SECONDS_PER_DAY
+                val remAfterDays = totalSeconds % SECONDS_PER_DAY
+                val hours = remAfterDays / SECONDS_PER_HOUR
+                val minutes = (remAfterDays % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE
+                val seconds = remAfterDays % SECONDS_PER_MINUTE
+                String.format(java.util.Locale.US, "%dd %02d:%02d:%02d", days, hours, minutes, seconds)
+            }
+
+            totalSeconds >= SECONDS_PER_HOUR -> {
+                val hours = totalSeconds / SECONDS_PER_HOUR
+                val minutes = (totalSeconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE
+                val seconds = totalSeconds % SECONDS_PER_MINUTE
+                String.format(java.util.Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+            }
+
+            else -> {
+                val minutes = totalSeconds / SECONDS_PER_MINUTE
+                val seconds = totalSeconds % SECONDS_PER_MINUTE
+                String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
+            }
         }
     }
 
     fun formatDurationShort(durationMs: Long): String {
         val safeMs = durationMs.coerceAtLeast(1_000L)
         return when {
-            safeMs % 3_600_000L == 0L -> "${safeMs / 3_600_000L}h"
-            safeMs < 60_000L -> "${safeMs / 1_000L}s"
+            safeMs == DURATION_30S_MS -> "30s"
+            safeMs == DURATION_1H_MS -> "1h"
+            safeMs == DURATION_6H_MS -> "6h"
+            safeMs == DURATION_12H_MS -> "12h"
+            safeMs == DURATION_24H_MS -> "24h"
+            safeMs == DURATION_3D_MS -> "3d"
+            safeMs == DURATION_5D_MS -> "5d"
+            safeMs == DURATION_7D_MS -> "7d"
+            safeMs >= 2L * DURATION_24H_MS && safeMs % DURATION_24H_MS == 0L ->
+                "${safeMs / DURATION_24H_MS}d"
+            safeMs % DURATION_1H_MS == 0L -> "${safeMs / DURATION_1H_MS}h"
+            safeMs < 60_000L && safeMs % 1_000L == 0L -> "${safeMs / 1_000L}s"
             safeMs % 60_000L == 0L -> "${safeMs / 60_000L}m"
             else -> formatRemainingTime(safeMs)
         }
@@ -291,11 +530,13 @@ object CooldownManager {
         return if (sameBoot) {
             (record.targetElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         } else {
-            val wallRemaining = (record.targetWallMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            val maxDurationMs = resolveLockDurationMs(record.lockKey, record.durationMs)
+            val rawWallRemaining = record.targetWallMs - System.currentTimeMillis()
+            val wallRemaining = rawWallRemaining.coerceIn(0L, maxDurationMs)
             if (loggedRebootFallbacks.add(record.lockKey)) {
                 Log.i(
                     TAG,
-                    "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, wallRemainingMs=$wallRemaining)"
+                    "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, rawWallRemainingMs=$rawWallRemaining, clampedRemainingMs=$wallRemaining)"
                 )
             }
             wallRemaining
@@ -312,12 +553,13 @@ object CooldownManager {
             while (keys.hasNext()) {
                 val key = keys.next()
                 val obj = root.optJSONObject(key) ?: continue
+                val storedDuration = obj.optLong(FIELD_DURATION_MS, defaultDurationForLockKey(key))
                 result[key] = PendingCooldown(
                     lockKey = key,
                     bootCount = obj.optInt(FIELD_BOOT_COUNT, WatchdogPreferences.BOOT_COUNT_UNSET),
                     targetElapsedMs = obj.optLong(FIELD_TARGET_ELAPSED_MS, 0L),
                     targetWallMs = obj.optLong(FIELD_TARGET_WALL_MS, 0L),
-                    durationMs = obj.optLong(FIELD_DURATION_MS, TEST_DURATION_MS),
+                    durationMs = resolveLockDurationMs(key, storedDuration),
                     startedWallMs = obj.optLong(FIELD_STARTED_WALL_MS, 0L)
                 )
             }
@@ -344,7 +586,34 @@ object CooldownManager {
     }
 
     private fun readArmedDurationsLocked(appContext: Context): Map<String, Long> {
-        val raw = WatchdogPreferences.getArmedLockDurationsJsonDirectBoot(appContext)
+        return parseDurationMapJson(
+            raw = WatchdogPreferences.getArmedLockDurationsJsonDirectBoot(appContext),
+            label = "armed lock durations"
+        )
+    }
+
+    private fun writeArmedDurationsLocked(appContext: Context, records: Map<String, Long>): Boolean {
+        return WatchdogPreferences.setArmedLockDurationsJsonDirectBoot(
+            appContext,
+            serializeDurationMapJson(records)
+        )
+    }
+
+    private fun readPreferredDurationsLocked(appContext: Context): Map<String, Long> {
+        return parseDurationMapJson(
+            raw = WatchdogPreferences.getPreferredLockDurationsJsonDirectBoot(appContext),
+            label = "preferred lock durations"
+        )
+    }
+
+    private fun writePreferredDurationsLocked(appContext: Context, records: Map<String, Long>): Boolean {
+        return WatchdogPreferences.setPreferredLockDurationsJsonDirectBoot(
+            appContext,
+            serializeDurationMapJson(records)
+        )
+    }
+
+    private fun parseDurationMapJson(raw: String, label: String): Map<String, Long> {
         if (raw.isBlank() || raw == "{}") return emptyMap()
         return try {
             val root = JSONObject(raw)
@@ -359,18 +628,18 @@ object CooldownManager {
             }
             result
         } catch (e: Exception) {
-            Log.e(TAG, "CooldownManager: failed to parse armed lock durations JSON", e)
+            Log.e(TAG, "CooldownManager: failed to parse $label JSON", e)
             emptyMap()
         }
     }
 
-    private fun writeArmedDurationsLocked(appContext: Context, records: Map<String, Long>): Boolean {
+    private fun serializeDurationMapJson(records: Map<String, Long>): String {
         val root = JSONObject()
         for ((key, durationMs) in records) {
             if (durationMs > 0L) {
                 root.put(key, durationMs)
             }
         }
-        return WatchdogPreferences.setArmedLockDurationsJsonDirectBoot(appContext, root.toString())
+        return root.toString()
     }
 }
