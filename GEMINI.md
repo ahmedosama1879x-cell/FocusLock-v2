@@ -41,3 +41,24 @@ After editing, always output:
 - `launcher_lock` <-> `recents_lock` bidirectional interlock (UI + IO): `recents_lock` requires `com.focus.launcher` installed, ready, and pinned via `launcher_lock` before suspending `com.sec.android.app.launcher` (`setPackagesSuspended` only); `launcher_lock` refuses unlock cooldown & completion while `recents_lock` is armed.
 - Ownership isolation: `browserLockSuspendedPackages` tracks only newly `browser_lock`-suspended browsers and never unsuspends `userSuspendedPackages` or `hiddenPackages`; `chrome_policy_lock` stores JSON config in `DE_KEY_CHROME_POLICY_CONFIG_JSON` and enforces strict monotonic one-way updates while armed or cooling down.
 
+## FocusLock Vault v1 Final Architecture
+- **Duration Ladder & Upward-Only Ratchet (`CooldownManager.kt`, `LockControlsUi.kt`)**:
+  - 9 standard presets (`30s`, `1h`, `6h`, `12h`, `24h`, `2d`, `3d`, `5d`, `7d`) in a 3x3 grid (`86_400_000L` formats as `24h`, `2L * 86_400_000L` as `2d`); 6 high-security presets (`12h`-`7d`) in a 2x3 grid (`adb_lock`, `safe_boot_lock`, `recovery_key_lock`).
+  - `ratchetArmedDurationUp` enforces monotonic increases strictly in domain logic (rejects `<= existingArmedMs` and enforces minimum durations), atomically cancels any active unlock cooldown when extending, persists via Direct-Boot synchronous `commit()`, and drives both single-card `↑` chips and **Batch Arm & Ratchet Up**.
+- **Universal Per-App `SUSPEND` Dialer (`SuspendControlsUi.kt`, `CooldownManager.kt`, `WatchdogPreferences.kt`)**:
+  - Independent `app_suspend:<pkg>` and `app_freeze:<pkg>` keys (separate from system lock keys), Direct-Boot `defaultAppLockDurationMs` (default `30s`), one-time `30s` upgrade backfill for pre-existing suspended/hidden packages not exclusively held by `browser_lock`, inline expandable 3x3 timer/ratchet pills, collapsible Universal App Dialer card (default timer + batch lock/ratchet), and bulk unlock replaced with **Start Cooldown for All Locked Apps**.
+  - Mutual ownership isolation with `browser_lock`: `SUSPEND` cannot suspend `com.android.chrome` or unsuspend `browser_lock`-held browsers while `browser_lock` is armed; unlocking `browser_lock` never unsuspends a browser that has an active `app_suspend:<pkg>` lock.
+- **Companion Shield, Sideload & Apps Control (`SystemPolicyManager.kt`)**:
+  - `companion_shield_lock`: protects user-selected companion apps (e.g., `com.focus.launcher`) via unified `reconcileUserControlDisabledPackages()` (API 30+ guard) and per-package `setUninstallBlocked`; monotonic one-way additions while armed; unlocking never strips FocusLock itself while `user_control_lock` or `uninstall_lock` is armed.
+  - `unknown_sources_lock`: `UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY` (API 29+ guard), excluded from Select All Safe.
+  - `apps_control_lock`: `UserManager.DISALLOW_APPS_CONTROL`, mandatory confirmation dialog at any duration (including `30s`) and on upward ratchet, excluded from Select All Safe.
+  - `AppSuspensionManager.kt` remains untouched with its broad `com.sec.android.*` safety filter intact.
+- **Offline Emergency Recovery Vault (`EmergencyRecoveryManager.kt`, `WatchdogPreferences.kt`, `LockControlsUi.kt`)**:
+  - 100% offline 16-char Crockford Base32 (`XXXX-XXXX-XXXX-XXXX`) generated with `SecureRandom`, stored only as 16-byte salt + `PBKDF2WithHmacSHA256` (100,000 iterations, iterated SHA-256 fallback) via Direct-Boot `commit()`, verified with `MessageDigest.isEqual`.
+  - Direct-Boot persistent brute-force lockout (5 consecutive failures -> 15-minute lockout across kill/reboot).
+  - Anti-tamper `recovery_key_lock` (`>= 12h`): disabling or rotating requires either the current valid code or completing the cooldown.
+  - Strict reverse-order teardown (`recents_lock` strictly before `launcher_lock`; DNS restrictions cleared before `setGlobalPrivateDnsModeOpportunistic`); supports High-Impact Only or All System Locks scope.
+- **Patch 1 DNS & UI Hotfixes (`BrowserDnsPolicyManager.kt`, `LockControlsUi.kt`, `MainActivity.kt`)**:
+  - Header updated to `FOCUSLOCK // VAULT v1`; DNS preset chips shortened to `AdGuard`, `Cloudflare`, `Custom` with explicit `dnsCustomMode` so unlocked selections never snap back to `livePrivateDnsHost` on refresh/recomposition.
+  - `armDnsLock` checks verified manual Private DNS fallback (`dpm.getGlobalPrivateDnsMode/Host` and `Settings.Global` `private_dns_mode/specifier`) when `setGlobalPrivateDnsModeSpecifiedHost` fails/throws on port-853 probe; if matching host is already configured, locks `DISALLOW_CONFIG_PRIVATE_DNS` + `DISALLOW_CONFIG_VPN`. Unlock always clears restrictions first and logs opportunistic reset status without failing unlock.
+

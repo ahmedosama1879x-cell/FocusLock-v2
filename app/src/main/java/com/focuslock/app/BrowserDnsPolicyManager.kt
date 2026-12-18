@@ -457,19 +457,7 @@ object BrowserDnsPolicyManager {
             um?.hasUserRestriction(UserManager.DISALLOW_CONFIG_VPN) == true
         }.getOrDefault(false)
 
-        val livePrivateDnsMode = if (isApi29 && isOwner && dpm != null && admin != null) {
-            runCatching { dpm.getGlobalPrivateDnsMode(admin) }
-                .getOrDefault(DevicePolicyManager.PRIVATE_DNS_MODE_UNKNOWN)
-        } else {
-            0
-        }
-        val livePrivateDnsHost = if (isApi29 && isOwner && dpm != null && admin != null) {
-            runCatching { dpm.getGlobalPrivateDnsHost(admin) }.getOrNull()
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
+        val liveState = readLivePrivateDnsState(appContext, dpm, admin)
         val configuredDnsHost = WatchdogPreferences.getDnsProviderHostnameDirectBoot(appContext)
 
         return BrowserDnsStatus(
@@ -485,12 +473,79 @@ object BrowserDnsPolicyManager {
             chromePolicyConfig = config,
             dnsLockSupported = isApi29,
             configuredDnsHost = configuredDnsHost,
-            livePrivateDnsMode = livePrivateDnsMode,
-            livePrivateDnsHost = livePrivateDnsHost,
+            livePrivateDnsMode = liveState.effectiveMode,
+            livePrivateDnsHost = liveState.effectiveLiveHost,
             privateDnsOwnRestricted = privateDnsOwnRestricted,
             privateDnsRestricted = privateDnsRestricted,
             vpnOwnRestricted = vpnOwnRestricted,
             vpnRestricted = vpnRestricted
+        )
+    }
+
+    private data class LivePrivateDnsState(
+        val dpmMode: Int,
+        val dpmHost: String?,
+        val settingsMode: String?,
+        val settingsSpecifier: String?
+    ) {
+        val effectiveLiveHost: String?
+            get() = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    dpmMode == DevicePolicyManager.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME &&
+                    !dpmHost.isNullOrBlank() -> dpmHost
+                settingsMode.equals("hostname", ignoreCase = true) &&
+                    !settingsSpecifier.isNullOrBlank() -> settingsSpecifier
+                else -> null
+            }
+
+        val effectiveMode: Int
+            get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !effectiveLiveHost.isNullOrBlank()) {
+                DevicePolicyManager.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME
+            } else {
+                dpmMode
+            }
+
+        fun matchesHost(host: String): Boolean {
+            val dpmMatches = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                dpmMode == DevicePolicyManager.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME &&
+                dpmHost?.equals(host, ignoreCase = true) == true
+            val settingsMatches = settingsMode.equals("hostname", ignoreCase = true) &&
+                settingsSpecifier?.equals(host, ignoreCase = true) == true
+            return dpmMatches || settingsMatches
+        }
+    }
+
+    private fun readLivePrivateDnsState(
+        appContext: Context,
+        dpm: DevicePolicyManager?,
+        admin: ComponentName?
+    ): LivePrivateDnsState {
+        val isApi29 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val dpmMode = if (isApi29 && dpm != null && admin != null) {
+            runCatching { dpm.getGlobalPrivateDnsMode(admin) }
+                .getOrDefault(DevicePolicyManager.PRIVATE_DNS_MODE_UNKNOWN)
+        } else {
+            0
+        }
+        val dpmHost = if (isApi29 && dpm != null && admin != null) {
+            runCatching { dpm.getGlobalPrivateDnsHost(admin) }.getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val settingsMode = runCatching {
+            Settings.Global.getString(appContext.contentResolver, "private_dns_mode")
+        }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val settingsSpecifier = runCatching {
+            Settings.Global.getString(appContext.contentResolver, "private_dns_specifier")
+        }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+
+        return LivePrivateDnsState(
+            dpmMode = dpmMode,
+            dpmHost = dpmHost,
+            settingsMode = settingsMode,
+            settingsSpecifier = settingsSpecifier
         )
     }
 
@@ -702,8 +757,17 @@ object BrowserDnsPolicyManager {
             val owned = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
             val suspendTabOwned = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext) +
                 WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
+            val armedMap = CooldownManager.getAllArmedDurations(appContext)
+            val pendingMap = CooldownManager.getAllPendingCooldowns(appContext)
             val toRestore = owned.filter { pkg ->
-                !suspendTabOwned.contains(pkg) && isPackageInstalled(pm, pkg)
+                val appSuspendKey = CooldownManager.appSuspendLockKey(pkg)
+                val appFreezeKey = CooldownManager.appFreezeLockKey(pkg)
+                !suspendTabOwned.contains(pkg) &&
+                    !armedMap.containsKey(appSuspendKey) &&
+                    !armedMap.containsKey(appFreezeKey) &&
+                    !pendingMap.containsKey(appSuspendKey) &&
+                    !pendingMap.containsKey(appFreezeKey) &&
+                    isPackageInstalled(pm, pkg)
             }
             val failedToRestore = HashSet<String>()
 
@@ -1276,42 +1340,38 @@ object BrowserDnsPolicyManager {
         val hadPrevDnsRestriction = preStatus.privateDnsOwnRestricted
         val hadPrevVpnRestriction = preStatus.vpnOwnRestricted
 
-        // Step 1: Set Private DNS hostname FIRST before adding any user restrictions
+        // Step 1: Try DPM global Private DNS first; fall back to verified manual Settings Private DNS on probe error
+        var usedManualFallback = false
         val dnsSetResult = try {
             dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, validHost)
         } catch (e: Exception) {
             Log.e(TAG, "armDnsLock: setGlobalPrivateDnsModeSpecifiedHost($validHost) threw", e)
-            return BrowserDnsMutationResult(
-                success = false,
-                isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
-                errorMessage = "Failed to set Private DNS host ($validHost): ${e.localizedMessage ?: e.javaClass.simpleName}"
-            )
-        }
-
-        when (dnsSetResult) {
-            DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR -> Unit
-
-            DevicePolicyManager.PRIVATE_DNS_SET_ERROR_HOST_NOT_SERVING -> {
-                Log.w(
-                    TAG,
-                    "armDnsLock($validHost): PRIVATE_DNS_SET_ERROR_HOST_NOT_SERVING (code=$dnsSetResult)"
-                )
+            val manualLive = readLivePrivateDnsState(appContext, dpm, admin)
+            if (manualLive.matchesHost(validHost)) {
+                usedManualFallback = true
+                DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR
+            } else {
                 return BrowserDnsMutationResult(
                     success = false,
                     isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
-                    errorMessage = "Could not verify DNS-over-TLS host on port 853. Check internet connection or hostname and retry."
+                    errorMessage = "OS DoT probe failed on this network. Enter $validHost manually in Settings -> Connections -> More connection settings -> Private DNS, then tap arm again to lock & grey it out."
                 )
             }
+        }
 
-            else -> {
-                Log.e(
+        if (dnsSetResult != DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR) {
+            val manualLive = readLivePrivateDnsState(appContext, dpm, admin)
+            if (manualLive.matchesHost(validHost)) {
+                usedManualFallback = true
+            } else {
+                Log.w(
                     TAG,
-                    "armDnsLock($validHost): setGlobalPrivateDnsModeSpecifiedHost failed (code=$dnsSetResult)"
+                    "armDnsLock($validHost): setGlobalPrivateDnsModeSpecifiedHost failed (code=$dnsSetResult) and manual OS host does not match (liveHost=${manualLive.effectiveLiveHost})"
                 )
                 return BrowserDnsMutationResult(
                     success = false,
                     isArmed = getBrowserDnsStatus(appContext).isDnsLockArmed,
-                    errorMessage = "Private DNS setting failed (code=$dnsSetResult). No restrictions were applied."
+                    errorMessage = "OS DoT probe failed on this network. Enter $validHost manually in Settings -> Connections -> More connection settings -> Private DNS, then tap arm again to lock & grey it out."
                 )
             }
         }
@@ -1321,17 +1381,15 @@ object BrowserDnsPolicyManager {
             dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
             dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
 
-            val modeNow = dpm.getGlobalPrivateDnsMode(admin)
-            val hostNow = dpm.getGlobalPrivateDnsHost(admin)
+            val liveAfter = readLivePrivateDnsState(appContext, dpm, admin)
             val ownRestrictions = dpm.getUserRestrictions(admin)
             val dnsOwnOk = ownRestrictions.getBoolean(UserManager.DISALLOW_CONFIG_PRIVATE_DNS, false)
             val vpnOwnOk = ownRestrictions.getBoolean(UserManager.DISALLOW_CONFIG_VPN, false)
             val dnsEffectiveOk = um.hasUserRestriction(UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
             val vpnEffectiveOk = um.hasUserRestriction(UserManager.DISALLOW_CONFIG_VPN)
+            val hostVerified = liveAfter.matchesHost(validHost)
 
-            val allVerified = modeNow == DevicePolicyManager.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME &&
-                hostNow?.equals(validHost, ignoreCase = true) == true &&
-                dnsOwnOk && vpnOwnOk && dnsEffectiveOk && vpnEffectiveOk
+            val allVerified = hostVerified && dnsOwnOk && vpnOwnOk && dnsEffectiveOk && vpnEffectiveOk
 
             if (!allVerified) {
                 rollbackDnsLockOnFailure(
@@ -1339,10 +1397,11 @@ object BrowserDnsPolicyManager {
                     dpm = dpm,
                     admin = admin,
                     hadPrevDnsRestriction = hadPrevDnsRestriction,
-                    hadPrevVpnRestriction = hadPrevVpnRestriction
+                    hadPrevVpnRestriction = hadPrevVpnRestriction,
+                    resetToOpportunistic = !usedManualFallback
                 )
                 val msg = "Verification mismatch after arming Private DNS " +
-                    "(mode=$modeNow, host=$hostNow, dnsOwn=$dnsOwnOk, vpnOwn=$vpnOwnOk, " +
+                    "(mode=${liveAfter.effectiveMode}, host=${liveAfter.effectiveLiveHost}, dnsOwn=$dnsOwnOk, vpnOwn=$vpnOwnOk, " +
                     "dnsEff=$dnsEffectiveOk, vpnEff=$vpnEffectiveOk)"
                 Log.e(TAG, "armDnsLock($validHost): $msg")
                 return BrowserDnsMutationResult(
@@ -1354,7 +1413,11 @@ object BrowserDnsPolicyManager {
 
             WatchdogPreferences.setDnsProviderHostnameDirectBoot(appContext, validHost)
             WatchdogPreferences.setDnsLockEnabledDirectBoot(appContext, true)
-            Log.i(TAG, "armDnsLock($validHost): Private DNS + VPN lock active and verified")
+            if (usedManualFallback) {
+                Log.i(TAG, "Armed dns_lock via verified manual Private DNS fallback: $validHost")
+            } else {
+                Log.i(TAG, "armDnsLock($validHost): Private DNS + VPN lock active and verified")
+            }
             return BrowserDnsMutationResult(success = true, isArmed = true)
         } catch (e: Exception) {
             Log.e(TAG, "armDnsLock($validHost): restriction/verify step failed; rolling back", e)
@@ -1363,7 +1426,8 @@ object BrowserDnsPolicyManager {
                 dpm = dpm,
                 admin = admin,
                 hadPrevDnsRestriction = hadPrevDnsRestriction,
-                hadPrevVpnRestriction = hadPrevVpnRestriction
+                hadPrevVpnRestriction = hadPrevVpnRestriction,
+                resetToOpportunistic = !usedManualFallback
             )
             return BrowserDnsMutationResult(
                 success = false,
@@ -1378,7 +1442,8 @@ object BrowserDnsPolicyManager {
         dpm: DevicePolicyManager,
         admin: ComponentName,
         hadPrevDnsRestriction: Boolean,
-        hadPrevVpnRestriction: Boolean
+        hadPrevVpnRestriction: Boolean,
+        resetToOpportunistic: Boolean
     ) {
         if (!hadPrevDnsRestriction && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS) }
@@ -1386,7 +1451,7 @@ object BrowserDnsPolicyManager {
         if (!hadPrevVpnRestriction) {
             runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN) }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (resetToOpportunistic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { dpm.setGlobalPrivateDnsModeOpportunistic(admin) }
         }
         if (!hadPrevDnsRestriction && !hadPrevVpnRestriction) {
@@ -1419,6 +1484,7 @@ object BrowserDnsPolicyManager {
         val admin = AppSuspensionManager.getAdminComponent(appContext)
         val errors = ArrayList<String>()
 
+        // Always clear restrictions FIRST so Samsung Settings un-greys immediately
         runCatching {
             dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
         }.onFailure { err ->
@@ -1436,12 +1502,11 @@ object BrowserDnsPolicyManager {
         val resetCode = runCatching {
             dpm.setGlobalPrivateDnsModeOpportunistic(admin)
         }.getOrElse { err ->
-            Log.e(TAG, "disarmDnsLock: setGlobalPrivateDnsModeOpportunistic failed", err)
-            errors.add("Private DNS opportunistic reset: ${err.localizedMessage ?: err.javaClass.simpleName}")
+            Log.w(TAG, "disarmDnsLock: setGlobalPrivateDnsModeOpportunistic threw (non-blocking)", err)
             -1
         }
         if (resetCode != DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR && resetCode != -1) {
-            Log.w(TAG, "disarmDnsLock: setGlobalPrivateDnsModeOpportunistic returned code=$resetCode")
+            Log.w(TAG, "disarmDnsLock: setGlobalPrivateDnsModeOpportunistic returned code=$resetCode (non-blocking)")
         }
 
         val verified = getBrowserDnsStatus(appContext)

@@ -1,0 +1,1091 @@
+package com.focuslock.app
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+@Composable
+internal fun SuspendAppsTab(
+    isDeviceOwner: Boolean,
+    isInitialLoading: Boolean,
+    isRefreshing: Boolean,
+    showSystemApps: Boolean,
+    searchQuery: String,
+    showSuspendedOnly: Boolean,
+    packageName: String,
+    apps: List<InstalledAppItem>,
+    hiddenPackages: Set<String>,
+    busyPackages: Set<String>,
+    isBatchAppMutating: Boolean,
+    defaultAppLockDurationMs: Long,
+    preferredDurations: Map<String, Long>,
+    armedDurations: Map<String, Long>,
+    pendingCooldowns: Map<String, PendingCooldown>,
+    cooldownRemainingByKey: Map<String, Long>,
+    isBrowserLockArmed: Boolean,
+    managedSecondaryBrowserPackages: Set<String>,
+    onSearchQueryChange: (String) -> Unit,
+    onToggleShowSuspendedOnly: () -> Unit,
+    onToggleShowSystem: () -> Unit,
+    onApplyDefaultAppDuration: (Long) -> Unit,
+    onBatchLockOrRatchetApps: (Set<String>, Long, Boolean) -> Unit,
+    onStartCooldownForAllLocked: () -> Unit,
+    onSelectUnlockedAppDuration: (String, Long) -> Unit,
+    onRatchetAppDurationUp: (String, Long, Boolean) -> Unit,
+    onLockAppWithBrowserTimer: (InstalledAppItem, Long) -> Unit,
+    onToggleSuspend: (InstalledAppItem, Boolean) -> Unit,
+    onToggleFreeze: (InstalledAppItem, Boolean) -> Unit,
+    onConfirmAppCooldownUnlock: (InstalledAppItem, Boolean) -> Unit,
+    onCancelAppCooldown: (String, Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val dialerExpandedState = rememberSaveable { mutableStateOf(false) }
+    val dialerDurationMsState = rememberSaveable(defaultAppLockDurationMs) {
+        mutableLongStateOf(defaultAppLockDurationMs)
+    }
+    val batchSelectModeState = rememberSaveable { mutableStateOf(false) }
+    val batchActionSuspendState = rememberSaveable { mutableStateOf(true) }
+    val selectedPackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
+    val expandedRowDialersState = remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+
+    val suspendedCount = remember(apps) {
+        apps.count { it.isSuspended }
+    }
+
+    val filteredApps = remember(apps, searchQuery, showSuspendedOnly) {
+        val q = searchQuery.trim().lowercase()
+        apps.filter { app ->
+            val matchesFilter = !showSuspendedOnly || app.isSuspended || app.isHidden
+            val matchesQuery = q.isEmpty() ||
+                app.label.lowercase().contains(q) ||
+                app.packageName.lowercase().contains(q)
+            matchesFilter && matchesQuery
+        }
+    }
+
+    val availablePackageSet = remember(apps) {
+        apps.map { it.packageName }.toSet()
+    }
+    val effectiveSelectedPackages = remember(selectedPackagesState.value, availablePackageSet) {
+        selectedPackagesState.value.intersect(availablePackageSet)
+    }
+
+    val eligibleCooldownQueueCount = remember(
+        apps,
+        isBrowserLockArmed,
+        managedSecondaryBrowserPackages,
+        armedDurations,
+        pendingCooldowns
+    ) {
+        var count = 0
+        for (app in apps) {
+            val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+            val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
+            val browserManaged = isBrowserLockArmed &&
+                managedSecondaryBrowserPackages.contains(app.packageName)
+            val hasUserSuspend = app.isSuspended &&
+                (!browserManaged || armedDurations.containsKey(suspendKey))
+            if (hasUserSuspend && !pendingCooldowns.containsKey(suspendKey)) {
+                count++
+            }
+            if (app.isHidden && !pendingCooldowns.containsKey(freezeKey)) {
+                count++
+            }
+        }
+        count
+    }
+
+    val totalLockedCount = remember(
+        apps,
+        isBrowserLockArmed,
+        managedSecondaryBrowserPackages,
+        armedDurations
+    ) {
+        var count = 0
+        for (app in apps) {
+            val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+            val browserManaged = isBrowserLockArmed &&
+                managedSecondaryBrowserPackages.contains(app.packageName)
+            if ((app.isSuspended && (!browserManaged || armedDurations.containsKey(suspendKey))) ||
+                app.isHidden
+            ) {
+                count++
+            }
+        }
+        count
+    }
+
+    val controlsDisabled = isBatchAppMutating || busyPackages.isNotEmpty()
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (!isDeviceOwner) {
+            InfoBanner(
+                title = "Device Owner Required for App Suspension",
+                body = "Read-only preview. When ready to switch from OwnDroid:\nadb shell dpm set-device-owner $packageName/.DeviceOwnerReceiver",
+                accentColor = AccentAmber
+            )
+        }
+
+        UniversalAppDialerCard(
+            expanded = dialerExpandedState.value,
+            defaultAppLockDurationMs = defaultAppLockDurationMs,
+            dialerDurationMs = dialerDurationMsState.longValue,
+            batchSelectMode = batchSelectModeState.value,
+            batchActionSuspend = batchActionSuspendState.value,
+            selectedPackages = effectiveSelectedPackages,
+            apps = apps,
+            isDeviceOwner = isDeviceOwner,
+            isBusy = controlsDisabled,
+            isBrowserLockArmed = isBrowserLockArmed,
+            managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
+            armedDurations = armedDurations,
+            onToggleExpanded = { dialerExpandedState.value = !dialerExpandedState.value },
+            onSelectDialerDuration = { dialerDurationMsState.longValue = it },
+            onApplyDefaultTimer = { onApplyDefaultAppDuration(dialerDurationMsState.longValue) },
+            onToggleBatchSelectMode = {
+                val nextMode = !batchSelectModeState.value
+                batchSelectModeState.value = nextMode
+                if (!nextMode) {
+                    selectedPackagesState.value = emptySet()
+                }
+            },
+            onSetBatchActionSuspend = { batchActionSuspendState.value = it },
+            onSelectAllSuspended = {
+                batchSelectModeState.value = true
+                selectedPackagesState.value = apps
+                    .filter { it.isSuspended }
+                    .map { it.packageName }
+                    .toSet()
+            },
+            onSelectAllFrozen = {
+                batchSelectModeState.value = true
+                selectedPackagesState.value = apps
+                    .filter { it.isHidden }
+                    .map { it.packageName }
+                    .toSet()
+            },
+            onClearSelection = { selectedPackagesState.value = emptySet() },
+            onBatchLockOrRatchet = {
+                if (effectiveSelectedPackages.isNotEmpty()) {
+                    onBatchLockOrRatchetApps(
+                        effectiveSelectedPackages,
+                        dialerDurationMsState.longValue,
+                        batchActionSuspendState.value
+                    )
+                }
+            }
+        )
+
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchQueryChange,
+            placeholder = { Text("Search apps or package name...", fontSize = 13.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterPill(
+                label = if (showSystemApps) "SYSTEM APPS: ON" else "SYSTEM APPS: OFF",
+                active = showSystemApps,
+                enabled = !controlsDisabled,
+                modifier = Modifier.weight(1f),
+                onClick = onToggleShowSystem
+            )
+            FilterPill(
+                label = if (showSuspendedOnly) "FILTER: SUSPENDED" else "FILTER: ALL",
+                active = showSuspendedOnly,
+                enabled = true,
+                modifier = Modifier.weight(1f),
+                onClick = onToggleShowSuspendedOnly
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "SUSPENDED: $suspendedCount / ${apps.size}  |  Frozen: ${hiddenPackages.size}",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = if (hiddenPackages.isNotEmpty()) AccentAmber else TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (isRefreshing) {
+                Text(
+                    text = "REFRESHING...",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = AccentAmber,
+                    maxLines = 1
+                )
+            }
+        }
+
+        if (totalLockedCount > 0) {
+            OutlinedButton(
+                onClick = onStartCooldownForAllLocked,
+                enabled = isDeviceOwner && !controlsDisabled && eligibleCooldownQueueCount > 0,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = if (eligibleCooldownQueueCount > 0) {
+                        "Start Cooldown for All Locked Apps ($eligibleCooldownQueueCount)"
+                    } else {
+                        "Cooldown Already Running for All Locked Apps"
+                    },
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (isInitialLoading) {
+            Text(
+                text = if (showSystemApps) "Loading installed & system packages..." else "Loading installed apps...",
+                color = TextMuted,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(top = 12.dp)
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 12.dp)
+            ) {
+                items(
+                    items = filteredApps,
+                    key = { it.packageName },
+                    contentType = { "app_row" }
+                ) { app ->
+                    val isRowBusy = isBatchAppMutating || busyPackages.contains(app.packageName)
+                    val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+                    val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
+                    val isBrowserManaged = isBrowserLockArmed &&
+                        managedSecondaryBrowserPackages.contains(app.packageName)
+                    val isChromeBlocked = isBrowserLockArmed &&
+                        app.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE
+
+                    VaultAppControlRow(
+                        item = app,
+                        showSystemBadge = showSystemApps && app.isSystemApp,
+                        enabled = isDeviceOwner && !isRowBusy,
+                        batchSelectMode = batchSelectModeState.value,
+                        isBatchSelected = effectiveSelectedPackages.contains(app.packageName),
+                        isBrowserLockManaged = isBrowserManaged,
+                        isChromeBlockedByBrowserLock = isChromeBlocked,
+                        defaultAppDurationMs = defaultAppLockDurationMs,
+                        preferredSuspendMs = preferredDurations[suspendKey] ?: defaultAppLockDurationMs,
+                        preferredFreezeMs = preferredDurations[freezeKey] ?: defaultAppLockDurationMs,
+                        armedSuspendMs = armedDurations[suspendKey],
+                        armedFreezeMs = armedDurations[freezeKey],
+                        suspendPending = pendingCooldowns[suspendKey],
+                        freezePending = pendingCooldowns[freezeKey],
+                        suspendRemainingMs = cooldownRemainingByKey[suspendKey] ?: 0L,
+                        freezeRemainingMs = cooldownRemainingByKey[freezeKey] ?: 0L,
+                        expandedDialerTarget = expandedRowDialersState.value[app.packageName],
+                        onToggleBatchSelect = {
+                            val cur = selectedPackagesState.value
+                            selectedPackagesState.value = if (cur.contains(app.packageName)) {
+                                cur - app.packageName
+                            } else {
+                                cur + app.packageName
+                            }
+                        },
+                        onToggleDialerTarget = { target ->
+                            val cur = expandedRowDialersState.value
+                            expandedRowDialersState.value = if (cur[app.packageName] == target) {
+                                cur - app.packageName
+                            } else {
+                                cur + (app.packageName to target)
+                            }
+                        },
+                        onSelectUnlockedDuration = { durationMs ->
+                            onSelectUnlockedAppDuration(app.packageName, durationMs)
+                        },
+                        onRatchetUp = { durationMs, isFreeze ->
+                            onRatchetAppDurationUp(app.packageName, durationMs, isFreeze)
+                        },
+                        onLockBrowserWithAppTimer = { durationMs ->
+                            onLockAppWithBrowserTimer(app, durationMs)
+                        },
+                        onToggleSuspend = { shouldSuspend -> onToggleSuspend(app, shouldSuspend) },
+                        onToggleFreeze = { shouldHide -> onToggleFreeze(app, shouldHide) },
+                        onConfirmSuspendUnlock = { onConfirmAppCooldownUnlock(app, false) },
+                        onConfirmFreezeUnlock = { onConfirmAppCooldownUnlock(app, true) },
+                        onCancelSuspendCooldown = { onCancelAppCooldown(app.packageName, false) },
+                        onCancelFreezeCooldown = { onCancelAppCooldown(app.packageName, true) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UniversalAppDialerCard(
+    expanded: Boolean,
+    defaultAppLockDurationMs: Long,
+    dialerDurationMs: Long,
+    batchSelectMode: Boolean,
+    batchActionSuspend: Boolean,
+    selectedPackages: Set<String>,
+    apps: List<InstalledAppItem>,
+    isDeviceOwner: Boolean,
+    isBusy: Boolean,
+    isBrowserLockArmed: Boolean,
+    managedSecondaryBrowserPackages: Set<String>,
+    armedDurations: Map<String, Long>,
+    onToggleExpanded: () -> Unit,
+    onSelectDialerDuration: (Long) -> Unit,
+    onApplyDefaultTimer: () -> Unit,
+    onToggleBatchSelectMode: () -> Unit,
+    onSetBatchActionSuspend: (Boolean) -> Unit,
+    onSelectAllSuspended: () -> Unit,
+    onSelectAllFrozen: () -> Unit,
+    onClearSelection: () -> Unit,
+    onBatchLockOrRatchet: () -> Unit
+) {
+    val dialerLabel = CooldownManager.formatDurationShort(dialerDurationMs)
+    val defaultLabel = CooldownManager.formatDurationShort(defaultAppLockDurationMs)
+
+    val batchPlanCount = remember(
+        selectedPackages,
+        apps,
+        dialerDurationMs,
+        batchActionSuspend,
+        isBrowserLockArmed,
+        managedSecondaryBrowserPackages,
+        armedDurations
+    ) {
+        val appMap = apps.associateBy { it.packageName }
+        var actionable = 0
+        for (pkg in selectedPackages) {
+            val item = appMap[pkg] ?: continue
+            val suspendKey = CooldownManager.appSuspendLockKey(pkg)
+            val freezeKey = CooldownManager.appFreezeLockKey(pkg)
+            val isChromeBlocked = isBrowserLockArmed &&
+                pkg == BrowserDnsPolicyManager.CHROME_PACKAGE
+            val isBrowserManaged = isBrowserLockArmed &&
+                managedSecondaryBrowserPackages.contains(pkg)
+            var willAct = false
+
+            if (item.isSuspended) {
+                val existingSuspend = armedDurations[suspendKey]
+                if (existingSuspend != null && dialerDurationMs > existingSuspend) {
+                    willAct = true
+                } else if (isBrowserManaged && existingSuspend == null) {
+                    willAct = true
+                }
+            }
+            if (item.isHidden) {
+                val existingFreeze = armedDurations[freezeKey]
+                if (existingFreeze != null && dialerDurationMs > existingFreeze) {
+                    willAct = true
+                }
+            }
+            if (!item.isSuspended && !item.isHidden && !isChromeBlocked) {
+                if (batchActionSuspend) {
+                    willAct = true
+                } else if (!item.isProtectedFromFreeze && !item.isSystemApp) {
+                    willAct = true
+                }
+            }
+            if (willAct) actionable++
+        }
+        actionable
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RowShape)
+            .background(BgSurface),
+        verticalArrangement = Arrangement.spacedBy(0.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleExpanded)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "UNIVERSAL APP DIALER",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    LockSmallTag(
+                        text = "DEFAULT: $defaultLabel",
+                        textColor = AccentAmber,
+                        bgColor = BgSurfaceAlt
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Set default app timer or batch lock / ratchet selected apps upward.",
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+            Text(
+                text = if (expanded) "[HIDE]" else "[EXPAND]",
+                color = AccentAmber,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        if (expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurfaceAlt)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Dialer Duration",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = dialerLabel,
+                            color = AccentAmber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    CooldownPresetGrid(
+                        presets = CooldownManager.STANDARD_PRESETS,
+                        selectedDurationMs = dialerDurationMs,
+                        enabled = !isBusy,
+                        onSelectDuration = onSelectDialerDuration
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onApplyDefaultTimer,
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Apply as Default Timer ($dialerLabel)",
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterPill(
+                        label = if (batchSelectMode) "MULTI-SELECT: ON" else "MULTI-SELECT: OFF",
+                        active = batchSelectMode,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = onToggleBatchSelectMode
+                    )
+                    FilterPill(
+                        label = if (batchActionSuspend) "MODE: SUSPEND" else "MODE: FREEZE",
+                        active = true,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSetBatchActionSuspend(!batchActionSuspend) }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onSelectAllSuspended,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                    ) {
+                        Text("Select Suspended", fontSize = 10.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onSelectAllFrozen,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                    ) {
+                        Text("Select Frozen", fontSize = 10.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onClearSelection,
+                        enabled = !isBusy && selectedPackages.isNotEmpty(),
+                        modifier = Modifier.weight(0.6f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                    ) {
+                        Text("Clear", fontSize = 10.sp, maxLines = 1)
+                    }
+                }
+
+                if (batchSelectMode || selectedPackages.isNotEmpty()) {
+                    Text(
+                        text = "Selected: ${selectedPackages.size} · Ready to lock or extend upward to $dialerLabel: $batchPlanCount",
+                        color = TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Button(
+                        onClick = onBatchLockOrRatchet,
+                        enabled = isDeviceOwner && !isBusy && batchPlanCount > 0,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+                    ) {
+                        Text(
+                            text = if (batchPlanCount == 0) {
+                                "Select Unarmed or Shorter-Timer Apps"
+                            } else {
+                                "Batch Lock / Ratchet Up ($batchPlanCount) -> $dialerLabel"
+                            },
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultAppControlRow(
+    item: InstalledAppItem,
+    showSystemBadge: Boolean,
+    enabled: Boolean,
+    batchSelectMode: Boolean,
+    isBatchSelected: Boolean,
+    isBrowserLockManaged: Boolean,
+    isChromeBlockedByBrowserLock: Boolean,
+    defaultAppDurationMs: Long,
+    preferredSuspendMs: Long,
+    preferredFreezeMs: Long,
+    armedSuspendMs: Long?,
+    armedFreezeMs: Long?,
+    suspendPending: PendingCooldown?,
+    freezePending: PendingCooldown?,
+    suspendRemainingMs: Long,
+    freezeRemainingMs: Long,
+    expandedDialerTarget: String?,
+    onToggleBatchSelect: () -> Unit,
+    onToggleDialerTarget: (String) -> Unit,
+    onSelectUnlockedDuration: (Long) -> Unit,
+    onRatchetUp: (Long, Boolean) -> Unit,
+    onLockBrowserWithAppTimer: (Long) -> Unit,
+    onToggleSuspend: (Boolean) -> Unit,
+    onToggleFreeze: (Boolean) -> Unit,
+    onConfirmSuspendUnlock: () -> Unit,
+    onConfirmFreezeUnlock: () -> Unit,
+    onCancelSuspendCooldown: () -> Unit,
+    onCancelFreezeCooldown: () -> Unit
+) {
+    val hasIndependentSuspendSnapshot = armedSuspendMs != null
+    val isSuspendLocked = (item.isSuspended && (!isBrowserLockManaged || hasIndependentSuspendSnapshot)) ||
+        suspendPending != null
+    val isFreezeLocked = item.isHidden || freezePending != null
+
+    val effectiveSuspendMs = CooldownManager.resolveLockDurationMs(
+        CooldownManager.appSuspendLockKey(item.packageName),
+        suspendPending?.durationMs ?: armedSuspendMs ?: preferredSuspendMs
+    )
+    val effectiveFreezeMs = CooldownManager.resolveLockDurationMs(
+        CooldownManager.appFreezeLockKey(item.packageName),
+        freezePending?.durationMs ?: armedFreezeMs ?: preferredFreezeMs
+    )
+
+    val canTriggerFreeze = enabled &&
+        freezePending == null &&
+        (item.isHidden || (!item.isProtectedFromFreeze && !item.isSystemApp && !isChromeBlockedByBrowserLock))
+
+    val freezeLabel = when {
+        freezePending != null -> "Unlocking"
+        item.isHidden -> "Unfreeze"
+        isChromeBlockedByBrowserLock -> "Browser Lock"
+        item.isProtectedFromFreeze -> "Protected"
+        item.isSystemApp -> "System"
+        else -> "Freeze"
+    }
+
+    val suspendSwitchEnabled = enabled &&
+        suspendPending == null &&
+        !(item.isSuspended && isBrowserLockManaged) &&
+        !(!item.isSuspended && isChromeBlockedByBrowserLock)
+
+    val isHighlighted = item.isHidden || item.isSuspended || suspendPending != null || freezePending != null
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RowShape)
+            .background(if (isHighlighted) Color(0xFF26171C) else BgSurface)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            if (batchSelectMode) {
+                Checkbox(
+                    checked = isBatchSelected,
+                    onCheckedChange = { onToggleBatchSelect() },
+                    enabled = enabled
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = item.label,
+                        color = if (isHighlighted) AccentRed else TextPrimary,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (item.isHidden) {
+                        LockSmallTag(
+                            text = "FROZEN",
+                            textColor = AccentRed,
+                            bgColor = Color(0xFF3A1A20)
+                        )
+                    }
+                    if (showSystemBadge) {
+                        LockSmallTag(
+                            text = "SYS",
+                            textColor = AccentAmber,
+                            bgColor = Color(0xFF2B2418)
+                        )
+                    }
+                    if (item.isProtectedFromFreeze && !item.isHidden) {
+                        LockSmallTag(
+                            text = "Protected",
+                            textColor = TextSecondary,
+                            bgColor = BgSurfaceAlt
+                        )
+                    }
+                }
+                Text(
+                    text = item.packageName,
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            when {
+                                item.isHidden && freezePending == null -> Color(0xFF2E7D32)
+                                canTriggerFreeze -> Color(0xFF283044)
+                                else -> BgSurfaceAlt
+                            }
+                        )
+                        .clickable(enabled = canTriggerFreeze) {
+                            onToggleFreeze(!item.isHidden)
+                        }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = freezeLabel,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = when {
+                            item.isHidden && canTriggerFreeze -> TextPrimary
+                            canTriggerFreeze -> AccentAmber
+                            else -> TextMuted
+                        },
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+
+                Switch(
+                    checked = item.isSuspended,
+                    onCheckedChange = onToggleSuspend,
+                    enabled = suspendSwitchEnabled
+                )
+            }
+        }
+
+        if (isBrowserLockManaged) {
+            Text(
+                text = if (hasIndependentSuspendSnapshot) {
+                    "Locked by Chrome-Only Browser Lock (+ independent SUSPEND timer: ${CooldownManager.formatDurationShort(effectiveSuspendMs)})"
+                } else {
+                    "Locked by Chrome-Only Browser Lock"
+                },
+                color = AccentAmber,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+        } else if (isChromeBlockedByBrowserLock) {
+            Text(
+                text = "Approved browser under Chrome-Only Browser Lock",
+                color = AccentGreen,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        // Compact Timer Dialer Pill Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val suspendPillText = when {
+                suspendPending != null ->
+                    "Suspend: ${CooldownManager.formatRemainingTime(suspendRemainingMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
+                isSuspendLocked ->
+                    "Locked: ${CooldownManager.formatDurationShort(effectiveSuspendMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
+                isBrowserLockManaged ->
+                    "Add App Timer ${if (expandedDialerTarget == "browser_timer") "▴" else "▾"}"
+                else ->
+                    "Timer: ${CooldownManager.formatDurationShort(preferredSuspendMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
+            }
+            val suspendPillTarget = if (isBrowserLockManaged && !isSuspendLocked) "browser_timer" else "suspend"
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (isSuspendLocked) Color(0xFF332615) else BgSurfaceAlt)
+                    .clickable(enabled = enabled) {
+                        onToggleDialerTarget(suspendPillTarget)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = suspendPillText,
+                    color = if (isSuspendLocked) AccentAmber else AccentGreen,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1
+                )
+            }
+
+            if (isFreezeLocked) {
+                val freezePillText = if (freezePending != null) {
+                    "Freeze: ${CooldownManager.formatRemainingTime(freezeRemainingMs)} ${if (expandedDialerTarget == "freeze") "▴" else "▾"}"
+                } else {
+                    "Freeze: ${CooldownManager.formatDurationShort(effectiveFreezeMs)} ${if (expandedDialerTarget == "freeze") "▴" else "▾"}"
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xFF332615))
+                        .clickable(enabled = enabled) {
+                            onToggleDialerTarget("freeze")
+                        }
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = freezePillText,
+                        color = AccentAmber,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // Expandable inline 3x3 dialer grid (only rendered when tapped!)
+        when (expandedDialerTarget) {
+            "suspend" -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurfaceAlt)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isSuspendLocked) {
+                        Text(
+                            text = "Suspend Timer locked at ${CooldownManager.formatDurationShort(effectiveSuspendMs)} — tap longer slot to extend upward:",
+                            color = AccentAmber,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        CooldownPresetGrid(
+                            presets = CooldownManager.STANDARD_PRESETS,
+                            selectedDurationMs = effectiveSuspendMs,
+                            enabled = enabled,
+                            lockedFloorDurationMs = effectiveSuspendMs,
+                            onSelectDuration = { nextMs -> onRatchetUp(nextMs, false) }
+                        )
+                    } else {
+                        Text(
+                            text = "Select Suspend / Freeze timer for ${item.label}:",
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        CooldownPresetGrid(
+                            presets = CooldownManager.STANDARD_PRESETS,
+                            selectedDurationMs = preferredSuspendMs,
+                            enabled = enabled,
+                            onSelectDuration = onSelectUnlockedDuration
+                        )
+                    }
+                }
+            }
+
+            "freeze" -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurfaceAlt)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Freeze Timer locked at ${CooldownManager.formatDurationShort(effectiveFreezeMs)} — tap longer slot to extend upward:",
+                        color = AccentAmber,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    CooldownPresetGrid(
+                        presets = CooldownManager.STANDARD_PRESETS,
+                        selectedDurationMs = effectiveFreezeMs,
+                        enabled = enabled,
+                        lockedFloorDurationMs = effectiveFreezeMs,
+                        onSelectDuration = { nextMs -> onRatchetUp(nextMs, true) }
+                    )
+                }
+            }
+
+            "browser_timer" -> {
+                val selectedBrowserTimerMsState = remember(item.packageName, defaultAppDurationMs) {
+                    mutableLongStateOf(preferredSuspendMs)
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurfaceAlt)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Attach independent SUSPEND timer (persists even after Chrome-Only Browser Lock unlocks):",
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    CooldownPresetGrid(
+                        presets = CooldownManager.STANDARD_PRESETS,
+                        selectedDurationMs = selectedBrowserTimerMsState.longValue,
+                        enabled = enabled,
+                        onSelectDuration = { selectedBrowserTimerMsState.longValue = it }
+                    )
+                    Button(
+                        onClick = {
+                            onLockBrowserWithAppTimer(selectedBrowserTimerMsState.longValue)
+                            onToggleDialerTarget("browser_timer")
+                        },
+                        enabled = enabled,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF283044))
+                    ) {
+                        Text(
+                            text = "Lock App Timer (${CooldownManager.formatDurationShort(selectedBrowserTimerMsState.longValue)})",
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        if (suspendPending != null) {
+            AppInlineCooldownPanel(
+                labelPrefix = "UNSUSPEND",
+                remainingMs = suspendRemainingMs,
+                canConfirm = enabled && !isBrowserLockManaged,
+                canCancel = enabled,
+                blockedReason = if (isBrowserLockManaged) {
+                    "Blocked while Chrome-Only Browser Lock is armed"
+                } else {
+                    null
+                },
+                onConfirm = onConfirmSuspendUnlock,
+                onCancel = onCancelSuspendCooldown
+            )
+        }
+
+        if (freezePending != null) {
+            AppInlineCooldownPanel(
+                labelPrefix = "UNFREEZE",
+                remainingMs = freezeRemainingMs,
+                canConfirm = enabled,
+                canCancel = enabled,
+                blockedReason = null,
+                onConfirm = onConfirmFreezeUnlock,
+                onCancel = onCancelFreezeCooldown
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppInlineCooldownPanel(
+    labelPrefix: String,
+    remainingMs: Long,
+    canConfirm: Boolean,
+    canCancel: Boolean,
+    blockedReason: String?,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val isReady = remainingMs <= 0L
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF191115))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = if (isReady) {
+                "$labelPrefix READY (00:00)"
+            } else {
+                "$labelPrefix COOLDOWN: ${CooldownManager.formatRemainingTime(remainingMs)}"
+            },
+            color = if (isReady) AccentGreen else AccentAmber,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp
+        )
+        if (!blockedReason.isNullOrBlank()) {
+            Text(
+                text = blockedReason,
+                color = AccentRed,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = onConfirm,
+                enabled = canConfirm && isReady,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("Confirm Unlock Now", fontSize = 11.sp, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onCancel,
+                enabled = canCancel,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("Cancel (Keep Locked)", fontSize = 11.sp, maxLines = 1)
+            }
+        }
+    }
+}

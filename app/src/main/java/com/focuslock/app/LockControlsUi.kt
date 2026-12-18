@@ -1,5 +1,10 @@
 package com.focuslock.app
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,6 +68,16 @@ internal data class LockFeatureSpec(
 )
 
 @Immutable
+internal data class BatchHighImpactItem(
+    val lockKey: String,
+    val title: String,
+    val targetDurationMs: Long,
+    val isRatchetUp: Boolean,
+    val previousDurationMs: Long? = null,
+    val cancelsCooldown: Boolean = false
+)
+
+@Immutable
 internal sealed interface PendingArmConfirmation {
     data class SingleAdb(val resolvedDurationMs: Long) : PendingArmConfirmation
     data class SingleInstall(
@@ -69,20 +85,37 @@ internal sealed interface PendingArmConfirmation {
         val isAdbAlreadyArmed: Boolean
     ) : PendingArmConfirmation
 
+    data class SingleUnknownSources(
+        val resolvedDurationMs: Long,
+        val isAdbAlreadyArmed: Boolean
+    ) : PendingArmConfirmation
+
+    data class SingleAppsControl(
+        val resolvedDurationMs: Long
+    ) : PendingArmConfirmation
+
     data class SingleDns(
         val resolvedDurationMs: Long,
         val hostname: String
     ) : PendingArmConfirmation
 
+    data class SingleRatchetUp(
+        val lockKey: String,
+        val title: String,
+        val fromDurationMs: Long,
+        val toDurationMs: Long,
+        val cancelsActiveCooldown: Boolean
+    ) : PendingArmConfirmation
+
     data class BatchHighImpact(
         val selectedLockKeys: List<String>,
+        val armCount: Int,
+        val ratchetCount: Int,
         val batchDurationMs: Long,
-        val adbResolvedMs: Long?,
-        val installResolvedMs: Long?,
-        val dnsResolvedMs: Long?,
+        val highImpactItems: List<BatchHighImpactItem>,
         val dnsHostname: String?,
-        val isAdbAlreadyArmed: Boolean,
-        val isInstallAlreadyArmed: Boolean
+        val isAdbEffective: Boolean,
+        val isInstallEffective: Boolean
     ) : PendingArmConfirmation
 }
 
@@ -114,6 +147,13 @@ internal fun buildLockFeatureSpecs(
         !policyStatus.userControlSupported -> "N/A (< API 30)"
         policyStatus.isUserControlLockArmed -> "LOCKED"
         else -> "OPEN"
+    }
+    val installedSelectedCompanions = policyStatus.companionCandidates.filter { it.isSelected && it.isInstalled }
+    val companionPreviewText = if (installedSelectedCompanions.isEmpty()) {
+        "Select at least one companion app (e.g., Focus Launcher) first."
+    } else {
+        "Selected (${installedSelectedCompanions.size}): " +
+            installedSelectedCompanions.joinToString(", ") { it.label }
     }
     val addUserStatusLabel = if (policyStatus.addUserOwnRestricted || policyStatus.addUserRestricted) {
         "BLOCKED"
@@ -158,6 +198,22 @@ internal fun buildLockFeatureSpecs(
             } else {
                 null
             }
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "Block APK Sideloading",
+            shortLabel = "SIDELOAD LOCK",
+            description = "Blocks sideloading APKs from Chrome/My Files while keeping Google Play Store open. Warning: local FocusLock APK updates wait on this cooldown while ADB is locked.",
+            statusSummary = when {
+                !policyStatus.unknownSourcesSupported -> "Status: Requires Android 10+"
+                policyStatus.isUnknownSourcesLockArmed -> "Status: LOCKED"
+                else -> "Status: OPEN"
+            },
+            isArmed = policyStatus.isUnknownSourcesLockArmed,
+            isSupported = policyStatus.unknownSourcesSupported,
+            canArm = isDeviceOwner && policyStatus.unknownSourcesSupported,
+            canDisarm = isDeviceOwner && policyStatus.unknownSourcesSupported
         ),
         LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_UNINSTALL,
@@ -215,6 +271,33 @@ internal fun buildLockFeatureSpecs(
             isSupported = policyStatus.userControlSupported,
             canArm = isDeviceOwner && policyStatus.userControlSupported,
             canDisarm = isDeviceOwner && policyStatus.userControlSupported
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_COMPANION_SHIELD,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "Companion App Bundle Shield",
+            shortLabel = "COMPANION SHIELD",
+            description = "Protects companion apps (e.g., Focus Launcher) from force-stop, clear-data, and uninstall even when Global Uninstall Lock is OFF.",
+            livePreviewText = companionPreviewText,
+            statusSummary = if (policyStatus.isCompanionShieldLockArmed) {
+                "Status: LOCKED (${policyStatus.activeShieldedCompanionPackages.size} shielded)"
+            } else {
+                "Status: OPEN · ${installedSelectedCompanions.size} selected"
+            },
+            isArmed = policyStatus.isCompanionShieldLockArmed,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_APPS_CONTROL,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "Global App Control Lock",
+            shortLabel = "APPS CONTROL LOCK",
+            description = "System-wide Android restriction blocking Force Stop, Clear Data/Cache, Uninstall, and (where enforced by One UI 7) toggling \"Appear on top\" across ALL apps. Test with 30s first — malfunctioning apps cannot be force-stopped while active.",
+            statusSummary = "Status: ${if (policyStatus.isAppsControlLockArmed) "LOCKED" else "OPEN"}",
+            isArmed = policyStatus.isAppsControlLockArmed,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner
         ),
         LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_PROFILE,
@@ -379,7 +462,8 @@ internal fun GuardedLockCard(
     )
     val isTimerLocked = spec.isArmed || pendingCooldown != null
     val displayedDurationMs = if (isTimerLocked) effectiveArmedMs else resolvedPreferredMs
-    val chipsEnabled = !isTimerLocked && !isBusy && spec.isSupported
+    val chipsEnabled = !isBusy && spec.isSupported
+    val hasLongerSlot = presets.any { it.durationMs > effectiveArmedMs }
     val switchEnabled = !isBusy && pendingCooldown == null &&
         (if (spec.isArmed) spec.canDisarm else spec.canArm)
 
@@ -488,8 +572,8 @@ internal fun GuardedLockCard(
                         fontFamily = FontFamily.Monospace
                     )
                     Text(
-                        text = if (pendingCooldown != null) "COOLING DOWN" else "TIMER LOCKED",
-                        color = TextMuted,
+                        text = if (pendingCooldown != null) "COOLING DOWN" else "UPWARD ONLY",
+                        color = if (hasLongerSlot) AccentGreen else TextMuted,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
@@ -515,8 +599,18 @@ internal fun GuardedLockCard(
                 presets = presets,
                 selectedDurationMs = displayedDurationMs,
                 enabled = chipsEnabled,
+                lockedFloorDurationMs = if (isTimerLocked) effectiveArmedMs else null,
                 onSelectDuration = onSelectDuration
             )
+
+            if (isTimerLocked && hasLongerSlot) {
+                Text(
+                    text = "Tap a longer slot to extend immediately (upward only).",
+                    color = AccentGreen,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
 
             if (showMultiDayTimeTip) {
                 Text(
@@ -1062,21 +1156,193 @@ private fun ChromeRuleRow(
 }
 
 @Composable
+internal fun CompanionShieldConfigPanel(
+    candidates: List<CompanionAppCandidate>,
+    isShieldLocked: Boolean,
+    isBusy: Boolean,
+    onUpdateSelectedPackages: (Set<String>) -> Unit
+) {
+    val expandedState = rememberSaveable { mutableStateOf(false) }
+    val selectedSet = remember(candidates) {
+        candidates.filter { it.isSelected }.map { it.packageName }.toSet()
+    }
+    val installedSelectedCount = remember(candidates) {
+        candidates.count { it.isSelected && it.isInstalled }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isShieldLocked) Color(0xFF1D1318) else BgSurfaceAlt)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expandedState.value = !expandedState.value },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Protected Companions ($installedSelectedCount)",
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isShieldLocked) {
+                    LockSmallTag(
+                        text = "ONE-WAY",
+                        textColor = AccentAmber,
+                        bgColor = Color(0xFF2B2418)
+                    )
+                }
+            }
+            Text(
+                text = if (expandedState.value) "[HIDE]" else "[EXPAND]",
+                color = AccentAmber,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        if (installedSelectedCount == 0 && !isShieldLocked) {
+            Text(
+                text = "Select at least one companion app (e.g., Focus Launcher) first.",
+                color = AccentAmber,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        if (expandedState.value) {
+            if (isShieldLocked) {
+                Text(
+                    text = "One-way mode active: you can add new companion apps immediately, but removing already-protected apps waits for cooldown.",
+                    color = AccentAmber,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            if (candidates.isEmpty()) {
+                Text(
+                    text = "No eligible user companion apps found.",
+                    color = TextMuted,
+                    fontSize = 11.sp
+                )
+            } else {
+                for (candidate in candidates) {
+                    val lockedChecked = isShieldLocked && candidate.isSelected
+                    val canToggle = !isBusy && !lockedChecked && (candidate.isInstalled || candidate.isSelected)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (candidate.isSelected) Color(0xFF23293A) else BgSurface)
+                            .clickable(enabled = canToggle) {
+                                val next = if (candidate.isSelected) {
+                                    selectedSet - candidate.packageName
+                                } else {
+                                    selectedSet + candidate.packageName
+                                }
+                                onUpdateSelectedPackages(next)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = candidate.isSelected,
+                            onCheckedChange = if (canToggle) {
+                                { checked ->
+                                    val next = if (checked) {
+                                        selectedSet + candidate.packageName
+                                    } else {
+                                        selectedSet - candidate.packageName
+                                    }
+                                    onUpdateSelectedPackages(next)
+                                }
+                            } else {
+                                null
+                            },
+                            enabled = canToggle
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = candidate.label,
+                                    color = if (candidate.isSelected) TextPrimary else TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (candidate.isRecommendedCompanion) {
+                                    LockSmallTag(
+                                        text = "Recommended Companion",
+                                        textColor = AccentGreen,
+                                        bgColor = Color(0xFF1A2B22)
+                                    )
+                                }
+                                if (lockedChecked) {
+                                    LockSmallTag(
+                                        text = "LOCKED ON",
+                                        textColor = AccentAmber,
+                                        bgColor = Color(0xFF2B2418)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (candidate.isInstalled) candidate.packageName else "${candidate.packageName} (not installed)",
+                                color = TextMuted,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun PrivateDnsConfigPanel(
     dnsHostInput: String,
+    isCustomMode: Boolean,
     livePrivateDnsHost: String?,
     isDnsLocked: Boolean,
     isBusy: Boolean,
     onHostInputChange: (String) -> Unit,
-    onSelectPresetHost: (String) -> Unit
+    onSelectPresetHost: (String) -> Unit,
+    onSelectCustomMode: () -> Unit
 ) {
     val validation = remember(dnsHostInput) {
         BrowserDnsPolicyManager.validateDotHostname(dnsHostInput)
     }
     val normalizedCurrent = validation.normalizedHost
-    val isAdGuardPreset = normalizedCurrent == BrowserDnsPolicyManager.DNS_HOST_ADGUARD_FAMILY
-    val isCloudflarePreset = normalizedCurrent == BrowserDnsPolicyManager.DNS_HOST_CLOUDFLARE_FAMILY
-    val isCustomPreset = !isAdGuardPreset && !isCloudflarePreset
+    val isAdGuardPreset = !isCustomMode && normalizedCurrent == BrowserDnsPolicyManager.DNS_HOST_ADGUARD_FAMILY
+    val isCloudflarePreset = !isCustomMode && normalizedCurrent == BrowserDnsPolicyManager.DNS_HOST_CLOUDFLARE_FAMILY
+    val isCustomSelected = isCustomMode || (!isAdGuardPreset && !isCloudflarePreset)
     val editingEnabled = !isDnsLocked && !isBusy
 
     Column(
@@ -1112,31 +1378,41 @@ internal fun PrivateDnsConfigPanel(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             CooldownChip(
-                label = "AdGuard Family",
+                label = "AdGuard",
                 selected = isAdGuardPreset,
                 enabled = editingEnabled,
                 modifier = Modifier.weight(1f),
                 onClick = { onSelectPresetHost(BrowserDnsPolicyManager.DNS_HOST_ADGUARD_FAMILY) }
             )
             CooldownChip(
-                label = "Cloudflare Family",
+                label = "Cloudflare",
                 selected = isCloudflarePreset,
                 enabled = editingEnabled,
                 modifier = Modifier.weight(1f),
                 onClick = { onSelectPresetHost(BrowserDnsPolicyManager.DNS_HOST_CLOUDFLARE_FAMILY) }
             )
             CooldownChip(
-                label = "Custom Host",
-                selected = isCustomPreset,
+                label = "Custom",
+                selected = isCustomSelected,
                 enabled = editingEnabled,
                 modifier = Modifier.weight(1f),
-                onClick = {
-                    if (!isCustomPreset) {
-                        onHostInputChange("")
-                    }
-                }
+                onClick = onSelectCustomMode
             )
         }
+
+        val shownHostText = when {
+            isDnsLocked && !livePrivateDnsHost.isNullOrBlank() -> livePrivateDnsHost
+            dnsHostInput.isNotBlank() -> dnsHostInput.trim()
+            else -> "Enter custom TLS hostname below"
+        }
+        Text(
+            text = "Host: $shownHostText",
+            color = if (isDnsLocked) AccentAmber else TextSecondary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
 
         OutlinedTextField(
             value = if (isDnsLocked && !livePrivateDnsHost.isNullOrBlank()) livePrivateDnsHost else dnsHostInput,
@@ -1165,6 +1441,16 @@ internal fun PrivateDnsConfigPanel(
                     fontFamily = FontFamily.Monospace
                 )
             }
+            if (!livePrivateDnsHost.isNullOrBlank() &&
+                !livePrivateDnsHost.equals(validation.normalizedHost, ignoreCase = true)
+            ) {
+                Text(
+                    text = "Current OS Private DNS: $livePrivateDnsHost",
+                    color = TextMuted,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         } else {
             Text(
                 text = "Live OS Private DNS: ${livePrivateDnsHost ?: validation.normalizedHost}",
@@ -1181,15 +1467,11 @@ internal fun CooldownPresetGrid(
     presets: List<CooldownPreset>,
     selectedDurationMs: Long,
     enabled: Boolean,
+    lockedFloorDurationMs: Long? = null,
     onSelectDuration: (Long) -> Unit
 ) {
-    val rows = remember(presets) {
-        if (presets.size <= 5) {
-            listOf(presets)
-        } else {
-            presets.chunked(4)
-        }
-    }
+    // 9 standard presets -> crisp 3x3 grid; 6 high-security presets -> crisp 2x3 grid
+    val rows = remember(presets) { presets.chunked(3) }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1201,11 +1483,25 @@ internal fun CooldownPresetGrid(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 for (preset in rowPresets) {
-                    val isSelected = selectedDurationMs == preset.durationMs
+                    val isRatchetMode = lockedFloorDurationMs != null
+                    val isCurrentSnapshot = isRatchetMode && preset.durationMs == lockedFloorDurationMs
+                    val isUpwardSlot = isRatchetMode && preset.durationMs > lockedFloorDurationMs!!
+                    val isSelected = if (isRatchetMode) {
+                        isCurrentSnapshot
+                    } else {
+                        selectedDurationMs == preset.durationMs
+                    }
+                    val chipEnabled = if (isRatchetMode) {
+                        enabled && isUpwardSlot
+                    } else {
+                        enabled
+                    }
+                    val chipLabel = if (isUpwardSlot) "↑ ${preset.label}" else preset.label
                     CooldownChip(
-                        label = preset.label,
+                        label = chipLabel,
                         selected = isSelected,
-                        enabled = enabled,
+                        enabled = chipEnabled,
+                        isUpwardRatchet = isUpwardSlot,
                         modifier = Modifier.weight(1f),
                         onClick = { onSelectDuration(preset.durationMs) }
                     )
@@ -1220,16 +1516,19 @@ private fun CooldownChip(
     label: String,
     selected: Boolean,
     enabled: Boolean,
+    isUpwardRatchet: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val bgColor = when {
         selected && enabled -> Color(0xFF332615)
         selected && !enabled -> Color(0xFF2E2116)
+        isUpwardRatchet && enabled -> Color(0xFF1A2B22)
         else -> BgSurface
     }
     val textColor = when {
         selected -> AccentAmber
+        isUpwardRatchet && enabled -> AccentGreen
         enabled -> TextSecondary
         else -> TextMuted
     }
@@ -1249,7 +1548,8 @@ private fun CooldownChip(
             fontFamily = FontFamily.Monospace,
             color = textColor,
             maxLines = 1,
-            softWrap = false
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -1306,6 +1606,8 @@ internal fun BatchArmCard(
     specs: List<LockFeatureSpec>,
     armedDurations: Map<String, Long>,
     preferredDurations: Map<String, Long>,
+    pendingCooldowns: Map<String, PendingCooldown>,
+    hasInstalledSelectedCompanions: Boolean,
     expanded: Boolean,
     batchDurationMs: Long,
     selectedLockKeys: Set<String>,
@@ -1320,15 +1622,45 @@ internal fun BatchArmCard(
     onArmSelected: () -> Unit
 ) {
     val armedCount = specs.count { it.isArmed }
-    val eligibleUnarmedKeys = remember(specs) {
-        specs.filter { !it.isArmed && it.canArm }.map { it.lockKey }.toSet()
+    val eligibleKeys = remember(
+        specs,
+        armedDurations,
+        preferredDurations,
+        batchDurationMs,
+        hasInstalledSelectedCompanions
+    ) {
+        specs.filter { spec ->
+            if (!spec.isSupported) return@filter false
+            if (!spec.isArmed) {
+                spec.canArm && (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasInstalledSelectedCompanions)
+            } else {
+                val resolvedTargetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
+                val existingSnapMs = CooldownManager.resolveLockDurationMs(
+                    spec.lockKey,
+                    armedDurations[spec.lockKey]
+                        ?: preferredDurations[spec.lockKey]
+                        ?: CooldownManager.defaultDurationForLockKey(spec.lockKey)
+                )
+                resolvedTargetMs > existingSnapMs
+            }
+        }.map { it.lockKey }.toSet()
     }
-    val effectiveSelectedKeys = remember(selectedLockKeys, eligibleUnarmedKeys) {
-        selectedLockKeys.intersect(eligibleUnarmedKeys)
+    val effectiveSelectedKeys = remember(selectedLockKeys, eligibleKeys) {
+        selectedLockKeys.intersect(eligibleKeys)
+    }
+    val specByKey = remember(specs) { specs.associateBy { it.lockKey } }
+
+    val selectedArmKeys = remember(effectiveSelectedKeys, specByKey) {
+        effectiveSelectedKeys.filter { specByKey[it]?.isArmed == false }
+    }
+    val selectedRatchetKeys = remember(effectiveSelectedKeys, specByKey) {
+        effectiveSelectedKeys.filter { specByKey[it]?.isArmed == true }
     }
 
     val adbSelected = effectiveSelectedKeys.contains(CooldownManager.LOCK_KEY_ADB)
     val installSelected = effectiveSelectedKeys.contains(CooldownManager.LOCK_KEY_INSTALL)
+    val unknownSourcesSelected = effectiveSelectedKeys.contains(CooldownManager.LOCK_KEY_UNKNOWN_SOURCES)
+    val appsControlSelected = effectiveSelectedKeys.contains(CooldownManager.LOCK_KEY_APPS_CONTROL)
     val safeBootSelected = effectiveSelectedKeys.contains(CooldownManager.LOCK_KEY_SAFE_BOOT)
     val timeLockSelected = effectiveSelectedKeys.contains(CooldownManager.LOCK_KEY_TIME_TAMPER)
     val launcherSelected = effectiveSelectedKeys.contains(CooldownManager.LOCK_KEY_LAUNCHER)
@@ -1351,6 +1683,7 @@ internal fun BatchArmCard(
         !isTimeTamperLockArmed &&
         !timeLockSelected &&
         effectiveSelectedKeys.isNotEmpty()
+    val batchLabel = CooldownManager.formatDurationShort(batchDurationMs)
 
     Column(
         modifier = Modifier
@@ -1373,7 +1706,7 @@ internal fun BatchArmCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "BATCH ARM",
+                        text = "BATCH ARM & RATCHET UP",
                         color = TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
@@ -1387,7 +1720,7 @@ internal fun BatchArmCard(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Arm multiple unarmed protections at once with a shared timer.",
+                    text = "Arm unarmed protections or extend shorter armed locks upward together.",
                     color = TextSecondary,
                     fontSize = 11.sp
                 )
@@ -1428,7 +1761,7 @@ internal fun BatchArmCard(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = CooldownManager.formatDurationShort(batchDurationMs),
+                            text = batchLabel,
                             color = AccentAmber,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -1464,7 +1797,7 @@ internal fun BatchArmCard(
                 }
 
                 Text(
-                    text = "Select All Safe skips ADB, Install, Recents, Default Apps & Private DNS (manual opt-in).",
+                    text = "Select All Safe skips ADB, Install, Sideload, Apps Control, Recents, Default Apps & Private DNS (manual opt-in).",
                     color = TextMuted,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
@@ -1476,17 +1809,23 @@ internal fun BatchArmCard(
                 ) {
                     for (spec in specs) {
                         val isChecked = effectiveSelectedKeys.contains(spec.lockKey)
-                        val rowSelectable = !spec.isArmed && spec.canArm && !isBusy
                         val resolvedTargetMs = CooldownManager.resolveLockDurationMs(
                             spec.lockKey,
                             batchDurationMs
                         )
                         val existingSnapMs = CooldownManager.resolveLockDurationMs(
                             spec.lockKey,
-                            armedDurations[spec.lockKey]
+                            pendingCooldowns[spec.lockKey]?.durationMs
+                                ?: armedDurations[spec.lockKey]
                                 ?: preferredDurations[spec.lockKey]
                                 ?: CooldownManager.defaultDurationForLockKey(spec.lockKey)
                         )
+                        val isUpgradeEligible = spec.isArmed && spec.isSupported && resolvedTargetMs > existingSnapMs
+                        val missingCompanionSelection =
+                            spec.lockKey == CooldownManager.LOCK_KEY_COMPANION_SHIELD &&
+                                !spec.isArmed &&
+                                !hasInstalledSelectedCompanions
+                        val rowSelectable = eligibleKeys.contains(spec.lockKey) && !isBusy
 
                         Row(
                             modifier = Modifier
@@ -1494,8 +1833,9 @@ internal fun BatchArmCard(
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(
                                     when {
-                                        spec.isArmed -> Color(0xFF1F161A)
+                                        isChecked && isUpgradeEligible -> Color(0xFF1A2B22)
                                         isChecked -> Color(0xFF23293A)
+                                        spec.isArmed -> Color(0xFF1F161A)
                                         else -> BgSurfaceAlt
                                     }
                                 )
@@ -1513,7 +1853,7 @@ internal fun BatchArmCard(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Checkbox(
-                                    checked = spec.isArmed || isChecked,
+                                    checked = if (spec.isArmed && !isUpgradeEligible) true else isChecked,
                                     onCheckedChange = if (rowSelectable) {
                                         { onToggleBatchKey(spec.lockKey) }
                                     } else {
@@ -1528,14 +1868,14 @@ internal fun BatchArmCard(
                                     ) {
                                         Text(
                                             text = spec.title,
-                                            color = if (spec.isArmed) TextMuted else TextPrimary,
+                                            color = if (spec.isArmed && !isUpgradeEligible) TextMuted else TextPrimary,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
-                                        if (spec.excludedFromSafeBatch && !spec.isArmed) {
+                                        if (spec.excludedFromSafeBatch && rowSelectable) {
                                             LockSmallTag(
                                                 text = "MANUAL",
                                                 textColor = AccentRed,
@@ -1547,10 +1887,20 @@ internal fun BatchArmCard(
                             }
 
                             when {
-                                spec.isArmed -> {
+                                !spec.isSupported -> {
                                     Text(
-                                        text = "ACTIVE (${CooldownManager.formatDurationShort(existingSnapMs)})",
-                                        color = AccentGreen,
+                                        text = "UNSUPPORTED",
+                                        color = TextMuted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+
+                                isUpgradeEligible -> {
+                                    Text(
+                                        text = "UPGRADE ${CooldownManager.formatDurationShort(existingSnapMs)} -> ${CooldownManager.formatDurationShort(resolvedTargetMs)}",
+                                        color = if (isChecked) AccentGreen else AccentAmber,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         fontFamily = FontFamily.Monospace,
@@ -1559,9 +1909,21 @@ internal fun BatchArmCard(
                                     )
                                 }
 
-                                !spec.isSupported -> {
+                                spec.isArmed -> {
                                     Text(
-                                        text = "UNSUPPORTED",
+                                        text = "Already >= ${CooldownManager.formatDurationShort(resolvedTargetMs)} (${CooldownManager.formatDurationShort(existingSnapMs)})",
+                                        color = TextMuted,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+
+                                missingCompanionSelection -> {
+                                    Text(
+                                        text = "SELECT APP",
                                         color = TextMuted,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
@@ -1599,7 +1961,7 @@ internal fun BatchArmCard(
 
                 if (highSecurityClamped) {
                     BatchNoticeBox(
-                        text = "12h minimum enforced: Safe Mode / ADB will arm at 12h instead of ${CooldownManager.formatDurationShort(batchDurationMs)}.",
+                        text = "12h minimum enforced: Safe Mode / ADB will use 12h instead of $batchLabel.",
                         accentColor = AccentAmber,
                         bgColor = Color(0xFF2B2418)
                     )
@@ -1613,9 +1975,25 @@ internal fun BatchArmCard(
                     )
                 }
 
+                if (appsControlSelected) {
+                    BatchNoticeBox(
+                        text = "Global App Control Lock selected: blocks Force Stop, Clear Data/Cache, Uninstall, and (on One UI 7) Appear on top across ALL apps.",
+                        accentColor = AccentRed,
+                        bgColor = Color(0xFF3A1A20)
+                    )
+                }
+
+                if (unknownSourcesSelected) {
+                    BatchNoticeBox(
+                        text = "Block APK Sideloading selected: local FocusLock APK updates wait on this cooldown while ADB is locked.",
+                        accentColor = AccentAmber,
+                        bgColor = Color(0xFF2B2418)
+                    )
+                }
+
                 if (dnsHighSelected) {
                     BatchNoticeBox(
-                        text = "Private DNS & VPN Lock (${CooldownManager.formatDurationShort(batchDurationMs)}) uses DoT port 853 and blocks VPNs (confirmation required).",
+                        text = "Private DNS & VPN Lock ($batchLabel) uses DoT port 853 and blocks VPNs (confirmation required).",
                         accentColor = AccentAmber,
                         bgColor = Color(0xFF2B2418)
                     )
@@ -1639,7 +2017,7 @@ internal fun BatchArmCard(
                     )
                 } else if (installSelected && batchDurationMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS) {
                     BatchNoticeBox(
-                        text = "Global Install Lock (${CooldownManager.formatDurationShort(batchDurationMs)}) selected: local APK updates for FocusLock will wait on this full cooldown.",
+                        text = "Global Install Lock ($batchLabel) selected: local APK updates for FocusLock will wait on this full cooldown.",
                         accentColor = AccentAmber,
                         bgColor = Color(0xFF2B2418)
                     )
@@ -1654,7 +2032,9 @@ internal fun BatchArmCard(
                 }
 
                 val requiresWarningColor = adbSelected ||
+                    appsControlSelected ||
                     dnsHighSelected ||
+                    (unknownSourcesSelected && batchDurationMs >= CooldownManager.UNKNOWN_SOURCES_CONFIRM_MIN_DURATION_MS) ||
                     (installSelected && batchDurationMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS)
                 Button(
                     onClick = onArmSelected,
@@ -1664,13 +2044,16 @@ internal fun BatchArmCard(
                         containerColor = if (requiresWarningColor) AccentRed else Color(0xFF2E7D32)
                     )
                 ) {
-                    Text(
-                        text = if (effectiveSelectedKeys.isEmpty()) {
-                            "Select Unarmed Protections to Arm"
-                        } else {
-                            "Arm Selected (${effectiveSelectedKeys.size})"
-                        }
-                    )
+                    val buttonText = when {
+                        selectedArmKeys.isNotEmpty() && selectedRatchetKeys.isNotEmpty() ->
+                            "Arm (${selectedArmKeys.size}) & Ratchet Up (${selectedRatchetKeys.size}) -> $batchLabel"
+                        selectedRatchetKeys.isNotEmpty() ->
+                            "Ratchet Up Selected (${selectedRatchetKeys.size}) -> $batchLabel"
+                        selectedArmKeys.isNotEmpty() ->
+                            "Arm Selected (${selectedArmKeys.size}) -> $batchLabel"
+                        else -> "Select Protections to Arm or Ratchet Up"
+                    }
+                    Text(text = buttonText, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -1754,6 +2137,27 @@ internal fun HighImpactLockConfirmDialog(
             confirmButtonText = "Lock Installs ($label)"
         }
 
+        is PendingArmConfirmation.SingleUnknownSources -> {
+            val label = CooldownManager.formatDurationShort(confirmation.resolvedDurationMs)
+            titleText = "Block APK Sideloading ($label)?"
+            val adbNote = if (confirmation.isAdbAlreadyArmed) {
+                "\n\nWARNING: ADB Debugging Lock is already active — local FocusLock APK updates will wait on this $label cooldown."
+            } else {
+                ""
+            }
+            bodyText = "Sideloading APKs from Chrome/My Files is blocked immediately while Google Play Store remains open.\n\n" +
+                "Local FocusLock APK updates wait on this cooldown while ADB is locked.$adbNote"
+            confirmButtonText = "Block Sideloading ($label)"
+        }
+
+        is PendingArmConfirmation.SingleAppsControl -> {
+            val label = CooldownManager.formatDurationShort(confirmation.resolvedDurationMs)
+            titleText = "Arm Global App Control Lock ($label)?"
+            bodyText = "System-wide Android restriction (DISALLOW_APPS_CONTROL) blocking Force Stop, Clear Data/Cache, Uninstall, and (where enforced by One UI 7) toggling \"Appear on top\" across ALL apps.\n\n" +
+                "Test with 30s first — malfunctioning apps cannot be force-stopped while active."
+            confirmButtonText = "Lock App Control ($label)"
+        }
+
         is PendingArmConfirmation.SingleDns -> {
             val label = CooldownManager.formatDurationShort(confirmation.resolvedDurationMs)
             titleText = "Lock Private DNS & VPN ($label)?"
@@ -1763,75 +2167,60 @@ internal fun HighImpactLockConfirmDialog(
             confirmButtonText = "Lock Private DNS ($label)"
         }
 
+        is PendingArmConfirmation.SingleRatchetUp -> {
+            val fromLabel = CooldownManager.formatDurationShort(confirmation.fromDurationMs)
+            val toLabel = CooldownManager.formatDurationShort(confirmation.toDurationMs)
+            titleText = "Extend ${confirmation.title} from $fromLabel to $toLabel?"
+            val cooldownNote = if (confirmation.cancelsActiveCooldown) {
+                "\n\nThis also cancels your active unlock countdown."
+            } else {
+                ""
+            }
+            bodyText = "Your snapshotted lock duration will increase immediately from $fromLabel to $toLabel (upward only).$cooldownNote"
+            confirmButtonText = "Extend to $toLabel"
+        }
+
         is PendingArmConfirmation.BatchHighImpact -> {
-            val items = ArrayList<String>(3)
-            confirmation.adbResolvedMs?.let { ms ->
-                items.add("• Lock ADB (${CooldownManager.formatDurationShort(ms)}) — cuts off USB & Wireless ADB immediately")
+            val lines = ArrayList<String>(confirmation.highImpactItems.size)
+            for (item in confirmation.highImpactItems) {
+                val targetLabel = CooldownManager.formatDurationShort(item.targetDurationMs)
+                if (item.isRatchetUp) {
+                    val prevLabel = CooldownManager.formatDurationShort(item.previousDurationMs ?: 0L)
+                    val cancelNote = if (item.cancelsCooldown) " (cancels active countdown)" else ""
+                    lines.add("• Extend ${item.title}: $prevLabel -> $targetLabel$cancelNote")
+                } else {
+                    val extra = if (item.lockKey == CooldownManager.LOCK_KEY_DNS && !confirmation.dnsHostname.isNullOrBlank()) {
+                        " (${confirmation.dnsHostname})"
+                    } else {
+                        ""
+                    }
+                    lines.add("• Arm ${item.title}$extra ($targetLabel)")
+                }
             }
-            confirmation.installResolvedMs?.let { ms ->
-                items.add("• Lock Installs (${CooldownManager.formatDurationShort(ms)}) — blocks Play Store & local FocusLock APK updates")
-            }
-            confirmation.dnsResolvedMs?.let { ms ->
-                val dnsLabel = CooldownManager.formatDurationShort(ms)
-                val hostSuffix = confirmation.dnsHostname?.let { " ($it)" } ?: ""
-                items.add(
-                    "• Private DNS & VPN$hostSuffix ($dnsLabel) — Private DNS uses DNS-over-TLS (port 853) and disables VPNs for $dnsLabel; captive-portal/port-853-blocked Wi-Fi may lose internet until you switch to mobile data or the cooldown expires"
-                )
-            }
-            val combinedBoth = (confirmation.adbResolvedMs != null || confirmation.isAdbAlreadyArmed) &&
-                (confirmation.installResolvedMs != null || confirmation.isInstallAlreadyArmed)
-            val combinedWarning = if (combinedBoth) {
+            val combinedWarning = if (confirmation.isAdbEffective && confirmation.isInstallEffective) {
                 "\n\nCRITICAL: Both ADB Debugging and Global Installs will be locked simultaneously, blocking all APK update paths until a cooldown finishes."
             } else {
                 ""
             }
+            val totalOps = confirmation.selectedLockKeys.size
             titleText = when {
-                confirmation.adbResolvedMs != null &&
-                    confirmation.installResolvedMs == null &&
-                    confirmation.dnsResolvedMs == null &&
-                    confirmation.selectedLockKeys.size == 1 -> {
-                    val label = CooldownManager.formatDurationShort(confirmation.adbResolvedMs)
-                    "Lock ADB ($label)?"
-                }
-
-                confirmation.installResolvedMs != null &&
-                    confirmation.adbResolvedMs == null &&
-                    confirmation.dnsResolvedMs == null &&
-                    confirmation.selectedLockKeys.size == 1 -> {
-                    val label = CooldownManager.formatDurationShort(confirmation.installResolvedMs)
-                    "Lock Installs ($label)?"
-                }
-
-                confirmation.dnsResolvedMs != null &&
-                    confirmation.adbResolvedMs == null &&
-                    confirmation.installResolvedMs == null &&
-                    confirmation.selectedLockKeys.size == 1 -> {
-                    val label = CooldownManager.formatDurationShort(confirmation.dnsResolvedMs)
-                    "Lock Private DNS ($label)?"
-                }
-
-                else -> "Confirm Batch Arm (${confirmation.selectedLockKeys.size} locks)?"
+                confirmation.ratchetCount > 0 && confirmation.armCount > 0 ->
+                    "Confirm Batch Arm (${confirmation.armCount}) & Ratchet (${confirmation.ratchetCount})?"
+                confirmation.ratchetCount > 0 ->
+                    "Confirm Batch Ratchet Up ($totalOps locks)?"
+                else ->
+                    "Confirm Batch Arm ($totalOps locks)?"
             }
-            bodyText = "This batch includes high-impact restrictions:\n\n" +
-                items.joinToString("\n") +
+            bodyText = "This batch includes high-impact protections:\n\n" +
+                lines.joinToString("\n") +
                 "\n\nUnlocking requires waiting out each lock's full snapshotted cooldown.$combinedWarning"
             confirmButtonText = when {
-                confirmation.adbResolvedMs != null &&
-                    confirmation.installResolvedMs == null &&
-                    confirmation.dnsResolvedMs == null &&
-                    confirmation.selectedLockKeys.size == 1 ->
-                    "Lock ADB (${CooldownManager.formatDurationShort(confirmation.adbResolvedMs)})"
-                confirmation.installResolvedMs != null &&
-                    confirmation.adbResolvedMs == null &&
-                    confirmation.dnsResolvedMs == null &&
-                    confirmation.selectedLockKeys.size == 1 ->
-                    "Lock Installs (${CooldownManager.formatDurationShort(confirmation.installResolvedMs)})"
-                confirmation.dnsResolvedMs != null &&
-                    confirmation.adbResolvedMs == null &&
-                    confirmation.installResolvedMs == null &&
-                    confirmation.selectedLockKeys.size == 1 ->
-                    "Lock Private DNS (${CooldownManager.formatDurationShort(confirmation.dnsResolvedMs)})"
-                else -> "Arm Selected (${confirmation.selectedLockKeys.size})"
+                confirmation.ratchetCount > 0 && confirmation.armCount > 0 ->
+                    "Arm & Extend ($totalOps)"
+                confirmation.ratchetCount > 0 ->
+                    "Extend Selected ($totalOps)"
+                else ->
+                    "Arm Selected ($totalOps)"
             }
         }
     }
@@ -1881,6 +2270,7 @@ internal fun HighImpactLockConfirmDialog(
 @Composable
 internal fun PolicyStatusOverviewCard(
     policyStatus: SystemPolicyStatus,
+    recoveryStatus: RecoveryStatus,
     bootShieldEnabled: Boolean,
     hideBootShieldExitButton: Boolean
 ) {
@@ -1888,6 +2278,11 @@ internal fun PolicyStatusOverviewCard(
     val userControlLabel = when {
         !policyStatus.userControlSupported -> "N/A (< API 30)"
         policyStatus.isUserControlLockArmed -> "LOCKED"
+        else -> "OPEN"
+    }
+    val unknownSourcesLabel = when {
+        !policyStatus.unknownSourcesSupported -> "N/A (< API 29)"
+        policyStatus.isUnknownSourcesLockArmed -> "LOCKED"
         else -> "OPEN"
     }
     val defaultAppsLabel = when {
@@ -1921,6 +2316,11 @@ internal fun PolicyStatusOverviewCard(
             valueColor = if (policyStatus.isInstallLockArmed) AccentRed else TextMuted
         )
         OverviewStatusLine(
+            label = "Block APK Sideloading",
+            value = unknownSourcesLabel,
+            valueColor = if (policyStatus.isUnknownSourcesLockArmed) AccentRed else TextMuted
+        )
+        OverviewStatusLine(
             label = "Global Uninstall Lock",
             value = if (policyStatus.isUninstallLockArmed) "LOCKED" else "OPEN",
             valueColor = if (policyStatus.isUninstallLockArmed) AccentRed else TextMuted
@@ -1949,6 +2349,20 @@ internal fun PolicyStatusOverviewCard(
             label = "Force-Stop Lock",
             value = userControlLabel,
             valueColor = if (policyStatus.isUserControlLockArmed) AccentRed else TextMuted
+        )
+        OverviewStatusLine(
+            label = "Companion Bundle Shield",
+            value = if (policyStatus.isCompanionShieldLockArmed) {
+                "LOCKED (${policyStatus.activeShieldedCompanionPackages.size})"
+            } else {
+                "OPEN"
+            },
+            valueColor = if (policyStatus.isCompanionShieldLockArmed) AccentRed else TextMuted
+        )
+        OverviewStatusLine(
+            label = "Global App Control Lock",
+            value = if (policyStatus.isAppsControlLockArmed) "LOCKED" else "OPEN",
+            valueColor = if (policyStatus.isAppsControlLockArmed) AccentRed else TextMuted
         )
         OverviewStatusLine(
             label = "Safe Mode Lock",
@@ -2013,6 +2427,11 @@ internal fun PolicyStatusOverviewCard(
             },
             valueColor = if (policyStatus.isDnsLockArmed) AccentRed else TextMuted
         )
+        OverviewStatusLine(
+            label = "Offline Emergency Recovery",
+            value = if (recoveryStatus.isEnabled) "CONFIGURED" else "NOT SET",
+            valueColor = if (recoveryStatus.isEnabled) AccentGreen else TextMuted
+        )
     }
 }
 
@@ -2041,4 +2460,586 @@ private fun OverviewStatusLine(
             fontFamily = FontFamily.Monospace
         )
     }
+}
+
+@Composable
+internal fun EmergencyRecoveryVaultCard(
+    recoveryStatus: RecoveryStatus,
+    preferredGuardMs: Long,
+    armedGuardMs: Long?,
+    guardPendingCooldown: PendingCooldown?,
+    guardCooldownRemainingMs: Long,
+    isBusy: Boolean,
+    onSelectGuardDuration: (Long) -> Unit,
+    onOpenGenerateSetup: () -> Unit,
+    onOpenEmergencyUnlock: () -> Unit,
+    onOpenVerifyCurrentForDisable: () -> Unit,
+    onOpenVerifyCurrentForRotate: () -> Unit,
+    onStartGuardCooldown: () -> Unit,
+    onCancelGuardCooldown: () -> Unit,
+    onConfirmCooldownDisable: () -> Unit,
+    onConfirmCooldownRotate: () -> Unit
+) {
+    val presets = remember { CooldownManager.presetsForLockKey(CooldownManager.LOCK_KEY_RECOVERY_KEY) }
+    val resolvedPreferred = CooldownManager.resolveLockDurationMs(
+        CooldownManager.LOCK_KEY_RECOVERY_KEY,
+        preferredGuardMs
+    )
+    val effectiveGuardMs = CooldownManager.resolveLockDurationMs(
+        CooldownManager.LOCK_KEY_RECOVERY_KEY,
+        guardPendingCooldown?.durationMs ?: armedGuardMs ?: resolvedPreferred
+    )
+    val isGuardLocked = recoveryStatus.isEnabled || guardPendingCooldown != null
+    val hasLongerSlot = presets.any { it.durationMs > effectiveGuardMs }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RowShape)
+            .background(if (recoveryStatus.isEnabled) Color(0xFF17221E) else BgSurface)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Offline Emergency Recovery Vault",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp
+                    )
+                    LockSmallTag(
+                        text = if (recoveryStatus.isEnabled) "ARMED" else "OPT-IN",
+                        textColor = if (recoveryStatus.isEnabled) AccentGreen else TextSecondary,
+                        bgColor = if (recoveryStatus.isEnabled) Color(0xFF1A2B22) else BgSurfaceAlt
+                    )
+                }
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "100% offline salted PBKDF2-HMAC-SHA256 recovery key stored without saving the code. Allows trusted emergency release of locks.",
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        if (recoveryStatus.isLockedOut) {
+            BatchNoticeBox(
+                text = "BRUTE-FORCE LOCKOUT ACTIVE: ${CooldownManager.formatRemainingTime(recoveryStatus.lockoutRemainingMs)} remaining before next recovery attempt.",
+                accentColor = AccentRed,
+                bgColor = Color(0xFF3A1A20)
+            )
+        } else if (recoveryStatus.isEnabled && recoveryStatus.failedAttempts > 0) {
+            Text(
+                text = "${recoveryStatus.attemptsRemainingBeforeLockout} failed attempt(s) remaining before 15m lockout.",
+                color = AccentAmber,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(BgSurfaceAlt)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isGuardLocked) {
+                        "Key Guard Locked (${CooldownManager.formatDurationShort(effectiveGuardMs)})"
+                    } else {
+                        "Key Removal / Rotation Guard"
+                    },
+                    color = if (isGuardLocked) AccentAmber else TextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = "MIN 12H",
+                    color = AccentAmber,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            CooldownPresetGrid(
+                presets = presets,
+                selectedDurationMs = if (isGuardLocked) effectiveGuardMs else resolvedPreferred,
+                enabled = !isBusy,
+                lockedFloorDurationMs = if (isGuardLocked) effectiveGuardMs else null,
+                onSelectDuration = onSelectGuardDuration
+            )
+            if (isGuardLocked && hasLongerSlot) {
+                Text(
+                    text = "Tap a longer slot to extend recovery-key guard immediately (upward only).",
+                    color = AccentGreen,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+
+        if (!recoveryStatus.isEnabled) {
+            Button(
+                onClick = onOpenGenerateSetup,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+            ) {
+                Text("Generate Emergency Recovery Key")
+            }
+        } else {
+            Button(
+                onClick = onOpenEmergencyUnlock,
+                enabled = !isBusy && !recoveryStatus.isLockedOut,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+            ) {
+                Text(
+                    if (recoveryStatus.isLockedOut) {
+                        "Emergency Unlock Locked (${CooldownManager.formatRemainingTime(recoveryStatus.lockoutRemainingMs)})"
+                    } else {
+                        "Use Emergency Recovery Code"
+                    }
+                )
+            }
+
+            Text(
+                text = "ANTI-TAMPER KEY MANAGEMENT",
+                color = TextMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenVerifyCurrentForRotate,
+                    enabled = !isBusy && !recoveryStatus.isLockedOut,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Rotate (With Key)", fontSize = 11.sp, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onOpenVerifyCurrentForDisable,
+                    enabled = !isBusy && !recoveryStatus.isLockedOut,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Disable (With Key)", fontSize = 11.sp, maxLines = 1)
+                }
+            }
+
+            if (guardPendingCooldown == null) {
+                OutlinedButton(
+                    onClick = onStartGuardCooldown,
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Lost Key? Start ${CooldownManager.formatDurationShort(effectiveGuardMs)} Disable/Rotate Cooldown",
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                val isReady = guardCooldownRemainingMs <= 0L
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF191115))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (isReady) {
+                            "RECOVERY KEY COOLDOWN READY (00:00)"
+                        } else {
+                            "RECOVERY KEY COOLDOWN: ${CooldownManager.formatRemainingTime(guardCooldownRemainingMs)}"
+                        },
+                        color = if (isReady) AccentGreen else AccentAmber,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onConfirmCooldownRotate,
+                            enabled = !isBusy && isReady,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF283044))
+                        ) {
+                            Text("Rotate Key", fontSize = 11.sp, maxLines = 1)
+                        }
+                        Button(
+                            onClick = onConfirmCooldownDisable,
+                            enabled = !isBusy && isReady,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+                        ) {
+                            Text("Disable Key", fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onCancelGuardCooldown,
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Cancel Cooldown (Keep Key)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RecoveryKeySetupDialog(
+    formattedKey: String,
+    isRotation: Boolean,
+    guardDurationMs: Long,
+    isBusy: Boolean,
+    onDismiss: () -> Unit,
+    onConfirmActivated: () -> Unit
+) {
+    val context = LocalContext.current
+    val copiedState = remember { mutableStateOf(false) }
+    val guardLabel = CooldownManager.formatDurationShort(guardDurationMs)
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isBusy) onDismiss()
+        },
+        containerColor = BgSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Text(
+                text = if (isRotation) "Rotate Emergency Recovery Key" else "Save Your Emergency Recovery Key",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurfaceAlt)
+                        .padding(horizontal = 12.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = formattedKey,
+                        color = AccentGreen,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                        if (clipboard != null) {
+                            val clip = ClipData.newPlainText("FocusLock Emergency Recovery Key", formattedKey)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                clip.description.extras = PersistableBundle().apply {
+                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                }
+                            }
+                            clipboard.setPrimaryClip(clip)
+                            copiedState.value = true
+                        }
+                    },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (copiedState.value) "Copied to Clipboard" else "Copy Code")
+                }
+
+                BatchNoticeBox(
+                    text = "Save this code with a trusted person or time-locked vault. FocusLock NEVER stores the plaintext code and CANNOT display it again.",
+                    accentColor = AccentAmber,
+                    bgColor = Color(0xFF2B2418)
+                )
+
+                Text(
+                    text = "Once activated, disabling or replacing this key without the current key requires a $guardLabel cooldown.",
+                    color = TextMuted,
+                    fontSize = 11.sp
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isBusy
+            ) {
+                Text("Cancel", color = TextSecondary)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirmActivated,
+                enabled = !isBusy,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+            ) {
+                Text(if (isRotation) "I Saved It — Activate New Key" else "I Saved It — Activate Recovery Key")
+            }
+        }
+    )
+}
+
+@Composable
+internal fun EmergencyRecoveryUnlockDialog(
+    recoveryStatus: RecoveryStatus,
+    isBusy: Boolean,
+    errorText: String?,
+    onDismiss: () -> Unit,
+    onSubmit: (String, EmergencyScope) -> Unit
+) {
+    val keyInputState = remember { mutableStateOf("") }
+    val selectedScopeState = remember { mutableStateOf(EmergencyScope.HIGH_IMPACT_ONLY) }
+    val normalizedCount = EmergencyRecoveryManager.normalizeCandidateLength(keyInputState.value)
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isBusy) onDismiss()
+        },
+        containerColor = BgSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Text(
+                text = "Emergency Recovery Unlock",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Select emergency unlock scope:",
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (selectedScopeState.value == EmergencyScope.HIGH_IMPACT_ONLY) {
+                                Color(0xFF283044)
+                            } else {
+                                BgSurfaceAlt
+                            }
+                        )
+                        .clickable(enabled = !isBusy) {
+                            selectedScopeState.value = EmergencyScope.HIGH_IMPACT_ONLY
+                        }
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Release High-Impact Locks Only",
+                        color = if (selectedScopeState.value == EmergencyScope.HIGH_IMPACT_ONLY) AccentAmber else TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Releases ADB, Installs, Sideloading, Private DNS/VPN, Recents, Default Apps & App Control Lock.",
+                        color = TextSecondary,
+                        fontSize = 10.sp
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (selectedScopeState.value == EmergencyScope.ALL_SYSTEM_LOCKS) {
+                                Color(0xFF3A1A20)
+                            } else {
+                                BgSurfaceAlt
+                            }
+                        )
+                        .clickable(enabled = !isBusy) {
+                            selectedScopeState.value = EmergencyScope.ALL_SYSTEM_LOCKS
+                        }
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Release All System Locks",
+                        color = if (selectedScopeState.value == EmergencyScope.ALL_SYSTEM_LOCKS) AccentRed else TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Releases all 18 system, launcher, browser & DNS locks in dependency-safe order (never removes Device Owner or user data).",
+                        color = TextSecondary,
+                        fontSize = 10.sp
+                    )
+                }
+
+                OutlinedTextField(
+                    value = keyInputState.value,
+                    onValueChange = { keyInputState.value = it },
+                    label = { Text("16-char Recovery Code (XXXX-XXXX-XXXX-XXXX)", fontSize = 11.sp) },
+                    singleLine = true,
+                    enabled = !isBusy && !recoveryStatus.isLockedOut,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (recoveryStatus.isLockedOut) {
+                    BatchNoticeBox(
+                        text = "Locked out for ${CooldownManager.formatRemainingTime(recoveryStatus.lockoutRemainingMs)}.",
+                        accentColor = AccentRed,
+                        bgColor = Color(0xFF3A1A20)
+                    )
+                } else if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText,
+                        color = AccentRed,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                } else {
+                    Text(
+                        text = "${recoveryStatus.attemptsRemainingBeforeLockout} attempt(s) before 15m lockout.",
+                        color = TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isBusy
+            ) {
+                Text("Cancel", color = TextSecondary)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(keyInputState.value, selectedScopeState.value) },
+                enabled = !isBusy && !recoveryStatus.isLockedOut && normalizedCount >= 16,
+                colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+            ) {
+                Text(if (isBusy) "Verifying..." else "Execute Emergency Unlock")
+            }
+        }
+    )
+}
+
+@Composable
+internal fun RecoveryVerifyCurrentKeyDialog(
+    isRotateAction: Boolean,
+    recoveryStatus: RecoveryStatus,
+    isBusy: Boolean,
+    errorText: String?,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit
+) {
+    val currentInputState = remember { mutableStateOf("") }
+    val normalizedCount = EmergencyRecoveryManager.normalizeCandidateLength(currentInputState.value)
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isBusy) onDismiss()
+        },
+        containerColor = BgSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Text(
+                text = if (isRotateAction) "Verify Current Key to Rotate" else "Verify Current Key to Disable",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = if (isRotateAction) {
+                        "Enter your current recovery key to generate a replacement key."
+                    } else {
+                        "Enter your current recovery key to disable Emergency Recovery immediately."
+                    },
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = currentInputState.value,
+                    onValueChange = { currentInputState.value = it },
+                    label = { Text("Current Recovery Code", fontSize = 11.sp) },
+                    singleLine = true,
+                    enabled = !isBusy && !recoveryStatus.isLockedOut,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (recoveryStatus.isLockedOut) {
+                    BatchNoticeBox(
+                        text = "Locked out for ${CooldownManager.formatRemainingTime(recoveryStatus.lockoutRemainingMs)}.",
+                        accentColor = AccentRed,
+                        bgColor = Color(0xFF3A1A20)
+                    )
+                } else if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText,
+                        color = AccentRed,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isBusy
+            ) {
+                Text("Cancel", color = TextSecondary)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(currentInputState.value) },
+                enabled = !isBusy && !recoveryStatus.isLockedOut && normalizedCount >= 16,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isRotateAction) Color(0xFF283044) else AccentRed
+                )
+            ) {
+                Text(if (isBusy) "Verifying..." else if (isRotateAction) "Verify & Generate New" else "Verify & Disable")
+            }
+        }
+    )
 }

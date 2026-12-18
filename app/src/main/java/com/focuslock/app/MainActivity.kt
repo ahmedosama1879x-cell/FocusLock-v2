@@ -2,6 +2,7 @@ package com.focuslock.app
 
 import android.Manifest
 import android.app.ActivityManager
+import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -42,9 +43,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -52,7 +51,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -694,6 +692,8 @@ private fun loadInstalledAccessibilityServices(context: Context): List<Installed
 
 private data class LockPolicySnapshot(
     val policyStatus: SystemPolicyStatus,
+    val recoveryStatus: RecoveryStatus,
+    val defaultAppLockDurationMs: Long,
     val bootShieldEnabled: Boolean,
     val hideBootShieldExit: Boolean,
     val pendingCooldowns: Map<String, PendingCooldown>,
@@ -709,14 +709,38 @@ private data class LockMutationOutcome(
     val errorMessage: String? = null
 )
 
+private data class SetupKeyModalState(
+    val formattedKey: String,
+    val isRotation: Boolean,
+    val guardDurationMs: Long,
+    val verifiedCurrentKeyInput: String? = null,
+    val viaCooldown: Boolean = false
+)
+
+private enum class VerifyCurrentMode {
+    DISABLE,
+    ROTATE
+}
+
+private val HIGH_IMPACT_RATCHET_KEYS: Set<String> = setOf(
+    CooldownManager.LOCK_KEY_ADB,
+    CooldownManager.LOCK_KEY_INSTALL,
+    CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
+    CooldownManager.LOCK_KEY_DNS,
+    CooldownManager.LOCK_KEY_APPS_CONTROL
+)
+
 private fun lockDisplayTitle(lockKey: String): String {
     return when (lockKey) {
         CooldownManager.LOCK_KEY_INSTALL -> "Global Install Lock"
+        CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> "Block APK Sideloading"
         CooldownManager.LOCK_KEY_UNINSTALL -> "Global Uninstall Lock"
         CooldownManager.LOCK_KEY_BOOT_SHIELD -> "Boot Shield (20s on Boot)"
         CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT -> "Hide Boot Shield Exit Button"
         CooldownManager.LOCK_KEY_TIME_TAMPER -> "Time Tamper Lock"
         CooldownManager.LOCK_KEY_USER_CONTROL -> "Force-Stop & Clear-Data Lock"
+        CooldownManager.LOCK_KEY_COMPANION_SHIELD -> "Companion App Bundle Shield"
+        CooldownManager.LOCK_KEY_APPS_CONTROL -> "Global App Control Lock"
         CooldownManager.LOCK_KEY_PROFILE -> "Block Private Space & New Users"
         CooldownManager.LOCK_KEY_SAFE_BOOT -> "Safe Mode Lock"
         CooldownManager.LOCK_KEY_ADB -> "ADB Debugging Lock"
@@ -726,6 +750,7 @@ private fun lockDisplayTitle(lockKey: String): String {
         CooldownManager.LOCK_KEY_BROWSER -> "Chrome-Only Browser Lock"
         CooldownManager.LOCK_KEY_CHROME_POLICY -> "Managed Chrome Policy Lock"
         CooldownManager.LOCK_KEY_DNS -> "Custom Private DNS & VPN Lock"
+        CooldownManager.LOCK_KEY_RECOVERY_KEY -> "Offline Emergency Recovery Key"
         else -> lockKey
     }
 }
@@ -738,6 +763,9 @@ private fun batchExecutionOrder(lockKey: String): Int {
         CooldownManager.LOCK_KEY_DNS -> 30
         CooldownManager.LOCK_KEY_DEFAULT_APPS -> 40
         CooldownManager.LOCK_KEY_RECENTS -> 50
+        CooldownManager.LOCK_KEY_COMPANION_SHIELD -> 55
+        CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> 65
+        CooldownManager.LOCK_KEY_APPS_CONTROL -> 95
         CooldownManager.LOCK_KEY_ADB -> 100
         else -> 60
     }
@@ -747,6 +775,8 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
     val autoSuspendedBrowsers = BrowserDnsPolicyManager.sweepAndEnforceSecondaryBrowsersIfArmed(appContext)
     val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
     val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
+    val recoveryStatus = EmergencyRecoveryManager.getRecoveryStatus(appContext)
+    val defaultAppDurationMs = WatchdogPreferences.getDefaultAppLockDurationMsDirectBoot(appContext)
     val bootShieldNow = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext)
     val hideExitNow = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
     val activeKeys = SystemPolicyManager.getActiveLockKeys(
@@ -755,20 +785,39 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
         hideBootShieldExitButton = hideExitNow
     )
 
-    // Clean up any orphaned pending cooldowns for locks verified as already disarmed
+    val allSystemLockKeys = CooldownManager.ALL_LOCK_KEYS.toSet()
     val initialPending = CooldownManager.getAllPendingCooldowns(appContext)
     var prunedOrphan = false
     for (pendingKey in initialPending.keys) {
-        val isPrefBackedKey = pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD ||
-            pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT
-        if (!activeKeys.contains(pendingKey) && (isOwner || isPrefBackedKey)) {
-            CooldownManager.cancelCooldown(appContext, pendingKey)
-            CooldownManager.clearArmedDuration(appContext, pendingKey)
-            prunedOrphan = true
+        if (CooldownManager.isAppLockKey(pendingKey)) {
+            // Never prune per-app SUSPEND timers during LOCKS snapshot load
+            continue
+        }
+        if (pendingKey == CooldownManager.LOCK_KEY_RECOVERY_KEY) {
+            if (!recoveryStatus.isEnabled) {
+                CooldownManager.cancelCooldown(appContext, pendingKey)
+                CooldownManager.clearArmedDuration(appContext, pendingKey)
+                prunedOrphan = true
+            }
+            continue
+        }
+        if (allSystemLockKeys.contains(pendingKey)) {
+            val isPrefBackedKey = pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD ||
+                pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT
+            if (!activeKeys.contains(pendingKey) && (isOwner || isPrefBackedKey)) {
+                CooldownManager.cancelCooldown(appContext, pendingKey)
+                CooldownManager.clearArmedDuration(appContext, pendingKey)
+                prunedOrphan = true
+            }
         }
     }
 
-    val armed = CooldownManager.backfillMissingArmedDurations(appContext, activeKeys)
+    val keysToBackfill = if (recoveryStatus.isEnabled) {
+        activeKeys + CooldownManager.LOCK_KEY_RECOVERY_KEY
+    } else {
+        activeKeys
+    }
+    val armed = CooldownManager.backfillMissingArmedDurations(appContext, keysToBackfill)
     val preferred = CooldownManager.getAllPreferredDurations(appContext)
     val pending = if (prunedOrphan) {
         CooldownManager.getAllPendingCooldowns(appContext)
@@ -778,6 +827,8 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
     val remaining = CooldownManager.computeRemainingMap(appContext, pending)
     return LockPolicySnapshot(
         policyStatus = status,
+        recoveryStatus = recoveryStatus,
+        defaultAppLockDurationMs = defaultAppDurationMs,
         bootShieldEnabled = bootShieldNow,
         hideBootShieldExit = hideExitNow,
         pendingCooldowns = pending,
@@ -786,6 +837,83 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
         preferredDurations = preferred,
         autoSuspendedBrowsers = autoSuspendedBrowsers
     )
+}
+
+private fun reconcileSuspendLocksOnIo(
+    appContext: Context,
+    loadedApps: List<InstalledAppItem>,
+    browserStatus: BrowserDnsStatus
+) {
+    val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+    val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+    val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+    val browserManagedPkgs = if (browserStatus.isBrowserLockArmed) {
+        browserStatus.discoveredSecondaryBrowsers.map { it.packageName }.toSet()
+    } else {
+        emptySet()
+    }
+    val browserOwnedSuspended = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
+    val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
+
+    // Upgrade backfill (zero lockout surprise): pre-Patch-2 suspended/hidden apps default to 30s
+    for (app in loadedApps) {
+        if (app.isSuspended) {
+            val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+            val exclusivelyBrowserOwned = browserStatus.isBrowserLockArmed &&
+                (browserManagedPkgs.contains(app.packageName) || browserOwnedSuspended.contains(app.packageName)) &&
+                !userSuspended.contains(app.packageName) &&
+                !CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)
+            if (!exclusivelyBrowserOwned) {
+                if (!CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)) {
+                    CooldownManager.recordArmedDuration(
+                        appContext,
+                        suspendKey,
+                        CooldownManager.DURATION_30S_MS
+                    )
+                }
+                if (!userSuspended.contains(app.packageName)) {
+                    WatchdogPreferences.addUserSuspendedPackageDirectBoot(appContext, app.packageName)
+                }
+            }
+        }
+        if (app.isHidden) {
+            val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
+            if (!CooldownManager.hasRecordedArmedDuration(appContext, freezeKey)) {
+                CooldownManager.recordArmedDuration(
+                    appContext,
+                    freezeKey,
+                    CooldownManager.DURATION_30S_MS
+                )
+            }
+        }
+    }
+
+    // Prune orphaned app_suspend:* / app_freeze:* records if verified clear in DPM
+    if (isOwner && dpm != null && admin != null) {
+        val trackedKeys = (
+            CooldownManager.getAllArmedDurations(appContext).keys +
+                CooldownManager.getAllPendingCooldowns(appContext).keys
+            ).filter { CooldownManager.isAppLockKey(it) }.toSet()
+
+        for (key in trackedKeys) {
+            if (key.startsWith(CooldownManager.APP_SUSPEND_KEY_PREFIX)) {
+                val pkg = key.removePrefix(CooldownManager.APP_SUSPEND_KEY_PREFIX)
+                val stillSuspended = runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
+                if (!stillSuspended) {
+                    CooldownManager.cancelCooldown(appContext, key)
+                    CooldownManager.clearArmedDuration(appContext, key)
+                    WatchdogPreferences.removeUserSuspendedPackageDirectBoot(appContext, pkg)
+                }
+            } else if (key.startsWith(CooldownManager.APP_FREEZE_KEY_PREFIX)) {
+                val pkg = key.removePrefix(CooldownManager.APP_FREEZE_KEY_PREFIX)
+                val stillHidden = runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
+                if (!stillHidden) {
+                    CooldownManager.cancelCooldown(appContext, key)
+                    CooldownManager.clearArmedDuration(appContext, key)
+                }
+            }
+        }
+    }
 }
 
 private fun armLockKeyOnIo(
@@ -815,6 +943,15 @@ private fun armLockKeyOnIo(
             LockMutationOutcome(
                 success = res.success,
                 verifiedArmed = res.status.isInstallLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> {
+            val res = SystemPolicyManager.setUnknownSourcesLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isUnknownSourcesLockArmed,
                 errorMessage = res.errorMessage
             )
         }
@@ -885,6 +1022,24 @@ private fun armLockKeyOnIo(
             LockMutationOutcome(
                 success = res.success,
                 verifiedArmed = res.status.isUserControlLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_COMPANION_SHIELD -> {
+            val res = SystemPolicyManager.setCompanionShieldLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isCompanionShieldLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_APPS_CONTROL -> {
+            val res = SystemPolicyManager.setAppsControlLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isAppsControlLockArmed,
                 errorMessage = res.errorMessage
             )
         }
@@ -1009,6 +1164,11 @@ private fun unlockLockKeyOnIo(
             (!res.status.isInstallLockArmed) to (res.errorMessage ?: "Failed to unlock Global Install Lock")
         }
 
+        CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> {
+            val res = SystemPolicyManager.setUnknownSourcesLock(appContext, false)
+            (!res.status.isUnknownSourcesLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock APK Sideloading Lock")
+        }
+
         CooldownManager.LOCK_KEY_UNINSTALL -> {
             val res = SystemPolicyManager.setUninstallLock(appContext, false)
             (!res.status.isUninstallLockArmed) to (res.errorMessage ?: "Failed to unlock Global Uninstall Lock")
@@ -1033,7 +1193,17 @@ private fun unlockLockKeyOnIo(
 
         CooldownManager.LOCK_KEY_USER_CONTROL -> {
             val res = SystemPolicyManager.setUserControlLock(appContext, false)
-            (!res.status.isUserControlLockArmed) to (res.errorMessage ?: "Failed to unlock Force-Stop Lock")
+            (!res.status.isUserControlLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Force-Stop Lock")
+        }
+
+        CooldownManager.LOCK_KEY_COMPANION_SHIELD -> {
+            val res = SystemPolicyManager.setCompanionShieldLock(appContext, false)
+            (!res.status.isCompanionShieldLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Companion Bundle Shield")
+        }
+
+        CooldownManager.LOCK_KEY_APPS_CONTROL -> {
+            val res = SystemPolicyManager.setAppsControlLock(appContext, false)
+            (!res.status.isAppsControlLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Global App Control Lock")
         }
 
         CooldownManager.LOCK_KEY_PROFILE -> {
@@ -1143,6 +1313,10 @@ private fun FocusLockApp(
     var busyPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     var systemPolicyStatus by remember { mutableStateOf(SystemPolicyStatus()) }
+    var recoveryStatus by remember { mutableStateOf(RecoveryStatus()) }
+    var defaultAppLockDurationMs by remember {
+        mutableLongStateOf(WatchdogPreferences.DEFAULT_UNLOCK_COOLDOWN_MS)
+    }
     var hasLoadedPolicyOnce by remember { mutableStateOf(false) }
     var pendingCooldowns by remember { mutableStateOf<Map<String, PendingCooldown>>(emptyMap()) }
     var cooldownRemainingByKey by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
@@ -1158,8 +1332,15 @@ private fun FocusLockApp(
         mutableStateOf(WatchdogPreferences.DEFAULT_DNS_PROVIDER_HOSTNAME)
     }
     var dnsHostEditedLocally by rememberSaveable { mutableStateOf(false) }
+    var dnsCustomMode by rememberSaveable { mutableStateOf(false) }
 
-    var isUnhidingAll by remember { mutableStateOf(false) }
+    var isBatchAppMutating by remember { mutableStateOf(false) }
+    var isRecoveryBusy by remember { mutableStateOf(false) }
+    var setupKeyModalState by remember { mutableStateOf<SetupKeyModalState?>(null) }
+    var showEmergencyUnlockDialog by remember { mutableStateOf(false) }
+    var emergencyUnlockError by remember { mutableStateOf<String?>(null) }
+    var verifyCurrentDialogMode by remember { mutableStateOf<VerifyCurrentMode?>(null) }
+    var verifyCurrentError by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     val isWatchdogRunning by AccessibilityWatchdogService.isRunning.collectAsState()
@@ -1179,6 +1360,14 @@ private fun FocusLockApp(
         .collectAsState(initial = initialHideBootShieldExit)
 
     val showExitLockTaskButton = !(hideBootShieldExitButton && isLockTaskBootShield)
+
+    val managedSecondaryBrowserPackages = remember(systemPolicyStatus.browserDns) {
+        if (systemPolicyStatus.browserDns.isBrowserLockArmed) {
+            systemPolicyStatus.browserDns.discoveredSecondaryBrowsers.map { it.packageName }.toSet()
+        } else {
+            emptySet()
+        }
+    }
 
     val lockSpecs = remember(
         isDeviceOwner,
@@ -1200,36 +1389,57 @@ private fun FocusLockApp(
         hasNotifications = granted
     }
 
+    fun applyLockSnapshot(snapshot: LockPolicySnapshot) {
+        systemPolicyStatus = snapshot.policyStatus
+        recoveryStatus = snapshot.recoveryStatus
+        defaultAppLockDurationMs = snapshot.defaultAppLockDurationMs
+        pendingCooldowns = snapshot.pendingCooldowns
+        cooldownRemainingByKey = snapshot.remainingByKey
+        armedDurations = snapshot.armedDurations
+        preferredDurations = snapshot.preferredDurations
+        if (snapshot.policyStatus.isDnsLockArmed) {
+            dnsHostInput = snapshot.policyStatus.browserDns.livePrivateDnsHost
+                ?: snapshot.policyStatus.browserDns.configuredDnsHost
+            dnsHostEditedLocally = false
+            dnsCustomMode = false
+        } else if (!dnsHostEditedLocally && !dnsCustomMode) {
+            // Never overwrite preset/selected host with livePrivateDnsHost while unlocked
+            dnsHostInput = snapshot.policyStatus.browserDns.configuredDnsHost
+        }
+        hasLoadedPolicyOnce = true
+    }
+
     fun triggerAppsRefresh(includeSystem: Boolean) {
         jobHolder.appsRefreshJob?.cancel()
         val requestId = ++jobHolder.appsRequestId
         isRefreshingApps = true
         jobHolder.appsRefreshJob = scope.launch {
-            val apps = withContext(Dispatchers.IO) {
-                AppSuspensionManager.loadApps(appContext, includeSystem = includeSystem)
+            val (apps, browserStatus, timerSnapshot) = withContext(Dispatchers.IO) {
+                val loaded = AppSuspensionManager.loadApps(appContext, includeSystem = includeSystem)
+                val browserDns = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
+                reconcileSuspendLocksOnIo(appContext, loaded, browserDns)
+                val armedNow = CooldownManager.getAllArmedDurations(appContext)
+                val prefNow = CooldownManager.getAllPreferredDurations(appContext)
+                val pendingNow = CooldownManager.getAllPendingCooldowns(appContext)
+                val remNow = CooldownManager.computeRemainingMap(appContext, pendingNow)
+                val defaultAppMs = WatchdogPreferences.getDefaultAppLockDurationMsDirectBoot(appContext)
+                Triple(
+                    loaded,
+                    browserDns,
+                    Triple(Triple(armedNow, prefNow, pendingNow), remNow, defaultAppMs)
+                )
             }
             if (requestId == jobHolder.appsRequestId) {
                 installedApps = apps
+                systemPolicyStatus = systemPolicyStatus.copy(browserDns = browserStatus)
+                armedDurations = timerSnapshot.first.first
+                preferredDurations = timerSnapshot.first.second
+                pendingCooldowns = timerSnapshot.first.third
+                cooldownRemainingByKey = timerSnapshot.second
+                defaultAppLockDurationMs = timerSnapshot.third
                 hasLoadedAppsOnce = true
                 isRefreshingApps = false
             }
-        }
-    }
-
-    fun applyLockSnapshot(snapshot: LockPolicySnapshot) {
-        systemPolicyStatus = snapshot.policyStatus
-        pendingCooldowns = snapshot.pendingCooldowns
-        cooldownRemainingByKey = snapshot.remainingByKey
-        armedDurations = snapshot.armedDurations
-        preferredDurations = snapshot.preferredDurations
-        if (!dnsHostEditedLocally || snapshot.policyStatus.isDnsLockArmed) {
-            dnsHostInput = snapshot.policyStatus.browserDns.livePrivateDnsHost
-                ?: snapshot.policyStatus.browserDns.configuredDnsHost
-            dnsHostEditedLocally = false
-        }
-        hasLoadedPolicyOnce = true
-        if (snapshot.autoSuspendedBrowsers && busyPackages.isEmpty()) {
-            triggerAppsRefresh(showSystemApps)
         }
     }
 
@@ -1237,6 +1447,7 @@ private fun FocusLockApp(
         jobHolder.refreshJob?.cancel()
         val policyReqId = ++jobHolder.policyRequestId
         jobHolder.refreshJob = scope.launch {
+            var shouldRefreshApps = false
             if (busyLockKeys.isEmpty() && !isBatchArming) {
                 val snapshot = withContext(Dispatchers.IO) {
                     loadFullLockSnapshotOnIo(appContext)
@@ -1246,6 +1457,7 @@ private fun FocusLockApp(
                     !isBatchArming
                 ) {
                     applyLockSnapshot(snapshot)
+                    shouldRefreshApps = snapshot.autoSuspendedBrowsers
                 }
             }
 
@@ -1253,8 +1465,11 @@ private fun FocusLockApp(
                 loadInstalledAccessibilityServices(appContext)
             }
             installedServices = services
+            if (shouldRefreshApps && busyPackages.isEmpty() && !isBatchAppMutating) {
+                triggerAppsRefresh(showSystemApps)
+            }
         }
-        if (busyPackages.isEmpty()) {
+        if (busyPackages.isEmpty() && !isBatchAppMutating) {
             triggerAppsRefresh(showSystemApps)
         }
     }
@@ -1284,6 +1499,7 @@ private fun FocusLockApp(
                 isDeviceOwner = ownerNow
                 if (lockKey == CooldownManager.LOCK_KEY_DNS && outcome.verifiedArmed) {
                     dnsHostEditedLocally = false
+                    dnsCustomMode = false
                 }
                 applyLockSnapshot(snapshot)
                 if (outcome.verifiedArmed) {
@@ -1304,45 +1520,87 @@ private fun FocusLockApp(
         }
     }
 
-    fun executeBatchArm(
-        keysToArm: List<String>,
+    fun executeSingleRatchet(lockKey: String, nextDurationMs: Long) {
+        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(lockKey)) return
+        errorMessage = null
+        jobHolder.refreshJob?.cancel()
+        jobHolder.policyRequestId++
+        busyLockKeys = busyLockKeys + lockKey
+        scope.launch {
+            try {
+                val (ratchetRes, snapshot) = withContext(Dispatchers.IO) {
+                    val res = CooldownManager.ratchetArmedDurationUp(appContext, lockKey, nextDurationMs)
+                    val snap = loadFullLockSnapshotOnIo(appContext)
+                    res to snap
+                }
+                applyLockSnapshot(snapshot)
+                if (!ratchetRes.success) {
+                    errorMessage = ratchetRes.errorMessage ?: "Failed to extend ${lockDisplayTitle(lockKey)}"
+                } else {
+                    batchSelectedKeys = batchSelectedKeys - lockKey
+                }
+            } finally {
+                busyLockKeys = busyLockKeys - lockKey
+            }
+        }
+    }
+
+    fun executeBatchArmAndRatchet(
+        keysToProcess: List<String>,
         requestedBatchDurationMs: Long,
         dnsHostOverride: String? = null
     ) {
-        if (!hasLoadedPolicyOnce || keysToArm.isEmpty() || isBatchArming || busyLockKeys.isNotEmpty()) return
+        if (!hasLoadedPolicyOnce || keysToProcess.isEmpty() || isBatchArming || busyLockKeys.isNotEmpty()) return
         errorMessage = null
         jobHolder.refreshJob?.cancel()
         jobHolder.policyRequestId++
         isBatchArming = true
         scope.launch {
             try {
-                val (armedNowKeys, failures, snapshot) = withContext(Dispatchers.IO) {
-                    val succeeded = ArrayList<String>()
+                val (armedNowKeys, ratchetedKeys, failures, snapshot) = withContext(Dispatchers.IO) {
+                    val armedList = ArrayList<String>()
+                    val ratchetedList = ArrayList<String>()
                     val failedMessages = ArrayList<String>()
-                    // Deterministic dependency order: launcher -> browser/chrome/dns -> default_apps -> recents -> core -> adb
-                    val orderedKeys = keysToArm.sortedBy(::batchExecutionOrder)
+                    val orderedKeys = keysToProcess.sortedBy(::batchExecutionOrder)
                     var launcherFailedInBatch = false
                     for (lockKey in orderedKeys) {
-                        if (lockKey == CooldownManager.LOCK_KEY_RECENTS && launcherFailedInBatch) {
-                            failedMessages.add(
-                                "${lockDisplayTitle(lockKey)}: Skipped because Lock Default Launcher failed to arm"
-                            )
-                            continue
-                        }
                         val liveStatus = SystemPolicyManager.getSystemPolicyStatus(appContext)
                         val liveActive = SystemPolicyManager.getActiveLockKeys(
                             status = liveStatus,
                             bootShieldEnabled = WatchdogPreferences.isBootShieldEnabledDirectBoot(appContext),
                             hideBootShieldExitButton = WatchdogPreferences.isHideBootShieldExitButtonDirectBoot(appContext)
                         )
-                        if (liveActive.contains(lockKey)) {
-                            // Already armed: skip without overwriting existing armed snapshot
-                            continue
-                        }
                         val resolvedMs = CooldownManager.resolveLockDurationMs(
                             lockKey,
                             requestedBatchDurationMs
                         )
+                        if (liveActive.contains(lockKey)) {
+                            val existingMs = maxOf(
+                                CooldownManager.getArmedDurationMs(appContext, lockKey),
+                                CooldownManager.getPendingCooldown(appContext, lockKey)?.durationMs ?: 0L
+                            )
+                            if (resolvedMs > existingMs) {
+                                val rRes = CooldownManager.ratchetArmedDurationUp(
+                                    appContext,
+                                    lockKey,
+                                    resolvedMs
+                                )
+                                if (rRes.success) {
+                                    ratchetedList.add(lockKey)
+                                } else {
+                                    failedMessages.add(
+                                        "${lockDisplayTitle(lockKey)}: ${rRes.errorMessage ?: "ratchet failed"}"
+                                    )
+                                }
+                            }
+                            continue
+                        }
+                        if (lockKey == CooldownManager.LOCK_KEY_RECENTS && launcherFailedInBatch) {
+                            failedMessages.add(
+                                "${lockDisplayTitle(lockKey)}: Skipped because Lock Default Launcher failed to arm"
+                            )
+                            continue
+                        }
                         val res = armLockKeyOnIo(
                             appContext = appContext,
                             lockKey = lockKey,
@@ -1350,7 +1608,7 @@ private fun FocusLockApp(
                             dnsHostOverride = if (lockKey == CooldownManager.LOCK_KEY_DNS) dnsHostOverride else null
                         )
                         if (res.verifiedArmed) {
-                            succeeded.add(lockKey)
+                            armedList.add(lockKey)
                         } else if (lockKey == CooldownManager.LOCK_KEY_LAUNCHER) {
                             launcherFailedInBatch = true
                         }
@@ -1361,15 +1619,23 @@ private fun FocusLockApp(
                         }
                     }
                     val snap = loadFullLockSnapshotOnIo(appContext)
-                    Triple(succeeded, failedMessages, snap)
+                    data class BatchOut(
+                        val armed: List<String>,
+                        val ratcheted: List<String>,
+                        val errors: List<String>,
+                        val snapshot: LockPolicySnapshot
+                    )
+                    BatchOut(armedList, ratchetedList, failedMessages, snap)
                 }
                 isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
                 if (armedNowKeys.contains(CooldownManager.LOCK_KEY_DNS)) {
                     dnsHostEditedLocally = false
+                    dnsCustomMode = false
                 }
                 applyLockSnapshot(snapshot)
-                if (armedNowKeys.isNotEmpty()) {
-                    batchSelectedKeys = batchSelectedKeys - armedNowKeys.toSet()
+                val touchedKeys = (armedNowKeys + ratchetedKeys).toSet()
+                if (touchedKeys.isNotEmpty()) {
+                    batchSelectedKeys = batchSelectedKeys - touchedKeys
                     if ((armedNowKeys.contains(CooldownManager.LOCK_KEY_BROWSER) ||
                             armedNowKeys.contains(CooldownManager.LOCK_KEY_RECENTS)) &&
                         busyPackages.isEmpty()
@@ -1379,7 +1645,7 @@ private fun FocusLockApp(
                 }
                 if (failures.isNotEmpty()) {
                     errorMessage =
-                        "Armed ${armedNowKeys.size} lock(s); failed (${failures.size}): ${failures.joinToString(" | ")}"
+                        "Armed ${armedNowKeys.size}, extended ${ratchetedKeys.size}; failed (${failures.size}): ${failures.joinToString(" | ")}"
                 }
             } finally {
                 isBatchArming = false
@@ -1387,17 +1653,40 @@ private fun FocusLockApp(
         }
     }
 
-    LaunchedEffect(pendingCooldowns, selectedTab) {
-        if (pendingCooldowns.isEmpty() || selectedTab != 2) return@LaunchedEffect
+    LaunchedEffect(pendingCooldowns, selectedTab, recoveryStatus.lockoutRemainingMs) {
+        val hasSystemCooldowns = pendingCooldowns.keys.any { !CooldownManager.isAppLockKey(it) }
+        val hasAppCooldowns = pendingCooldowns.keys.any { CooldownManager.isAppLockKey(it) }
+        val hasRecoveryLockout = recoveryStatus.lockoutRemainingMs > 0L
+        val shouldTick = when (selectedTab) {
+            1 -> hasAppCooldowns
+            2 -> hasSystemCooldowns || hasRecoveryLockout
+            else -> false
+        }
+        if (!shouldTick) return@LaunchedEffect
         val recordsSnapshot = pendingCooldowns
         while (isActive) {
-            val remainingMap = withContext(Dispatchers.IO) {
-                CooldownManager.computeRemainingMap(appContext, recordsSnapshot)
+            val (remainingMap, updatedRecovery) = withContext(Dispatchers.IO) {
+                val rem = CooldownManager.computeRemainingMap(appContext, recordsSnapshot)
+                val rec = if (selectedTab == 2 && hasRecoveryLockout) {
+                    EmergencyRecoveryManager.getRecoveryStatus(appContext)
+                } else {
+                    null
+                }
+                rem to rec
             }
             if (cooldownRemainingByKey != remainingMap) {
                 cooldownRemainingByKey = remainingMap
             }
-            if (remainingMap.values.all { it <= 0L }) break
+            if (updatedRecovery != null && updatedRecovery != recoveryStatus) {
+                recoveryStatus = updatedRecovery
+            }
+            val cooldownsDone = when (selectedTab) {
+                1 -> remainingMap.filterKeys { CooldownManager.isAppLockKey(it) }.values.all { it <= 0L }
+                2 -> remainingMap.filterKeys { !CooldownManager.isAppLockKey(it) }.values.all { it <= 0L }
+                else -> true
+            }
+            val recoveryDone = (updatedRecovery?.lockoutRemainingMs ?: 0L) <= 0L
+            if (cooldownsDone && recoveryDone) break
             delay(1_000L)
         }
     }
@@ -1433,7 +1722,7 @@ private fun FocusLockApp(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "FOCUSLOCK // M4A",
+                text = "FOCUSLOCK // VAULT v1",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
@@ -1540,146 +1829,650 @@ private fun FocusLockApp(
                     apps = installedApps,
                     hiddenPackages = hiddenPackages,
                     busyPackages = busyPackages,
-                    isUnhidingAll = isUnhidingAll,
+                    isBatchAppMutating = isBatchAppMutating,
+                    defaultAppLockDurationMs = defaultAppLockDurationMs,
+                    preferredDurations = preferredDurations,
+                    armedDurations = armedDurations,
+                    pendingCooldowns = pendingCooldowns,
+                    cooldownRemainingByKey = cooldownRemainingByKey,
+                    isBrowserLockArmed = systemPolicyStatus.isBrowserLockArmed,
+                    managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
                     onSearchQueryChange = { searchQuery = it },
                     onToggleShowSuspendedOnly = { showSuspendedOnly = !showSuspendedOnly },
                     onToggleShowSystem = {
-                        if (busyPackages.isNotEmpty() || isUnhidingAll) return@SuspendAppsTab
+                        if (busyPackages.isNotEmpty() || isBatchAppMutating) return@SuspendAppsTab
                         errorMessage = null
                         val nextShowSystem = !showSystemApps
                         showSystemApps = nextShowSystem
                         triggerAppsRefresh(nextShowSystem)
                     },
-                    onToggleSuspend = { appItem, shouldSuspend ->
-                        if (isUnhidingAll || busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
+                    onApplyDefaultAppDuration = { nextMs ->
+                        if (isBatchAppMutating) return@SuspendAppsTab
                         errorMessage = null
-                        // Cancel any in-flight refresh and advance requestId so stale results cannot clobber this toggle
+                        isBatchAppMutating = true
+                        scope.launch {
+                            try {
+                                val (saved, prefMap, defaultMs) = withContext(Dispatchers.IO) {
+                                    val ok = CooldownManager.applyDefaultAppLockDurationMs(appContext, nextMs)
+                                    val prefs = CooldownManager.getAllPreferredDurations(appContext)
+                                    val def = WatchdogPreferences.getDefaultAppLockDurationMsDirectBoot(appContext)
+                                    Triple(ok, prefs, def)
+                                }
+                                preferredDurations = prefMap
+                                defaultAppLockDurationMs = defaultMs
+                                if (!saved) {
+                                    errorMessage = "Failed to save default app lock timer."
+                                }
+                            } finally {
+                                isBatchAppMutating = false
+                            }
+                        }
+                    },
+                    onBatchLockOrRatchetApps = { selectedPkgs, targetDurationMs, actionSuspend ->
+                        if (isBatchAppMutating || busyPackages.isNotEmpty() || selectedPkgs.isEmpty()) {
+                            return@SuspendAppsTab
+                        }
+                        errorMessage = null
                         jobHolder.appsRefreshJob?.cancel()
                         jobHolder.appsRequestId++
                         isRefreshingApps = false
-                        busyPackages = busyPackages + appItem.packageName
+                        isBatchAppMutating = true
                         scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                if (!shouldSuspend &&
-                                    BrowserDnsPolicyManager.isManagedSecondaryBrowserWhileArmed(
-                                        appContext,
-                                        appItem.packageName
-                                    )
-                                ) {
-                                    Result.failure(
-                                        IllegalStateException(
-                                            "Cannot unsuspend ${appItem.label} while Chrome-Only Browser Lock is armed."
+                            try {
+                                val (lockedCount, ratchetedCount, failures) = withContext(Dispatchers.IO) {
+                                    val browserStatus = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
+                                    val managedBrowsers = if (browserStatus.isBrowserLockArmed) {
+                                        browserStatus.discoveredSecondaryBrowsers.map { it.packageName }.toSet()
+                                    } else {
+                                        emptySet()
+                                    }
+                                    val appMap = installedApps.associateBy { it.packageName }
+                                    val newlySuspendedPkgs = ArrayList<String>()
+                                    var locked = 0
+                                    var ratcheted = 0
+                                    val errs = ArrayList<String>()
+
+                                    for (pkg in selectedPkgs) {
+                                        val item = appMap[pkg] ?: continue
+                                        val suspendKey = CooldownManager.appSuspendLockKey(pkg)
+                                        val freezeKey = CooldownManager.appFreezeLockKey(pkg)
+                                        val isChromeBlocked = browserStatus.isBrowserLockArmed &&
+                                            pkg == BrowserDnsPolicyManager.CHROME_PACKAGE
+                                        val isBrowserManaged = browserStatus.isBrowserLockArmed &&
+                                            managedBrowsers.contains(pkg)
+
+                                        if (item.isSuspended) {
+                                            if (CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)) {
+                                                val currentMs = maxOf(
+                                                    CooldownManager.getArmedDurationMs(appContext, suspendKey),
+                                                    CooldownManager.getPendingCooldown(appContext, suspendKey)?.durationMs ?: 0L
+                                                )
+                                                if (targetDurationMs > currentMs) {
+                                                    val r = CooldownManager.ratchetArmedDurationUp(
+                                                        appContext,
+                                                        suspendKey,
+                                                        targetDurationMs
+                                                    )
+                                                    if (r.success) ratcheted++ else errs.add("${item.label}: ${r.errorMessage}")
+                                                }
+                                            } else if (isBrowserManaged) {
+                                                CooldownManager.recordArmedDuration(appContext, suspendKey, targetDurationMs)
+                                                CooldownManager.setPreferredDurationMs(appContext, suspendKey, targetDurationMs)
+                                                newlySuspendedPkgs.add(pkg)
+                                                locked++
+                                            }
+                                        }
+                                        if (item.isHidden) {
+                                            if (CooldownManager.hasRecordedArmedDuration(appContext, freezeKey)) {
+                                                val currentMs = maxOf(
+                                                    CooldownManager.getArmedDurationMs(appContext, freezeKey),
+                                                    CooldownManager.getPendingCooldown(appContext, freezeKey)?.durationMs ?: 0L
+                                                )
+                                                if (targetDurationMs > currentMs) {
+                                                    val r = CooldownManager.ratchetArmedDurationUp(
+                                                        appContext,
+                                                        freezeKey,
+                                                        targetDurationMs
+                                                    )
+                                                    if (r.success) ratcheted++ else errs.add("${item.label} (freeze): ${r.errorMessage}")
+                                                }
+                                            }
+                                        }
+                                        if (!item.isSuspended && !item.isHidden) {
+                                            if (isChromeBlocked) {
+                                                errs.add("${item.label}: Blocked by Chrome-Only Browser Lock")
+                                                continue
+                                            }
+                                            if (actionSuspend) {
+                                                val res = AppSuspensionManager.setPackageSuspended(appContext, pkg, true)
+                                                if (res.isSuccess) {
+                                                    newlySuspendedPkgs.add(pkg)
+                                                    CooldownManager.cancelCooldown(appContext, suspendKey)
+                                                    CooldownManager.recordArmedDuration(appContext, suspendKey, targetDurationMs)
+                                                    CooldownManager.setPreferredDurationMs(appContext, suspendKey, targetDurationMs)
+                                                    locked++
+                                                } else {
+                                                    errs.add("${item.label}: ${res.exceptionOrNull()?.localizedMessage ?: "suspend failed"}")
+                                                }
+                                            } else if (!item.isProtectedFromFreeze && !item.isSystemApp) {
+                                                val res = AppSuspensionManager.setPackageHiddenGuarded(
+                                                    context = appContext,
+                                                    packageName = pkg,
+                                                    hidden = true,
+                                                    allowSystemApp = false
+                                                )
+                                                if (res.isSuccess) {
+                                                    CooldownManager.cancelCooldown(appContext, freezeKey)
+                                                    CooldownManager.recordArmedDuration(appContext, freezeKey, targetDurationMs)
+                                                    CooldownManager.setPreferredDurationMs(appContext, freezeKey, targetDurationMs)
+                                                    locked++
+                                                } else {
+                                                    errs.add("${item.label}: ${res.exceptionOrNull()?.localizedMessage ?: "freeze failed"}")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (newlySuspendedPkgs.isNotEmpty()) {
+                                        WatchdogPreferences.addUserSuspendedPackagesDirectBoot(
+                                            appContext,
+                                            newlySuspendedPkgs
                                         )
-                                    )
-                                } else if (shouldSuspend &&
-                                    appItem.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE &&
-                                    BrowserDnsPolicyManager.getBrowserDnsStatus(appContext).isBrowserLockArmed
-                                ) {
-                                    Result.failure(
-                                        IllegalStateException(
-                                            "Cannot suspend Google Chrome while Chrome-Only Browser Lock is armed."
-                                        )
-                                    )
-                                } else {
-                                    val suspendRes = AppSuspensionManager.setPackageSuspended(
-                                        appContext,
-                                        appItem.packageName,
-                                        shouldSuspend
-                                    )
-                                    if (suspendRes.isSuccess) {
-                                        if (shouldSuspend) {
-                                            WatchdogPreferences.addUserSuspendedPackageDirectBoot(
-                                                appContext,
-                                                appItem.packageName
+                                    }
+                                    Triple(locked, ratcheted, errs)
+                                }
+                                if (failures.isNotEmpty()) {
+                                    errorMessage = "Locked $lockedCount, extended $ratchetedCount; failed: ${failures.joinToString(" | ")}"
+                                }
+                                triggerAppsRefresh(showSystemApps)
+                            } finally {
+                                isBatchAppMutating = false
+                            }
+                        }
+                    },
+                    onStartCooldownForAllLocked = {
+                        if (isBatchAppMutating || busyPackages.isNotEmpty()) return@SuspendAppsTab
+                        errorMessage = null
+                        isBatchAppMutating = true
+                        scope.launch {
+                            try {
+                                val (pendingNow, remNow, armedNow) = withContext(Dispatchers.IO) {
+                                    val browserStatus = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
+                                    val managedBrowsers = if (browserStatus.isBrowserLockArmed) {
+                                        browserStatus.discoveredSecondaryBrowsers.map { it.packageName }.toSet()
+                                    } else {
+                                        emptySet()
+                                    }
+                                    for (app in installedApps) {
+                                        val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+                                        val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
+                                        val isBrowserManaged = browserStatus.isBrowserLockArmed &&
+                                            managedBrowsers.contains(app.packageName)
+                                        val hasUserSuspend = app.isSuspended &&
+                                            (!isBrowserManaged || CooldownManager.hasRecordedArmedDuration(appContext, suspendKey))
+                                        if (hasUserSuspend && CooldownManager.getPendingCooldown(appContext, suspendKey) == null) {
+                                            CooldownManager.startSnapshottedUnlockCooldown(
+                                                context = appContext,
+                                                lockKey = suspendKey,
+                                                fallbackDurationMs = CooldownManager.DURATION_30S_MS
                                             )
-                                        } else {
-                                            WatchdogPreferences.removeUserSuspendedPackageDirectBoot(
-                                                appContext,
-                                                appItem.packageName
+                                        }
+                                        if (app.isHidden && CooldownManager.getPendingCooldown(appContext, freezeKey) == null) {
+                                            CooldownManager.startSnapshottedUnlockCooldown(
+                                                context = appContext,
+                                                lockKey = freezeKey,
+                                                fallbackDurationMs = CooldownManager.DURATION_30S_MS
                                             )
                                         }
                                     }
-                                    suspendRes
+                                    val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                    val r = CooldownManager.computeRemainingMap(appContext, p)
+                                    val a = CooldownManager.getAllArmedDurations(appContext)
+                                    Triple(p, r, a)
                                 }
+                                pendingCooldowns = pendingNow
+                                cooldownRemainingByKey = remNow
+                                armedDurations = armedNow
+                            } finally {
+                                isBatchAppMutating = false
                             }
-                            result.onSuccess {
-                                installedApps = installedApps.map { existing ->
-                                    if (existing.packageName == appItem.packageName) {
-                                        existing.copy(isSuspended = shouldSuspend)
-                                    } else {
-                                        existing
-                                    }
-                                }
-                            }.onFailure { err ->
-                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                errorMessage = err.localizedMessage ?: "Suspension update failed"
-                            }
-                            busyPackages = busyPackages - appItem.packageName
                         }
                     },
-                    onToggleFreeze = { appItem, shouldHide ->
-                        if (isUnhidingAll || busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
+                    onSelectUnlockedAppDuration = { pkg, durationMs ->
+                        if (isBatchAppMutating || busyPackages.contains(pkg)) return@SuspendAppsTab
+                        errorMessage = null
+                        busyPackages = busyPackages + pkg
+                        scope.launch {
+                            try {
+                                val prefMap = withContext(Dispatchers.IO) {
+                                    val sKey = CooldownManager.appSuspendLockKey(pkg)
+                                    val fKey = CooldownManager.appFreezeLockKey(pkg)
+                                    if (!CooldownManager.hasRecordedArmedDuration(appContext, sKey) &&
+                                        CooldownManager.getPendingCooldown(appContext, sKey) == null
+                                    ) {
+                                        CooldownManager.setPreferredDurationMs(appContext, sKey, durationMs)
+                                    }
+                                    if (!CooldownManager.hasRecordedArmedDuration(appContext, fKey) &&
+                                        CooldownManager.getPendingCooldown(appContext, fKey) == null
+                                    ) {
+                                        CooldownManager.setPreferredDurationMs(appContext, fKey, durationMs)
+                                    }
+                                    CooldownManager.getAllPreferredDurations(appContext)
+                                }
+                                preferredDurations = prefMap
+                            } finally {
+                                busyPackages = busyPackages - pkg
+                            }
+                        }
+                    },
+                    onRatchetAppDurationUp = { pkg, durationMs, isFreeze ->
+                        if (isBatchAppMutating || busyPackages.contains(pkg)) return@SuspendAppsTab
+                        errorMessage = null
+                        busyPackages = busyPackages + pkg
+                        scope.launch {
+                            try {
+                                val key = if (isFreeze) {
+                                    CooldownManager.appFreezeLockKey(pkg)
+                                } else {
+                                    CooldownManager.appSuspendLockKey(pkg)
+                                }
+                                val (res, armedNow, prefNow, pendingNow, remNow) = withContext(Dispatchers.IO) {
+                                    val r = CooldownManager.ratchetArmedDurationUp(appContext, key, durationMs)
+                                    val a = CooldownManager.getAllArmedDurations(appContext)
+                                    val pr = CooldownManager.getAllPreferredDurations(appContext)
+                                    val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                    val rem = CooldownManager.computeRemainingMap(appContext, p)
+                                    data class AppRatchetOut(
+                                        val res: RatchetResult,
+                                        val armed: Map<String, Long>,
+                                        val pref: Map<String, Long>,
+                                        val pending: Map<String, PendingCooldown>,
+                                        val rem: Map<String, Long>
+                                    )
+                                    AppRatchetOut(r, a, pr, p, rem)
+                                }
+                                armedDurations = armedNow
+                                preferredDurations = prefNow
+                                pendingCooldowns = pendingNow
+                                cooldownRemainingByKey = remNow
+                                if (!res.success) {
+                                    errorMessage = res.errorMessage ?: "Failed to extend app timer."
+                                }
+                            } finally {
+                                busyPackages = busyPackages - pkg
+                            }
+                        }
+                    },
+                    onLockAppWithBrowserTimer = { appItem, durationMs ->
+                        if (isBatchAppMutating || busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
+                        errorMessage = null
+                        busyPackages = busyPackages + appItem.packageName
+                        scope.launch {
+                            try {
+                                val (armedNow, prefNow) = withContext(Dispatchers.IO) {
+                                    val key = CooldownManager.appSuspendLockKey(appItem.packageName)
+                                    WatchdogPreferences.addUserSuspendedPackageDirectBoot(appContext, appItem.packageName)
+                                    CooldownManager.recordArmedDuration(appContext, key, durationMs)
+                                    CooldownManager.setPreferredDurationMs(appContext, key, durationMs)
+                                    CooldownManager.getAllArmedDurations(appContext) to
+                                        CooldownManager.getAllPreferredDurations(appContext)
+                                }
+                                armedDurations = armedNow
+                                preferredDurations = prefNow
+                            } finally {
+                                busyPackages = busyPackages - appItem.packageName
+                            }
+                        }
+                    },
+                    onToggleSuspend = { appItem, shouldSuspend ->
+                        if (isBatchAppMutating || busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
                         errorMessage = null
                         jobHolder.appsRefreshJob?.cancel()
                         jobHolder.appsRequestId++
                         isRefreshingApps = false
                         busyPackages = busyPackages + appItem.packageName
                         scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                AppSuspensionManager.setPackageHiddenGuarded(
-                                    context = appContext,
-                                    packageName = appItem.packageName,
-                                    hidden = shouldHide,
-                                    allowSystemApp = false
-                                )
-                            }
-                            result.onSuccess {
-                                installedApps = installedApps.map { existing ->
-                                    if (existing.packageName == appItem.packageName) {
-                                        existing.copy(isHidden = shouldHide)
-                                    } else {
-                                        existing
+                            try {
+                                val suspendKey = CooldownManager.appSuspendLockKey(appItem.packageName)
+                                if (shouldSuspend) {
+                                    val result = withContext(Dispatchers.IO) {
+                                        if (appItem.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE &&
+                                            BrowserDnsPolicyManager.getBrowserDnsStatus(appContext).isBrowserLockArmed
+                                        ) {
+                                            Result.failure<Long>(
+                                                IllegalStateException(
+                                                    "Cannot suspend Google Chrome while Chrome-Only Browser Lock is armed."
+                                                )
+                                            )
+                                        } else {
+                                            val chosenMs = CooldownManager.getPreferredDurationMs(appContext, suspendKey)
+                                            val suspendRes = AppSuspensionManager.setPackageSuspended(
+                                                appContext,
+                                                appItem.packageName,
+                                                true
+                                            )
+                                            if (suspendRes.isSuccess) {
+                                                val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+                                                val admin = AppSuspensionManager.getAdminComponent(appContext)
+                                                val verified = runCatching {
+                                                    dpm?.isPackageSuspended(admin, appItem.packageName) == true
+                                                }.getOrDefault(false)
+                                                if (verified) {
+                                                    WatchdogPreferences.addUserSuspendedPackageDirectBoot(
+                                                        appContext,
+                                                        appItem.packageName
+                                                    )
+                                                    CooldownManager.cancelCooldown(appContext, suspendKey)
+                                                    CooldownManager.recordArmedDuration(appContext, suspendKey, chosenMs)
+                                                    Result.success(chosenMs)
+                                                } else {
+                                                    Result.failure(
+                                                        IllegalStateException("Android did not confirm suspension for ${appItem.label}.")
+                                                    )
+                                                }
+                                            } else {
+                                                Result.failure(
+                                                    suspendRes.exceptionOrNull()
+                                                        ?: IllegalStateException("Suspension failed for ${appItem.label}.")
+                                                )
+                                            }
+                                        }
+                                    }
+                                    result.onSuccess { chosenMs ->
+                                        installedApps = installedApps.map { existing ->
+                                            if (existing.packageName == appItem.packageName) {
+                                                existing.copy(isSuspended = true)
+                                            } else {
+                                                existing
+                                            }
+                                        }
+                                        armedDurations = armedDurations + (suspendKey to chosenMs)
+                                        pendingCooldowns = pendingCooldowns - suspendKey
+                                    }.onFailure { err ->
+                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                        errorMessage = err.localizedMessage ?: "Suspension update failed"
+                                    }
+                                } else {
+                                    // Unsuspending ALWAYS goes through per-app cooldown & browser_lock guard
+                                    val (errMsg, pendingNow, remNow, armedNow) = withContext(Dispatchers.IO) {
+                                        if (BrowserDnsPolicyManager.isManagedSecondaryBrowserWhileArmed(
+                                                appContext,
+                                                appItem.packageName
+                                            )
+                                        ) {
+                                            data class CooldownStartOut(
+                                                val err: String?,
+                                                val pending: Map<String, PendingCooldown>,
+                                                val rem: Map<String, Long>,
+                                                val armed: Map<String, Long>
+                                            )
+                                            val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                            CooldownStartOut(
+                                                "Cannot unsuspend ${appItem.label} while Chrome-Only Browser Lock is armed.",
+                                                p,
+                                                CooldownManager.computeRemainingMap(appContext, p),
+                                                CooldownManager.getAllArmedDurations(appContext)
+                                            )
+                                        } else {
+                                            if (!CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)) {
+                                                CooldownManager.recordArmedDuration(
+                                                    appContext,
+                                                    suspendKey,
+                                                    CooldownManager.DURATION_30S_MS
+                                                )
+                                            }
+                                            CooldownManager.startSnapshottedUnlockCooldown(
+                                                context = appContext,
+                                                lockKey = suspendKey,
+                                                fallbackDurationMs = CooldownManager.DURATION_30S_MS
+                                            )
+                                            val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                            data class CooldownStartOut(
+                                                val err: String?,
+                                                val pending: Map<String, PendingCooldown>,
+                                                val rem: Map<String, Long>,
+                                                val armed: Map<String, Long>
+                                            )
+                                            CooldownStartOut(
+                                                null,
+                                                p,
+                                                CooldownManager.computeRemainingMap(appContext, p),
+                                                CooldownManager.getAllArmedDurations(appContext)
+                                            )
+                                        }
+                                    }
+                                    pendingCooldowns = pendingNow
+                                    cooldownRemainingByKey = remNow
+                                    armedDurations = armedNow
+                                    if (errMsg != null) {
+                                        errorMessage = errMsg
                                     }
                                 }
-                            }.onFailure { err ->
-                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                errorMessage = err.localizedMessage ?: "Freeze update failed"
+                            } finally {
+                                busyPackages = busyPackages - appItem.packageName
                             }
-                            busyPackages = busyPackages - appItem.packageName
                         }
                     },
-                    onUnhideAllFrozen = {
-                        if (isUnhidingAll || busyPackages.isNotEmpty()) return@SuspendAppsTab
+                    onToggleFreeze = { appItem, shouldHide ->
+                        if (isBatchAppMutating || busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
                         errorMessage = null
                         jobHolder.appsRefreshJob?.cancel()
                         jobHolder.appsRequestId++
                         isRefreshingApps = false
-                        isUnhidingAll = true
+                        busyPackages = busyPackages + appItem.packageName
                         scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                AppSuspensionManager.unhideAllTrackedPackages(appContext)
+                            try {
+                                val freezeKey = CooldownManager.appFreezeLockKey(appItem.packageName)
+                                if (shouldHide) {
+                                    val result = withContext(Dispatchers.IO) {
+                                        if (appItem.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE &&
+                                            BrowserDnsPolicyManager.getBrowserDnsStatus(appContext).isBrowserLockArmed
+                                        ) {
+                                            Result.failure<Long>(
+                                                IllegalStateException(
+                                                    "Cannot freeze Google Chrome while Chrome-Only Browser Lock is armed."
+                                                )
+                                            )
+                                        } else {
+                                            val chosenMs = CooldownManager.getPreferredDurationMs(appContext, freezeKey)
+                                            val hideRes = AppSuspensionManager.setPackageHiddenGuarded(
+                                                context = appContext,
+                                                packageName = appItem.packageName,
+                                                hidden = true,
+                                                allowSystemApp = false
+                                            )
+                                            if (hideRes.isSuccess) {
+                                                CooldownManager.cancelCooldown(appContext, freezeKey)
+                                                CooldownManager.recordArmedDuration(appContext, freezeKey, chosenMs)
+                                                Result.success(chosenMs)
+                                            } else {
+                                                Result.failure(
+                                                    hideRes.exceptionOrNull()
+                                                        ?: IllegalStateException("Freeze failed for ${appItem.label}.")
+                                                )
+                                            }
+                                        }
+                                    }
+                                    result.onSuccess { chosenMs ->
+                                        installedApps = installedApps.map { existing ->
+                                            if (existing.packageName == appItem.packageName) {
+                                                existing.copy(isHidden = true)
+                                            } else {
+                                                existing
+                                            }
+                                        }
+                                        armedDurations = armedDurations + (freezeKey to chosenMs)
+                                        pendingCooldowns = pendingCooldowns - freezeKey
+                                    }.onFailure { err ->
+                                        isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                        errorMessage = err.localizedMessage ?: "Freeze update failed"
+                                    }
+                                } else {
+                                    // Unfreezing ALWAYS goes through per-app cooldown
+                                    val (pendingNow, remNow, armedNow) = withContext(Dispatchers.IO) {
+                                        if (!CooldownManager.hasRecordedArmedDuration(appContext, freezeKey)) {
+                                            CooldownManager.recordArmedDuration(
+                                                appContext,
+                                                freezeKey,
+                                                CooldownManager.DURATION_30S_MS
+                                            )
+                                        }
+                                        CooldownManager.startSnapshottedUnlockCooldown(
+                                            context = appContext,
+                                            lockKey = freezeKey,
+                                            fallbackDurationMs = CooldownManager.DURATION_30S_MS
+                                        )
+                                        val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                        Triple(
+                                            p,
+                                            CooldownManager.computeRemainingMap(appContext, p),
+                                            CooldownManager.getAllArmedDurations(appContext)
+                                        )
+                                    }
+                                    pendingCooldowns = pendingNow
+                                    cooldownRemainingByKey = remNow
+                                    armedDurations = armedNow
+                                }
+                            } finally {
+                                busyPackages = busyPackages - appItem.packageName
                             }
-                            result.onSuccess { summary ->
-                                val restoredSet = summary.restoredPackages.toSet()
-                                if (restoredSet.isNotEmpty()) {
+                        }
+                    },
+                    onConfirmAppCooldownUnlock = { appItem, isFreeze ->
+                        if (isBatchAppMutating || busyPackages.contains(appItem.packageName)) return@SuspendAppsTab
+                        errorMessage = null
+                        jobHolder.appsRefreshJob?.cancel()
+                        jobHolder.appsRequestId++
+                        isRefreshingApps = false
+                        busyPackages = busyPackages + appItem.packageName
+                        scope.launch {
+                            try {
+                                val key = if (isFreeze) {
+                                    CooldownManager.appFreezeLockKey(appItem.packageName)
+                                } else {
+                                    CooldownManager.appSuspendLockKey(appItem.packageName)
+                                }
+                                val (ok, errMsg, pendingNow, remNow, armedNow) = withContext(Dispatchers.IO) {
+                                    data class UnlockAppOut(
+                                        val ok: Boolean,
+                                        val err: String?,
+                                        val pending: Map<String, PendingCooldown>,
+                                        val rem: Map<String, Long>,
+                                        val armed: Map<String, Long>
+                                    )
+                                    if (!isFreeze &&
+                                        BrowserDnsPolicyManager.isManagedSecondaryBrowserWhileArmed(
+                                            appContext,
+                                            appItem.packageName
+                                        )
+                                    ) {
+                                        val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                        return@withContext UnlockAppOut(
+                                            false,
+                                            "Cannot unsuspend ${appItem.label} while Chrome-Only Browser Lock is armed.",
+                                            p,
+                                            CooldownManager.computeRemainingMap(appContext, p),
+                                            CooldownManager.getAllArmedDurations(appContext)
+                                        )
+                                    }
+                                    if (!CooldownManager.isReadyToUnlock(appContext, key)) {
+                                        val remMs = CooldownManager.getRemainingMs(appContext, key)
+                                        val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                        return@withContext UnlockAppOut(
+                                            false,
+                                            "Cooldown still active (${CooldownManager.formatRemainingTime(remMs)} remaining).",
+                                            p,
+                                            CooldownManager.computeRemainingMap(appContext, p),
+                                            CooldownManager.getAllArmedDurations(appContext)
+                                        )
+                                    }
+                                    val opRes = if (isFreeze) {
+                                        AppSuspensionManager.setPackageHiddenGuarded(
+                                            context = appContext,
+                                            packageName = appItem.packageName,
+                                            hidden = false,
+                                            allowSystemApp = false
+                                        )
+                                    } else {
+                                        val res = AppSuspensionManager.setPackageSuspended(
+                                            appContext,
+                                            appItem.packageName,
+                                            false
+                                        )
+                                        if (res.isSuccess) {
+                                            val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+                                            val admin = AppSuspensionManager.getAdminComponent(appContext)
+                                            val stillSusp = runCatching {
+                                                dpm?.isPackageSuspended(admin, appItem.packageName) == true
+                                            }.getOrDefault(false)
+                                            if (stillSusp) {
+                                                Result.failure(
+                                                    IllegalStateException("Android did not clear suspension for ${appItem.label}.")
+                                                )
+                                            } else {
+                                                WatchdogPreferences.removeUserSuspendedPackageDirectBoot(
+                                                    appContext,
+                                                    appItem.packageName
+                                                )
+                                                Result.success(Unit)
+                                            }
+                                        } else {
+                                            res
+                                        }
+                                    }
+                                    if (opRes.isSuccess) {
+                                        CooldownManager.consumeAndClearCooldown(appContext, key)
+                                        CooldownManager.clearArmedDuration(appContext, key)
+                                    }
+                                    val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                    UnlockAppOut(
+                                        opRes.isSuccess,
+                                        opRes.exceptionOrNull()?.localizedMessage,
+                                        p,
+                                        CooldownManager.computeRemainingMap(appContext, p),
+                                        CooldownManager.getAllArmedDurations(appContext)
+                                    )
+                                }
+                                pendingCooldowns = pendingNow
+                                cooldownRemainingByKey = remNow
+                                armedDurations = armedNow
+                                if (ok) {
                                     installedApps = installedApps.map { existing ->
-                                        if (restoredSet.contains(existing.packageName)) {
-                                            existing.copy(isHidden = false)
+                                        if (existing.packageName == appItem.packageName) {
+                                            if (isFreeze) existing.copy(isHidden = false) else existing.copy(isSuspended = false)
                                         } else {
                                             existing
                                         }
                                     }
+                                } else if (errMsg != null) {
+                                    isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
+                                    errorMessage = errMsg
                                 }
-                                if (summary.failedPackages.isNotEmpty()) {
-                                    errorMessage =
-                                        "Unhid ${summary.restoredPackages.size} app(s); failed: ${summary.failedPackages.joinToString(", ")}"
-                                }
-                                triggerAppsRefresh(showSystemApps)
-                            }.onFailure { err ->
-                                isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-                                errorMessage = err.localizedMessage ?: "Failed to unhide frozen apps"
+                            } finally {
+                                busyPackages = busyPackages - appItem.packageName
                             }
-                            isUnhidingAll = false
+                        }
+                    },
+                    onCancelAppCooldown = { pkg, isFreeze ->
+                        if (isBatchAppMutating || busyPackages.contains(pkg)) return@SuspendAppsTab
+                        errorMessage = null
+                        busyPackages = busyPackages + pkg
+                        scope.launch {
+                            try {
+                                val key = if (isFreeze) {
+                                    CooldownManager.appFreezeLockKey(pkg)
+                                } else {
+                                    CooldownManager.appSuspendLockKey(pkg)
+                                }
+                                val (pendingNow, remNow) = withContext(Dispatchers.IO) {
+                                    CooldownManager.cancelCooldown(appContext, key)
+                                    val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                    p to CooldownManager.computeRemainingMap(appContext, p)
+                                }
+                                pendingCooldowns = pendingNow
+                                cooldownRemainingByKey = remNow
+                            } finally {
+                                busyPackages = busyPackages - pkg
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f)
@@ -1691,6 +2484,7 @@ private fun FocusLockApp(
                     packageName = appContext.packageName,
                     lockSpecs = lockSpecs,
                     systemPolicyStatus = systemPolicyStatus,
+                    recoveryStatus = recoveryStatus,
                     bootShieldEnabled = bootShieldEnabled,
                     hideBootShieldExitButton = hideBootShieldExitButton,
                     preferredDurations = preferredDurations,
@@ -1699,10 +2493,12 @@ private fun FocusLockApp(
                     cooldownRemainingByKey = cooldownRemainingByKey,
                     busyLockKeys = busyLockKeys,
                     isBatchArming = isBatchArming,
+                    isRecoveryBusy = isRecoveryBusy,
                     batchExpanded = batchExpanded,
                     batchDurationMs = batchDurationMs,
                     batchSelectedKeys = batchSelectedKeys,
                     dnsHostInput = dnsHostInput,
+                    dnsCustomMode = dnsCustomMode,
                     showExitLockTaskButton = showExitLockTaskButton,
                     isLockTaskActive = isLockTaskActive,
                     isLockTaskStarting = isLockTaskStarting,
@@ -1718,7 +2514,20 @@ private fun FocusLockApp(
                     onToggleBatchKey = { lockKey ->
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
                         val spec = lockSpecs.firstOrNull { it.lockKey == lockKey } ?: return@LocksTab
-                        if (spec.isArmed || !spec.canArm) return@LocksTab
+                        if (!spec.isSupported) return@LocksTab
+                        val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+                        val resolvedTargetMs = CooldownManager.resolveLockDurationMs(lockKey, batchDurationMs)
+                        val existingSnapMs = CooldownManager.resolveLockDurationMs(
+                            lockKey,
+                            pendingCooldowns[lockKey]?.durationMs
+                                ?: armedDurations[lockKey]
+                                ?: preferredDurations[lockKey]
+                                ?: CooldownManager.defaultDurationForLockKey(lockKey)
+                        )
+                        val eligibleArm = !spec.isArmed && spec.canArm &&
+                            (lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions)
+                        val eligibleRatchet = spec.isArmed && resolvedTargetMs > existingSnapMs
+                        if (!eligibleArm && !eligibleRatchet) return@LocksTab
                         batchSelectedKeys = if (batchSelectedKeys.contains(lockKey)) {
                             batchSelectedKeys - lockKey
                         } else {
@@ -1727,8 +2536,25 @@ private fun FocusLockApp(
                     },
                     onSelectAllSafeBatch = {
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
+                        val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
                         batchSelectedKeys = lockSpecs
-                            .filter { !it.isArmed && it.canArm && !it.excludedFromSafeBatch }
+                            .filter { spec ->
+                                if (spec.excludedFromSafeBatch || !spec.isSupported) return@filter false
+                                if (!spec.isArmed) {
+                                    spec.canArm &&
+                                        (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions)
+                                } else {
+                                    val targetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
+                                    val currentMs = CooldownManager.resolveLockDurationMs(
+                                        spec.lockKey,
+                                        pendingCooldowns[spec.lockKey]?.durationMs
+                                            ?: armedDurations[spec.lockKey]
+                                            ?: preferredDurations[spec.lockKey]
+                                            ?: CooldownManager.defaultDurationForLockKey(spec.lockKey)
+                                    )
+                                    targetMs > currentMs
+                                }
+                            }
                             .map { it.lockKey }
                             .toSet()
                     },
@@ -1738,13 +2564,29 @@ private fun FocusLockApp(
                     },
                     onRequestBatchArm = {
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
-                        val eligibleKeys = lockSpecs
-                            .filter { !it.isArmed && it.canArm && batchSelectedKeys.contains(it.lockKey) }
-                            .map { it.lockKey }
-                        if (eligibleKeys.isEmpty()) return@LocksTab
+                        val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+                        val eligibleSpecs = lockSpecs.filter { spec ->
+                            if (!batchSelectedKeys.contains(spec.lockKey) || !spec.isSupported) return@filter false
+                            if (!spec.isArmed) {
+                                spec.canArm &&
+                                    (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions)
+                            } else {
+                                val targetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
+                                val currentMs = CooldownManager.resolveLockDurationMs(
+                                    spec.lockKey,
+                                    pendingCooldowns[spec.lockKey]?.durationMs
+                                        ?: armedDurations[spec.lockKey]
+                                        ?: preferredDurations[spec.lockKey]
+                                        ?: CooldownManager.defaultDurationForLockKey(spec.lockKey)
+                                )
+                                targetMs > currentMs
+                            }
+                        }
+                        if (eligibleSpecs.isEmpty()) return@LocksTab
+                        val eligibleKeys = eligibleSpecs.map { it.lockKey }
 
-                        val dnsIncluded = eligibleKeys.contains(CooldownManager.LOCK_KEY_DNS)
-                        val validatedDnsHost = if (dnsIncluded) {
+                        val dnsSpecBeingArmed = eligibleSpecs.any { it.lockKey == CooldownManager.LOCK_KEY_DNS && !it.isArmed }
+                        val validatedDnsHost = if (dnsSpecBeingArmed) {
                             val validation = BrowserDnsPolicyManager.validateDotHostname(dnsHostInput)
                             if (!validation.isValid) {
                                 errorMessage = "Private DNS & VPN Lock: ${validation.errorMessage ?: "Invalid DoT hostname"}"
@@ -1755,46 +2597,93 @@ private fun FocusLockApp(
                             null
                         }
 
-                        val adbIncluded = eligibleKeys.contains(CooldownManager.LOCK_KEY_ADB)
-                        val resolvedInstallBatchMs = CooldownManager.resolveLockDurationMs(
-                            CooldownManager.LOCK_KEY_INSTALL,
-                            batchDurationMs
-                        )
-                        val installHighIncluded = eligibleKeys.contains(CooldownManager.LOCK_KEY_INSTALL) &&
-                            resolvedInstallBatchMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS
-                        val resolvedDnsBatchMs = CooldownManager.resolveLockDurationMs(
-                            CooldownManager.LOCK_KEY_DNS,
-                            batchDurationMs
-                        )
-                        val dnsHighIncluded = dnsIncluded &&
-                            resolvedDnsBatchMs >= CooldownManager.DNS_LOCK_CONFIRM_MIN_DURATION_MS
+                        var armCount = 0
+                        var ratchetCount = 0
+                        val highImpactItems = ArrayList<BatchHighImpactItem>()
+                        for (spec in eligibleSpecs) {
+                            val targetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
+                            val prevMs = if (spec.isArmed) {
+                                CooldownManager.resolveLockDurationMs(
+                                    spec.lockKey,
+                                    pendingCooldowns[spec.lockKey]?.durationMs
+                                        ?: armedDurations[spec.lockKey]
+                                        ?: preferredDurations[spec.lockKey]
+                                        ?: CooldownManager.defaultDurationForLockKey(spec.lockKey)
+                                )
+                            } else {
+                                null
+                            }
+                            if (spec.isArmed) ratchetCount++ else armCount++
+                            val isHighImpactOp = when {
+                                spec.lockKey == CooldownManager.LOCK_KEY_ADB -> true
+                                spec.lockKey == CooldownManager.LOCK_KEY_APPS_CONTROL -> true
+                                spec.isArmed && HIGH_IMPACT_RATCHET_KEYS.contains(spec.lockKey) -> true
+                                spec.lockKey == CooldownManager.LOCK_KEY_INSTALL &&
+                                    targetMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS -> true
+                                spec.lockKey == CooldownManager.LOCK_KEY_UNKNOWN_SOURCES &&
+                                    targetMs >= CooldownManager.UNKNOWN_SOURCES_CONFIRM_MIN_DURATION_MS -> true
+                                spec.lockKey == CooldownManager.LOCK_KEY_DNS &&
+                                    targetMs >= CooldownManager.DNS_LOCK_CONFIRM_MIN_DURATION_MS -> true
+                                else -> false
+                            }
+                            if (isHighImpactOp) {
+                                highImpactItems.add(
+                                    BatchHighImpactItem(
+                                        lockKey = spec.lockKey,
+                                        title = lockDisplayTitle(spec.lockKey),
+                                        targetDurationMs = targetMs,
+                                        isRatchetUp = spec.isArmed,
+                                        previousDurationMs = prevMs,
+                                        cancelsCooldown = spec.isArmed && pendingCooldowns.containsKey(spec.lockKey)
+                                    )
+                                )
+                            }
+                        }
 
-                        if (adbIncluded || installHighIncluded || dnsHighIncluded) {
+                        if (highImpactItems.isNotEmpty()) {
                             pendingConfirmation = PendingArmConfirmation.BatchHighImpact(
                                 selectedLockKeys = eligibleKeys,
+                                armCount = armCount,
+                                ratchetCount = ratchetCount,
                                 batchDurationMs = batchDurationMs,
-                                adbResolvedMs = if (adbIncluded) {
-                                    CooldownManager.resolveLockDurationMs(
-                                        CooldownManager.LOCK_KEY_ADB,
-                                        batchDurationMs
-                                    )
-                                } else {
-                                    null
-                                },
-                                installResolvedMs = if (installHighIncluded) resolvedInstallBatchMs else null,
-                                dnsResolvedMs = if (dnsHighIncluded) resolvedDnsBatchMs else null,
+                                highImpactItems = highImpactItems,
                                 dnsHostname = validatedDnsHost,
-                                isAdbAlreadyArmed = systemPolicyStatus.isAdbLockArmed,
-                                isInstallAlreadyArmed = systemPolicyStatus.isInstallLockArmed
+                                isAdbEffective = systemPolicyStatus.isAdbLockArmed ||
+                                    eligibleKeys.contains(CooldownManager.LOCK_KEY_ADB),
+                                isInstallEffective = systemPolicyStatus.isInstallLockArmed ||
+                                    eligibleKeys.contains(CooldownManager.LOCK_KEY_INSTALL)
                             )
                         } else {
-                            executeBatchArm(eligibleKeys, batchDurationMs, validatedDnsHost)
+                            executeBatchArmAndRatchet(eligibleKeys, batchDurationMs, validatedDnsHost)
                         }
                     },
                     onSelectLockDuration = { lockKey, nextDurationMs ->
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(lockKey)) return@LocksTab
                         val spec = lockSpecs.firstOrNull { it.lockKey == lockKey } ?: return@LocksTab
-                        if (spec.isArmed || pendingCooldowns.containsKey(lockKey)) return@LocksTab
+                        val isLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey)
+                        if (isLocked) {
+                            val currentArmedMs = CooldownManager.resolveLockDurationMs(
+                                lockKey,
+                                pendingCooldowns[lockKey]?.durationMs
+                                    ?: armedDurations[lockKey]
+                                    ?: preferredDurations[lockKey]
+                                    ?: CooldownManager.defaultDurationForLockKey(lockKey)
+                            )
+                            val resolvedNextMs = CooldownManager.resolveLockDurationMs(lockKey, nextDurationMs)
+                            if (resolvedNextMs <= currentArmedMs) return@LocksTab
+                            if (HIGH_IMPACT_RATCHET_KEYS.contains(lockKey)) {
+                                pendingConfirmation = PendingArmConfirmation.SingleRatchetUp(
+                                    lockKey = lockKey,
+                                    title = lockDisplayTitle(lockKey),
+                                    fromDurationMs = currentArmedMs,
+                                    toDurationMs = resolvedNextMs,
+                                    cancelsActiveCooldown = pendingCooldowns.containsKey(lockKey)
+                                )
+                            } else {
+                                executeSingleRatchet(lockKey, resolvedNextMs)
+                            }
+                            return@LocksTab
+                        }
                         errorMessage = null
                         jobHolder.refreshJob?.cancel()
                         jobHolder.policyRequestId++
@@ -1844,6 +2733,20 @@ private fun FocusLockApp(
                                     pendingConfirmation = PendingArmConfirmation.SingleInstall(
                                         resolvedDurationMs = resolvedMs,
                                         isAdbAlreadyArmed = systemPolicyStatus.isAdbLockArmed
+                                    )
+                                }
+
+                                lockKey == CooldownManager.LOCK_KEY_UNKNOWN_SOURCES &&
+                                    resolvedMs >= CooldownManager.UNKNOWN_SOURCES_CONFIRM_MIN_DURATION_MS -> {
+                                    pendingConfirmation = PendingArmConfirmation.SingleUnknownSources(
+                                        resolvedDurationMs = resolvedMs,
+                                        isAdbAlreadyArmed = systemPolicyStatus.isAdbLockArmed
+                                    )
+                                }
+
+                                lockKey == CooldownManager.LOCK_KEY_APPS_CONTROL -> {
+                                    pendingConfirmation = PendingArmConfirmation.SingleAppsControl(
+                                        resolvedDurationMs = resolvedMs
                                     )
                                 }
 
@@ -1922,7 +2825,6 @@ private fun FocusLockApp(
                         scope.launch {
                             try {
                                 val snapshot = withContext(Dispatchers.IO) {
-                                    // Cancel pending unlock only; NEVER clear armed duration snapshot on cancel
                                     CooldownManager.cancelCooldown(appContext, lockKey)
                                     loadFullLockSnapshotOnIo(appContext)
                                 }
@@ -1959,6 +2861,30 @@ private fun FocusLockApp(
                                 }
                             } finally {
                                 busyLockKeys = busyLockKeys - lockKey
+                            }
+                        }
+                    },
+                    onUpdateProtectedCompanions = { nextPackages ->
+                        val shieldKey = CooldownManager.LOCK_KEY_COMPANION_SHIELD
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(shieldKey)) {
+                            return@LocksTab
+                        }
+                        errorMessage = null
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + shieldKey
+                        scope.launch {
+                            try {
+                                val (res, snapshot) = withContext(Dispatchers.IO) {
+                                    val out = SystemPolicyManager.updateProtectedCompanions(appContext, nextPackages)
+                                    out to loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                                if (!res.success) {
+                                    errorMessage = res.errorMessage ?: "Failed to update protected companions."
+                                }
+                            } finally {
+                                busyLockKeys = busyLockKeys - shieldKey
                             }
                         }
                     },
@@ -2000,6 +2926,13 @@ private fun FocusLockApp(
                         }
                         dnsHostEditedLocally = true
                         dnsHostInput = nextHost
+                        val validation = BrowserDnsPolicyManager.validateDotHostname(nextHost)
+                        if (validation.isValid) {
+                            val validHost = validation.normalizedHost
+                            scope.launch(Dispatchers.IO) {
+                                BrowserDnsPolicyManager.savePreferredDnsHost(appContext, validHost)
+                            }
+                        }
                     },
                     onSelectDnsPresetHost = { presetHost ->
                         val dnsKey = CooldownManager.LOCK_KEY_DNS
@@ -2011,6 +2944,7 @@ private fun FocusLockApp(
                             return@LocksTab
                         }
                         errorMessage = null
+                        dnsCustomMode = false
                         dnsHostEditedLocally = false
                         dnsHostInput = presetHost
                         jobHolder.refreshJob?.cancel()
@@ -2029,6 +2963,171 @@ private fun FocusLockApp(
                                 }
                             } finally {
                                 busyLockKeys = busyLockKeys - dnsKey
+                            }
+                        }
+                    },
+                    onSelectDnsCustomMode = {
+                        val dnsKey = CooldownManager.LOCK_KEY_DNS
+                        if (!hasLoadedPolicyOnce || isBatchArming ||
+                            busyLockKeys.contains(dnsKey) ||
+                            systemPolicyStatus.isDnsLockArmed ||
+                            pendingCooldowns.containsKey(dnsKey)
+                        ) {
+                            return@LocksTab
+                        }
+                        errorMessage = null
+                        dnsCustomMode = true
+                        dnsHostEditedLocally = true
+                        val trimmed = dnsHostInput.trim().lowercase()
+                        if (trimmed == BrowserDnsPolicyManager.DNS_HOST_ADGUARD_FAMILY ||
+                            trimmed == BrowserDnsPolicyManager.DNS_HOST_CLOUDFLARE_FAMILY
+                        ) {
+                            dnsHostInput = ""
+                        }
+                    },
+                    onSelectRecoveryGuardDuration = { nextMs ->
+                        val recKey = CooldownManager.LOCK_KEY_RECOVERY_KEY
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy || isBatchArming) return@LocksTab
+                        errorMessage = null
+                        isRecoveryBusy = true
+                        scope.launch {
+                            try {
+                                val (errMsg, snapshot) = withContext(Dispatchers.IO) {
+                                    val err = if (EmergencyRecoveryManager.isRecoveryEnabled(appContext)) {
+                                        val r = CooldownManager.ratchetArmedDurationUp(appContext, recKey, nextMs)
+                                        if (r.success) null else r.errorMessage
+                                    } else {
+                                        CooldownManager.setPreferredDurationMs(appContext, recKey, nextMs)
+                                        null
+                                    }
+                                    err to loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                                if (errMsg != null) errorMessage = errMsg
+                            } finally {
+                                isRecoveryBusy = false
+                            }
+                        }
+                    },
+                    onOpenGenerateRecoverySetup = {
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy) return@LocksTab
+                        errorMessage = null
+                        isRecoveryBusy = true
+                        scope.launch {
+                            try {
+                                val generated = withContext(Dispatchers.Default) {
+                                    EmergencyRecoveryManager.generateNewRecoveryKey()
+                                }
+                                val guardMs = CooldownManager.resolveLockDurationMs(
+                                    CooldownManager.LOCK_KEY_RECOVERY_KEY,
+                                    preferredDurations[CooldownManager.LOCK_KEY_RECOVERY_KEY]
+                                        ?: CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS
+                                )
+                                setupKeyModalState = SetupKeyModalState(
+                                    formattedKey = generated,
+                                    isRotation = false,
+                                    guardDurationMs = guardMs
+                                )
+                            } finally {
+                                isRecoveryBusy = false
+                            }
+                        }
+                    },
+                    onOpenEmergencyUnlock = {
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy) return@LocksTab
+                        emergencyUnlockError = null
+                        showEmergencyUnlockDialog = true
+                    },
+                    onOpenVerifyCurrentForDisable = {
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy) return@LocksTab
+                        verifyCurrentError = null
+                        verifyCurrentDialogMode = VerifyCurrentMode.DISABLE
+                    },
+                    onOpenVerifyCurrentForRotate = {
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy) return@LocksTab
+                        verifyCurrentError = null
+                        verifyCurrentDialogMode = VerifyCurrentMode.ROTATE
+                    },
+                    onStartRecoveryGuardCooldown = {
+                        val recKey = CooldownManager.LOCK_KEY_RECOVERY_KEY
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy) return@LocksTab
+                        errorMessage = null
+                        isRecoveryBusy = true
+                        scope.launch {
+                            try {
+                                val snapshot = withContext(Dispatchers.IO) {
+                                    CooldownManager.startSnapshottedUnlockCooldown(
+                                        context = appContext,
+                                        lockKey = recKey,
+                                        fallbackDurationMs = CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS,
+                                        minDurationMs = CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS
+                                    )
+                                    loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                            } finally {
+                                isRecoveryBusy = false
+                            }
+                        }
+                    },
+                    onCancelRecoveryGuardCooldown = {
+                        val recKey = CooldownManager.LOCK_KEY_RECOVERY_KEY
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy) return@LocksTab
+                        errorMessage = null
+                        isRecoveryBusy = true
+                        scope.launch {
+                            try {
+                                val snapshot = withContext(Dispatchers.IO) {
+                                    CooldownManager.cancelCooldown(appContext, recKey)
+                                    loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                            } finally {
+                                isRecoveryBusy = false
+                            }
+                        }
+                    },
+                    onConfirmCooldownDisableRecovery = {
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy) return@LocksTab
+                        errorMessage = null
+                        isRecoveryBusy = true
+                        scope.launch {
+                            try {
+                                val (res, snapshot) = withContext(Dispatchers.IO) {
+                                    val r = EmergencyRecoveryManager.disableRecoveryKeyAfterCooldown(appContext)
+                                    r to loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                                if (!res.success) {
+                                    errorMessage = res.errorMessage ?: "Failed to disable recovery key."
+                                }
+                            } finally {
+                                isRecoveryBusy = false
+                            }
+                        }
+                    },
+                    onConfirmCooldownRotateRecovery = {
+                        if (!hasLoadedPolicyOnce || isRecoveryBusy) return@LocksTab
+                        errorMessage = null
+                        isRecoveryBusy = true
+                        scope.launch {
+                            try {
+                                val generated = withContext(Dispatchers.Default) {
+                                    EmergencyRecoveryManager.generateNewRecoveryKey()
+                                }
+                                val guardMs = CooldownManager.resolveLockDurationMs(
+                                    CooldownManager.LOCK_KEY_RECOVERY_KEY,
+                                    preferredDurations[CooldownManager.LOCK_KEY_RECOVERY_KEY]
+                                        ?: CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS
+                                )
+                                setupKeyModalState = SetupKeyModalState(
+                                    formattedKey = generated,
+                                    isRotation = true,
+                                    guardDurationMs = guardMs,
+                                    viaCooldown = true
+                                )
+                            } finally {
+                                isRecoveryBusy = false
                             }
                         }
                     },
@@ -2066,6 +3165,20 @@ private fun FocusLockApp(
                         )
                     }
 
+                    is PendingArmConfirmation.SingleUnknownSources -> {
+                        executeSingleArm(
+                            CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
+                            confirmation.resolvedDurationMs
+                        )
+                    }
+
+                    is PendingArmConfirmation.SingleAppsControl -> {
+                        executeSingleArm(
+                            CooldownManager.LOCK_KEY_APPS_CONTROL,
+                            confirmation.resolvedDurationMs
+                        )
+                    }
+
                     is PendingArmConfirmation.SingleDns -> {
                         executeSingleArm(
                             CooldownManager.LOCK_KEY_DNS,
@@ -2074,12 +3187,188 @@ private fun FocusLockApp(
                         )
                     }
 
+                    is PendingArmConfirmation.SingleRatchetUp -> {
+                        executeSingleRatchet(
+                            confirmation.lockKey,
+                            confirmation.toDurationMs
+                        )
+                    }
+
                     is PendingArmConfirmation.BatchHighImpact -> {
-                        executeBatchArm(
+                        executeBatchArmAndRatchet(
                             confirmation.selectedLockKeys,
                             confirmation.batchDurationMs,
                             confirmation.dnsHostname
                         )
+                    }
+                }
+            }
+        )
+    }
+
+    setupKeyModalState?.let { modal ->
+        RecoveryKeySetupDialog(
+            formattedKey = modal.formattedKey,
+            isRotation = modal.isRotation,
+            guardDurationMs = modal.guardDurationMs,
+            isBusy = isRecoveryBusy,
+            onDismiss = {
+                if (!isRecoveryBusy) {
+                    setupKeyModalState = null
+                }
+            },
+            onConfirmActivated = {
+                if (isRecoveryBusy) return@RecoveryKeySetupDialog
+                isRecoveryBusy = true
+                errorMessage = null
+                scope.launch {
+                    try {
+                        val (res, snapshot) = withContext(Dispatchers.IO) {
+                            val r = when {
+                                !modal.isRotation -> EmergencyRecoveryManager.activateInitialRecoveryKey(
+                                    context = appContext,
+                                    formattedKey = modal.formattedKey,
+                                    guardDurationMs = modal.guardDurationMs
+                                )
+                                modal.viaCooldown -> EmergencyRecoveryManager.rotateRecoveryKeyAfterCooldown(
+                                    context = appContext,
+                                    newFormattedKey = modal.formattedKey,
+                                    requestedGuardDurationMs = modal.guardDurationMs
+                                )
+                                else -> EmergencyRecoveryManager.rotateRecoveryKeyWithCurrentKey(
+                                    context = appContext,
+                                    currentKeyInput = modal.verifiedCurrentKeyInput ?: "",
+                                    newFormattedKey = modal.formattedKey,
+                                    requestedGuardDurationMs = modal.guardDurationMs
+                                )
+                            }
+                            r to loadFullLockSnapshotOnIo(appContext)
+                        }
+                        applyLockSnapshot(snapshot)
+                        setupKeyModalState = null
+                        if (!res.success) {
+                            errorMessage = res.errorMessage ?: "Failed to activate recovery key."
+                        }
+                    } finally {
+                        isRecoveryBusy = false
+                    }
+                }
+            }
+        )
+    }
+
+    if (showEmergencyUnlockDialog) {
+        EmergencyRecoveryUnlockDialog(
+            recoveryStatus = recoveryStatus,
+            isBusy = isRecoveryBusy,
+            errorText = emergencyUnlockError,
+            onDismiss = {
+                if (!isRecoveryBusy) {
+                    showEmergencyUnlockDialog = false
+                    emergencyUnlockError = null
+                }
+            },
+            onSubmit = { candidateInput, scopeChoice ->
+                if (isRecoveryBusy) return@EmergencyRecoveryUnlockDialog
+                isRecoveryBusy = true
+                emergencyUnlockError = null
+                errorMessage = null
+                scope.launch {
+                    try {
+                        val (res, snapshot) = withContext(Dispatchers.IO) {
+                            val r = EmergencyRecoveryManager.verifyAndExecuteEmergencyRecovery(
+                                context = appContext,
+                                candidateInput = candidateInput,
+                                scope = scopeChoice
+                            )
+                            r to loadFullLockSnapshotOnIo(appContext)
+                        }
+                        applyLockSnapshot(snapshot)
+                        if (res.success) {
+                            showEmergencyUnlockDialog = false
+                            emergencyUnlockError = null
+                            if (busyPackages.isEmpty()) {
+                                triggerAppsRefresh(showSystemApps)
+                            }
+                        } else {
+                            emergencyUnlockError = res.errorMessage ?: "Emergency recovery failed."
+                            if (res.releasedLocks.isNotEmpty() && busyPackages.isEmpty()) {
+                                triggerAppsRefresh(showSystemApps)
+                            }
+                        }
+                    } finally {
+                        isRecoveryBusy = false
+                    }
+                }
+            }
+        )
+    }
+
+    verifyCurrentDialogMode?.let { mode ->
+        RecoveryVerifyCurrentKeyDialog(
+            isRotateAction = mode == VerifyCurrentMode.ROTATE,
+            recoveryStatus = recoveryStatus,
+            isBusy = isRecoveryBusy,
+            errorText = verifyCurrentError,
+            onDismiss = {
+                if (!isRecoveryBusy) {
+                    verifyCurrentDialogMode = null
+                    verifyCurrentError = null
+                }
+            },
+            onSubmit = { currentInput ->
+                if (isRecoveryBusy) return@RecoveryVerifyCurrentKeyDialog
+                isRecoveryBusy = true
+                verifyCurrentError = null
+                errorMessage = null
+                scope.launch {
+                    try {
+                        if (mode == VerifyCurrentMode.DISABLE) {
+                            val (res, snapshot) = withContext(Dispatchers.IO) {
+                                val r = EmergencyRecoveryManager.disableRecoveryKeyWithCurrentKey(
+                                    appContext,
+                                    currentInput
+                                )
+                                r to loadFullLockSnapshotOnIo(appContext)
+                            }
+                            applyLockSnapshot(snapshot)
+                            if (res.success) {
+                                verifyCurrentDialogMode = null
+                                verifyCurrentError = null
+                            } else {
+                                verifyCurrentError = res.errorMessage ?: "Verification failed."
+                            }
+                        } else {
+                            val verifyRes = withContext(Dispatchers.IO) {
+                                EmergencyRecoveryManager.verifyCurrentKeyOnly(appContext, currentInput)
+                            }
+                            recoveryStatus = verifyRes.status
+                            if (verifyRes.success) {
+                                val generated = withContext(Dispatchers.Default) {
+                                    EmergencyRecoveryManager.generateNewRecoveryKey()
+                                }
+                                val guardMs = maxOf(
+                                    CooldownManager.getArmedDurationMs(
+                                        appContext,
+                                        CooldownManager.LOCK_KEY_RECOVERY_KEY
+                                    ),
+                                    CooldownManager.MINIMUM_HIGH_SECURITY_DURATION_MS
+                                )
+                                verifyCurrentDialogMode = null
+                                verifyCurrentError = null
+                                setupKeyModalState = SetupKeyModalState(
+                                    formattedKey = generated,
+                                    isRotation = true,
+                                    guardDurationMs = guardMs,
+                                    verifiedCurrentKeyInput = currentInput,
+                                    viaCooldown = false
+                                )
+                            } else {
+                                verifyCurrentError = verifyRes.errorMessage ?: "Verification failed."
+                            }
+                        }
+                    } finally {
+                        isRecoveryBusy = false
                     }
                 }
             }
@@ -2246,161 +3535,7 @@ private fun AccessibilityServiceRow(
 }
 
 @Composable
-private fun SuspendAppsTab(
-    isDeviceOwner: Boolean,
-    isInitialLoading: Boolean,
-    isRefreshing: Boolean,
-    showSystemApps: Boolean,
-    searchQuery: String,
-    showSuspendedOnly: Boolean,
-    packageName: String,
-    apps: List<InstalledAppItem>,
-    hiddenPackages: Set<String>,
-    busyPackages: Set<String>,
-    isUnhidingAll: Boolean,
-    onSearchQueryChange: (String) -> Unit,
-    onToggleShowSuspendedOnly: () -> Unit,
-    onToggleShowSystem: () -> Unit,
-    onToggleSuspend: (InstalledAppItem, Boolean) -> Unit,
-    onToggleFreeze: (InstalledAppItem, Boolean) -> Unit,
-    onUnhideAllFrozen: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val suspendedCount by remember(apps) {
-        derivedStateOf { apps.count { it.isSuspended } }
-    }
-
-    val filteredApps by remember(apps, searchQuery, showSuspendedOnly) {
-        derivedStateOf {
-            val q = searchQuery.trim().lowercase()
-            apps.filter { app ->
-                val matchesFilter = !showSuspendedOnly || app.isSuspended || app.isHidden
-                val matchesQuery = q.isEmpty() ||
-                    app.label.lowercase().contains(q) ||
-                    app.packageName.lowercase().contains(q)
-                matchesFilter && matchesQuery
-            }
-        }
-    }
-
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        if (!isDeviceOwner) {
-            InfoBanner(
-                title = "Device Owner Required for App Suspension",
-                body = "Read-only preview. When ready to switch from OwnDroid:\nadb shell dpm set-device-owner $packageName/.DeviceOwnerReceiver",
-                accentColor = AccentAmber
-            )
-        }
-
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchQueryChange,
-            placeholder = { Text("Search apps or package name...", fontSize = 13.sp) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterPill(
-                label = if (showSystemApps) "SYSTEM APPS: ON" else "SYSTEM APPS: OFF",
-                active = showSystemApps,
-                enabled = busyPackages.isEmpty() && !isUnhidingAll,
-                modifier = Modifier.weight(1f),
-                onClick = onToggleShowSystem
-            )
-            FilterPill(
-                label = if (showSuspendedOnly) "FILTER: SUSPENDED" else "FILTER: ALL",
-                active = showSuspendedOnly,
-                enabled = true,
-                modifier = Modifier.weight(1f),
-                onClick = onToggleShowSuspendedOnly
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "SUSPENDED: $suspendedCount / ${apps.size}  |  Frozen apps: ${hiddenPackages.size}",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = if (hiddenPackages.isNotEmpty()) AccentAmber else TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-            )
-            if (isRefreshing) {
-                Text(
-                    text = "REFRESHING...",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    color = AccentAmber,
-                    maxLines = 1
-                )
-            }
-        }
-
-        if (hiddenPackages.isNotEmpty()) {
-            Button(
-                onClick = onUnhideAllFrozen,
-                enabled = isDeviceOwner && !isUnhidingAll && busyPackages.isEmpty(),
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
-            ) {
-                Text(
-                    if (isUnhidingAll) {
-                        "Unhiding Frozen Apps..."
-                    } else {
-                        "Unhide All Frozen Apps (${hiddenPackages.size})"
-                    }
-                )
-            }
-        }
-
-        if (isInitialLoading) {
-            Text(
-                text = if (showSystemApps) "Loading installed & system packages..." else "Loading installed apps...",
-                color = TextMuted,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(top = 12.dp)
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 12.dp)
-            ) {
-                items(
-                    items = filteredApps,
-                    key = { it.packageName },
-                    contentType = { "app_row" }
-                ) { app ->
-                    val isBusy = busyPackages.contains(app.packageName)
-                    AppSuspendRow(
-                        item = app,
-                        showSystemBadge = showSystemApps && app.isSystemApp,
-                        enabled = isDeviceOwner && !isBusy && !isUnhidingAll,
-                        onToggle = { shouldSuspend -> onToggleSuspend(app, shouldSuspend) },
-                        onToggleFreeze = { shouldHide -> onToggleFreeze(app, shouldHide) }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun FilterPill(
+internal fun FilterPill(
     label: String,
     active: Boolean,
     enabled: Boolean,
@@ -2432,149 +3567,13 @@ private fun FilterPill(
 }
 
 @Composable
-private fun AppSuspendRow(
-    item: InstalledAppItem,
-    showSystemBadge: Boolean,
-    enabled: Boolean,
-    onToggle: (Boolean) -> Unit,
-    onToggleFreeze: (Boolean) -> Unit
-) {
-    val canTriggerFreeze = enabled && (item.isHidden || (!item.isProtectedFromFreeze && !item.isSystemApp))
-    val freezeLabel = when {
-        item.isHidden -> "Unfreeze"
-        item.isProtectedFromFreeze -> "Protected"
-        item.isSystemApp -> "System"
-        else -> "Freeze"
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(if (item.isHidden || item.isSuspended) Color(0xFF26171C) else BgSurface)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = 10.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = item.label,
-                    color = if (item.isHidden || item.isSuspended) AccentRed else TextPrimary,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                if (item.isHidden) {
-                    Text(
-                        text = "FROZEN",
-                        color = AccentRed,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color(0xFF3A1A20))
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                    )
-                }
-                if (showSystemBadge) {
-                    Text(
-                        text = "SYS",
-                        color = AccentAmber,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color(0xFF2B2418))
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                    )
-                }
-                if (item.isProtectedFromFreeze && !item.isHidden) {
-                    Text(
-                        text = "Protected",
-                        color = TextSecondary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(BgSurfaceAlt)
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                    )
-                }
-            }
-            Text(
-                text = item.packageName,
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(
-                        when {
-                            item.isHidden -> Color(0xFF2E7D32)
-                            canTriggerFreeze -> Color(0xFF283044)
-                            else -> BgSurfaceAlt
-                        }
-                    )
-                    .clickable(enabled = canTriggerFreeze) {
-                        onToggleFreeze(!item.isHidden)
-                    }
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = freezeLabel,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    color = when {
-                        item.isHidden && canTriggerFreeze -> TextPrimary
-                        canTriggerFreeze -> AccentAmber
-                        else -> TextMuted
-                    },
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
-
-            Switch(
-                checked = item.isSuspended,
-                onCheckedChange = onToggle,
-                enabled = enabled
-            )
-        }
-    }
-}
-
-@Composable
 private fun LocksTab(
     isDeviceOwner: Boolean,
     isHydrating: Boolean,
     packageName: String,
     lockSpecs: List<LockFeatureSpec>,
     systemPolicyStatus: SystemPolicyStatus,
+    recoveryStatus: RecoveryStatus,
     bootShieldEnabled: Boolean,
     hideBootShieldExitButton: Boolean,
     preferredDurations: Map<String, Long>,
@@ -2583,10 +3582,12 @@ private fun LocksTab(
     cooldownRemainingByKey: Map<String, Long>,
     busyLockKeys: Set<String>,
     isBatchArming: Boolean,
+    isRecoveryBusy: Boolean,
     batchExpanded: Boolean,
     batchDurationMs: Long,
     batchSelectedKeys: Set<String>,
     dnsHostInput: String,
+    dnsCustomMode: Boolean,
     showExitLockTaskButton: Boolean,
     isLockTaskActive: Boolean,
     isLockTaskStarting: Boolean,
@@ -2604,9 +3605,20 @@ private fun LocksTab(
     onToggleLock: (LockFeatureSpec, Boolean) -> Unit,
     onCancelCooldown: (String) -> Unit,
     onConfirmCooldownUnlock: (String) -> Unit,
+    onUpdateProtectedCompanions: (Set<String>) -> Unit,
     onUpdateChromePolicyConfig: (ChromePolicyConfig) -> Unit,
     onDnsHostInputChange: (String) -> Unit,
     onSelectDnsPresetHost: (String) -> Unit,
+    onSelectDnsCustomMode: () -> Unit,
+    onSelectRecoveryGuardDuration: (Long) -> Unit,
+    onOpenGenerateRecoverySetup: () -> Unit,
+    onOpenEmergencyUnlock: () -> Unit,
+    onOpenVerifyCurrentForDisable: () -> Unit,
+    onOpenVerifyCurrentForRotate: () -> Unit,
+    onStartRecoveryGuardCooldown: () -> Unit,
+    onCancelRecoveryGuardCooldown: () -> Unit,
+    onConfirmCooldownDisableRecovery: () -> Unit,
+    onConfirmCooldownRotateRecovery: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val coreSpecs = remember(lockSpecs) {
@@ -2618,15 +3630,29 @@ private fun LocksTab(
     val browserDnsSpecs = remember(lockSpecs) {
         lockSpecs.filter { it.section == LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS }
     }
-    val isAnyMutationBusy = isHydrating || isBatchArming || busyLockKeys.isNotEmpty()
+    val isAnyMutationBusy = isHydrating || isBatchArming || isRecoveryBusy || busyLockKeys.isNotEmpty()
+    val hasInstalledSelectedCompanions = remember(systemPolicyStatus.companionCandidates) {
+        systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+    }
 
     @Composable
     fun renderCard(spec: LockFeatureSpec) {
         val lockKey = spec.lockKey
-        val isCardBusy = isHydrating || isBatchArming || busyLockKeys.contains(lockKey)
+        val isCardBusy = isHydrating || isBatchArming || isRecoveryBusy || busyLockKeys.contains(lockKey)
         val prefMs = preferredDurations[lockKey]
             ?: CooldownManager.defaultDurationForLockKey(lockKey)
         val extra: (@Composable () -> Unit)? = when (lockKey) {
+            CooldownManager.LOCK_KEY_COMPANION_SHIELD -> {
+                {
+                    CompanionShieldConfigPanel(
+                        candidates = systemPolicyStatus.companionCandidates,
+                        isShieldLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isBusy = isCardBusy,
+                        onUpdateSelectedPackages = onUpdateProtectedCompanions
+                    )
+                }
+            }
+
             CooldownManager.LOCK_KEY_CHROME_POLICY -> {
                 {
                     ChromePolicyConfigPanel(
@@ -2642,11 +3668,13 @@ private fun LocksTab(
                 {
                     PrivateDnsConfigPanel(
                         dnsHostInput = dnsHostInput,
+                        isCustomMode = dnsCustomMode,
                         livePrivateDnsHost = systemPolicyStatus.browserDns.livePrivateDnsHost,
                         isDnsLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
                         isBusy = isCardBusy,
                         onHostInputChange = onDnsHostInputChange,
-                        onSelectPresetHost = onSelectDnsPresetHost
+                        onSelectPresetHost = onSelectDnsPresetHost,
+                        onSelectCustomMode = onSelectDnsCustomMode
                     )
                 }
             }
@@ -2691,6 +3719,8 @@ private fun LocksTab(
             specs = lockSpecs,
             armedDurations = armedDurations,
             preferredDurations = preferredDurations,
+            pendingCooldowns = pendingCooldowns,
+            hasInstalledSelectedCompanions = hasInstalledSelectedCompanions,
             expanded = batchExpanded,
             batchDurationMs = batchDurationMs,
             selectedLockKeys = batchSelectedKeys,
@@ -2707,6 +3737,7 @@ private fun LocksTab(
 
         PolicyStatusOverviewCard(
             policyStatus = systemPolicyStatus,
+            recoveryStatus = recoveryStatus,
             bootShieldEnabled = bootShieldEnabled,
             hideBootShieldExitButton = hideBootShieldExitButton
         )
@@ -2739,6 +3770,28 @@ private fun LocksTab(
         for (spec in browserDnsSpecs) {
             renderCard(spec)
         }
+
+        LockSectionHeader("EMERGENCY RECOVERY VAULT")
+
+        val recoveryGuardKey = CooldownManager.LOCK_KEY_RECOVERY_KEY
+        EmergencyRecoveryVaultCard(
+            recoveryStatus = recoveryStatus,
+            preferredGuardMs = preferredDurations[recoveryGuardKey]
+                ?: CooldownManager.defaultDurationForLockKey(recoveryGuardKey),
+            armedGuardMs = armedDurations[recoveryGuardKey],
+            guardPendingCooldown = pendingCooldowns[recoveryGuardKey],
+            guardCooldownRemainingMs = cooldownRemainingByKey[recoveryGuardKey] ?: 0L,
+            isBusy = isHydrating || isBatchArming || isRecoveryBusy || busyLockKeys.contains(recoveryGuardKey),
+            onSelectGuardDuration = onSelectRecoveryGuardDuration,
+            onOpenGenerateSetup = onOpenGenerateRecoverySetup,
+            onOpenEmergencyUnlock = onOpenEmergencyUnlock,
+            onOpenVerifyCurrentForDisable = onOpenVerifyCurrentForDisable,
+            onOpenVerifyCurrentForRotate = onOpenVerifyCurrentForRotate,
+            onStartGuardCooldown = onStartRecoveryGuardCooldown,
+            onCancelGuardCooldown = onCancelRecoveryGuardCooldown,
+            onConfirmCooldownDisable = onConfirmCooldownDisableRecovery,
+            onConfirmCooldownRotate = onConfirmCooldownRotateRecovery
+        )
     }
 }
 
@@ -2892,7 +3945,7 @@ private fun StatusRow(label: String, active: Boolean) {
 }
 
 @Composable
-private fun InfoBanner(
+internal fun InfoBanner(
     title: String,
     body: String,
     accentColor: Color,

@@ -5,12 +5,24 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.os.Build
 import android.os.UserManager
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import java.util.Locale
+
+@Immutable
+data class CompanionAppCandidate(
+    val packageName: String,
+    val label: String,
+    val isInstalled: Boolean,
+    val isRecommendedCompanion: Boolean,
+    val isSelected: Boolean,
+    val isActivelyShielded: Boolean
+)
 
 @Immutable
 data class SystemPolicyStatus(
@@ -25,7 +37,12 @@ data class SystemPolicyStatus(
     val isApi35OrHigher: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM,
     val userControlSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
     val focusLockUserControlDisabled: Boolean = false,
+    val userControlLockPrefEnabled: Boolean = false,
     val userControlDisabledPackages: List<String> = emptyList(),
+    val companionShieldPrefEnabled: Boolean = false,
+    val protectedCompanionPackages: Set<String> = emptySet(),
+    val companionCandidates: List<CompanionAppCandidate> = emptyList(),
+    val activeShieldedCompanionPackages: List<String> = emptyList(),
     val adbRestricted: Boolean = false,
     val safeBootRestricted: Boolean = false,
     val adbOwnRestricted: Boolean = false,
@@ -35,6 +52,11 @@ data class SystemPolicyStatus(
     val uninstallRestricted: Boolean = false,
     val uninstallOwnRestricted: Boolean = false,
     val focusLockUninstallBlocked: Boolean = false,
+    val unknownSourcesSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+    val unknownSourcesRestricted: Boolean = false,
+    val unknownSourcesOwnRestricted: Boolean = false,
+    val appsControlRestricted: Boolean = false,
+    val appsControlOwnRestricted: Boolean = false,
     val activeHomeDisplay: String = "Unset / Resolver",
     val activeHomePackage: String? = null,
     val focusLauncherInstalledAndReady: Boolean = false,
@@ -56,7 +78,14 @@ data class SystemPolicyStatus(
         get() = dateTimeOwnRestricted || dateTimeRestricted
 
     val isUserControlLockArmed: Boolean
-        get() = focusLockUserControlDisabled
+        get() = if (companionShieldPrefEnabled || activeShieldedCompanionPackages.isNotEmpty()) {
+            userControlLockPrefEnabled && focusLockUserControlDisabled
+        } else {
+            focusLockUserControlDisabled
+        }
+
+    val isCompanionShieldLockArmed: Boolean
+        get() = activeShieldedCompanionPackages.isNotEmpty()
 
     val isProfileBlockArmed: Boolean
         get() = addUserOwnRestricted || addUserRestricted ||
@@ -67,6 +96,12 @@ data class SystemPolicyStatus(
 
     val isAdbLockArmed: Boolean
         get() = adbOwnRestricted || adbRestricted
+
+    val isUnknownSourcesLockArmed: Boolean
+        get() = unknownSourcesSupported && (unknownSourcesOwnRestricted || unknownSourcesRestricted)
+
+    val isAppsControlLockArmed: Boolean
+        get() = appsControlOwnRestricted || appsControlRestricted
 
     val isLauncherLockArmed: Boolean
         get() = launcherLockPrefEnabled &&
@@ -115,6 +150,7 @@ object SystemPolicyManager {
         val um = appContext.getSystemService(UserManager::class.java)
         val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
         val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+        val isApi29 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val isApi30 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         val isApi34 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         val isApi35 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
@@ -167,6 +203,27 @@ object SystemPolicyManager {
         val safeBootOwnRestricted =
             ownRestrictions?.getBoolean(UserManager.DISALLOW_SAFE_BOOT, false) == true
 
+        val unknownSourcesRestricted = if (isApi29) {
+            runCatching {
+                um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY) == true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val unknownSourcesOwnRestricted = if (isApi29) {
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY, false) == true
+        } else {
+            false
+        }
+
+        val appsControlRestricted = runCatching {
+            um?.hasUserRestriction(UserManager.DISALLOW_APPS_CONTROL) == true
+        }.getOrDefault(false)
+
+        val appsControlOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_APPS_CONTROL, false) == true
+
         val installRestricted = runCatching {
             um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_APPS) == true
         }.getOrDefault(false)
@@ -206,8 +263,25 @@ object SystemPolicyManager {
         } else {
             emptyList()
         }
+        val userControlDisabledSet = userControlDisabledPackages.toSet()
 
-        val focusLockUserControlDisabled = userControlDisabledPackages.contains(appContext.packageName)
+        val focusLockUserControlDisabled = userControlDisabledSet.contains(appContext.packageName)
+        val userControlLockPrefEnabled = WatchdogPreferences.isUserControlLockEnabledDirectBoot(appContext)
+        val companionShieldPrefEnabled = WatchdogPreferences.isCompanionShieldLockEnabledDirectBoot(appContext)
+        val protectedCompanionPackages = WatchdogPreferences.getProtectedCompanionPackagesDirectBoot(appContext)
+            .filter { it.isNotBlank() && it != appContext.packageName }
+            .toSet()
+        val companionCandidates = loadCompanionCandidates(
+            appContext = appContext,
+            pm = pm,
+            selectedPackages = protectedCompanionPackages,
+            userControlDisabledSet = userControlDisabledSet,
+            dpm = dpm,
+            admin = admin
+        )
+        val activeShieldedCompanionPackages = companionCandidates
+            .filter { it.isInstalled && it.isActivelyShielded }
+            .map { it.packageName }
 
         val (activeHomeDisplay, activeHomePkg) =
             BrowserDnsPolicyManager.resolveDefaultAppDisplay(pm, buildHomeIntent())
@@ -254,7 +328,12 @@ object SystemPolicyManager {
             isApi35OrHigher = isApi35,
             userControlSupported = isApi30,
             focusLockUserControlDisabled = focusLockUserControlDisabled,
+            userControlLockPrefEnabled = userControlLockPrefEnabled,
             userControlDisabledPackages = userControlDisabledPackages,
+            companionShieldPrefEnabled = companionShieldPrefEnabled,
+            protectedCompanionPackages = protectedCompanionPackages,
+            companionCandidates = companionCandidates,
+            activeShieldedCompanionPackages = activeShieldedCompanionPackages,
             adbRestricted = adbRestricted,
             safeBootRestricted = safeBootRestricted,
             adbOwnRestricted = adbOwnRestricted,
@@ -264,6 +343,11 @@ object SystemPolicyManager {
             uninstallRestricted = uninstallRestricted,
             uninstallOwnRestricted = uninstallOwnRestricted,
             focusLockUninstallBlocked = focusLockUninstallBlocked,
+            unknownSourcesSupported = isApi29,
+            unknownSourcesRestricted = unknownSourcesRestricted,
+            unknownSourcesOwnRestricted = unknownSourcesOwnRestricted,
+            appsControlRestricted = appsControlRestricted,
+            appsControlOwnRestricted = appsControlOwnRestricted,
             activeHomeDisplay = activeHomeDisplay,
             activeHomePackage = activeHomePkg,
             focusLauncherInstalledAndReady = focusLauncherReady,
@@ -274,6 +358,86 @@ object SystemPolicyManager {
             oneUiHomeInstalled = oneUiHomeInstalled,
             oneUiHomeSuspended = oneUiHomeSuspended,
             browserDns = browserDnsStatus
+        )
+    }
+
+    private fun loadCompanionCandidates(
+        appContext: Context,
+        pm: PackageManager,
+        selectedPackages: Set<String>,
+        userControlDisabledSet: Set<String>,
+        dpm: DevicePolicyManager?,
+        admin: ComponentName?
+    ): List<CompanionAppCandidate> {
+        val selfPkg = appContext.packageName
+        val installedApps = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledApplications(0)
+            }
+        }.getOrDefault(emptyList())
+
+        val seen = HashSet<String>()
+        val candidates = ArrayList<CompanionAppCandidate>()
+
+        for (appInfo in installedApps) {
+            val pkg = appInfo.packageName ?: continue
+            if (pkg.isBlank() || pkg == selfPkg) continue
+            if ((appInfo.flags and ApplicationInfo.FLAG_INSTALLED) == 0) continue
+            val isSystem =
+                (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+            val isSelected = selectedPackages.contains(pkg)
+            val isFocusLauncher = pkg == FOCUS_LAUNCHER_PACKAGE
+            if (isSystem && !isFocusLauncher && !isSelected) continue
+            if (!seen.add(pkg)) continue
+
+            val label = runCatching { pm.getApplicationLabel(appInfo)?.toString()?.trim() }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() } ?: pkg
+            val uninstallBlocked = if (dpm != null && admin != null) {
+                runCatching { dpm.isUninstallBlocked(admin, pkg) }.getOrDefault(false)
+            } else {
+                false
+            }
+            val activelyShielded = isSelected && (uninstallBlocked || userControlDisabledSet.contains(pkg))
+            candidates.add(
+                CompanionAppCandidate(
+                    packageName = pkg,
+                    label = label,
+                    isInstalled = true,
+                    isRecommendedCompanion = isFocusLauncher,
+                    isSelected = isSelected,
+                    isActivelyShielded = activelyShielded
+                )
+            )
+        }
+
+        for (pkg in selectedPackages) {
+            if (pkg.isBlank() || pkg == selfPkg || !seen.add(pkg)) continue
+            val uninstallBlocked = if (dpm != null && admin != null) {
+                runCatching { dpm.isUninstallBlocked(admin, pkg) }.getOrDefault(false)
+            } else {
+                false
+            }
+            candidates.add(
+                CompanionAppCandidate(
+                    packageName = pkg,
+                    label = pkg,
+                    isInstalled = false,
+                    isRecommendedCompanion = pkg == FOCUS_LAUNCHER_PACKAGE,
+                    isSelected = true,
+                    isActivelyShielded = uninstallBlocked || userControlDisabledSet.contains(pkg)
+                )
+            )
+        }
+
+        return candidates.sortedWith(
+            compareByDescending<CompanionAppCandidate> { it.isRecommendedCompanion }
+                .thenByDescending { it.isActivelyShielded }
+                .thenByDescending { it.isSelected }
+                .thenBy { it.label.lowercase(Locale.US) }
         )
     }
 
@@ -288,10 +452,13 @@ object SystemPolicyManager {
         if (bootShieldEnabled) active.add(CooldownManager.LOCK_KEY_BOOT_SHIELD)
         if (status.isTimeTamperLockArmed) active.add(CooldownManager.LOCK_KEY_TIME_TAMPER)
         if (status.isUserControlLockArmed) active.add(CooldownManager.LOCK_KEY_USER_CONTROL)
+        if (status.isCompanionShieldLockArmed) active.add(CooldownManager.LOCK_KEY_COMPANION_SHIELD)
         if (hideBootShieldExitButton) active.add(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
         if (status.isProfileBlockArmed) active.add(CooldownManager.LOCK_KEY_PROFILE)
         if (status.isSafeBootLockArmed) active.add(CooldownManager.LOCK_KEY_SAFE_BOOT)
         if (status.isAdbLockArmed) active.add(CooldownManager.LOCK_KEY_ADB)
+        if (status.isUnknownSourcesLockArmed) active.add(CooldownManager.LOCK_KEY_UNKNOWN_SOURCES)
+        if (status.isAppsControlLockArmed) active.add(CooldownManager.LOCK_KEY_APPS_CONTROL)
         if (status.isLauncherLockArmed) active.add(CooldownManager.LOCK_KEY_LAUNCHER)
         if (status.isDefaultAppsLockArmed) active.add(CooldownManager.LOCK_KEY_DEFAULT_APPS)
         if (status.isRecentsLockArmed) active.add(CooldownManager.LOCK_KEY_RECENTS)
@@ -480,6 +647,50 @@ object SystemPolicyManager {
         )
     }
 
+    private fun reconcileUserControlDisabledPackages(
+        appContext: Context,
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        userControlLockArmed: Boolean,
+        companionShieldArmed: Boolean,
+        companionPackages: Set<String> = WatchdogPreferences.getProtectedCompanionPackagesDirectBoot(appContext)
+    ): Result<List<String>> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Result.success(emptyList())
+        }
+        val selfPkg = appContext.packageName
+        val pm = appContext.packageManager
+        val desired = LinkedHashSet<String>()
+        if (userControlLockArmed || companionShieldArmed) {
+            desired.add(selfPkg)
+        }
+        if (companionShieldArmed) {
+            for (pkg in companionPackages) {
+                if (pkg.isNotBlank() &&
+                    pkg != selfPkg &&
+                    BrowserDnsPolicyManager.isPackageInstalled(pm, pkg)
+                ) {
+                    desired.add(pkg)
+                }
+            }
+        }
+        return try {
+            dpm.setUserControlDisabledPackages(admin, desired.toList())
+            val actual = dpm.getUserControlDisabledPackages(admin)?.toSet().orEmpty()
+            if (actual == desired) {
+                Result.success(actual.toList())
+            } else {
+                Result.failure(
+                    IllegalStateException(
+                        "setUserControlDisabledPackages mismatch: expected=$desired, actual=$actual"
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     fun setUserControlLock(context: Context, enabled: Boolean): SystemPolicyResult {
         val appContext = context.applicationContext
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -511,39 +722,37 @@ object SystemPolicyManager {
         }
 
         val admin = AppSuspensionManager.getAdminComponent(appContext)
-        val selfPkg = appContext.packageName
+        val preStatus = getSystemPolicyStatus(appContext)
+        val companionShieldArmed = preStatus.isCompanionShieldLockArmed ||
+            preStatus.companionShieldPrefEnabled
         val errors = ArrayList<String>()
 
-        try {
-            val currentList = dpm.getUserControlDisabledPackages(admin)?.toList().orEmpty()
-            val updatedList = LinkedHashSet<String>(currentList)
-            if (enabled) {
-                // Step 2 hard invariant: add FocusLock ONLY (never Settings, SystemUI, launchers, keyboards, or dialers)
-                updatedList.add(selfPkg)
-            } else {
-                // Remove FocusLock only, preserving any unrelated entries intact
-                updatedList.remove(selfPkg)
-            }
-            dpm.setUserControlDisabledPackages(admin, updatedList.toList())
-        } catch (e: Exception) {
-            Log.e(TAG, "setUserControlLock($enabled) failed for $selfPkg", e)
-            errors.add("setUserControlDisabledPackages: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        reconcileUserControlDisabledPackages(
+            appContext = appContext,
+            dpm = dpm,
+            admin = admin,
+            userControlLockArmed = enabled,
+            companionShieldArmed = companionShieldArmed
+        ).onSuccess {
+            WatchdogPreferences.setUserControlLockEnabledDirectBoot(appContext, enabled)
+        }.onFailure { err ->
+            Log.e(TAG, "setUserControlLock($enabled) failed", err)
+            errors.add("setUserControlDisabledPackages: ${err.localizedMessage ?: err.javaClass.simpleName}")
         }
 
         val verified = getSystemPolicyStatus(appContext)
-        val matchesExpected = verified.focusLockUserControlDisabled == enabled
-        if (matchesExpected) {
-            WatchdogPreferences.setUserControlLockEnabledDirectBoot(appContext, enabled)
-        } else {
+        val matchesExpected = verified.isUserControlLockArmed == enabled &&
+            (!(enabled || companionShieldArmed) || verified.focusLockUserControlDisabled)
+        if (!matchesExpected && errors.isEmpty()) {
             errors.add(
-                "Verification mismatch: expected focusLockUserControlDisabled=$enabled, actual=${verified.focusLockUserControlDisabled}"
+                "Verification mismatch: expected isUserControlLockArmed=$enabled, actual=${verified.isUserControlLockArmed}"
             )
         }
 
         val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
         Log.i(
             TAG,
-            "setUserControlLock(enabled=$enabled): focusLockUserControlDisabled=${verified.focusLockUserControlDisabled}, " +
+            "setUserControlLock(enabled=$enabled): isUserControlLockArmed=${verified.isUserControlLockArmed}, " +
                 "packages=${verified.userControlDisabledPackages}, error=${errorSummary ?: "none"}"
         )
 
@@ -1117,6 +1326,335 @@ object SystemPolicyManager {
         )
         return SystemPolicyResult(
             success = suspendedMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun updateProtectedCompanions(
+        context: Context,
+        proposedPackages: Set<String>
+    ): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val selfPkg = appContext.packageName
+        val pm = appContext.packageManager
+        val cleaned = proposedPackages
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != selfPkg }
+            .toSet()
+
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+        val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+        val preStatus = getSystemPolicyStatus(appContext)
+        val coolingDown = CooldownManager.getPendingCooldown(
+            appContext,
+            CooldownManager.LOCK_KEY_COMPANION_SHIELD
+        ) != null
+
+        if (preStatus.isCompanionShieldLockArmed || coolingDown) {
+            val currentSaved = WatchdogPreferences.getProtectedCompanionPackagesDirectBoot(appContext)
+                .filter { it.isNotBlank() && it != selfPkg }
+                .toSet()
+            if (!cleaned.containsAll(currentSaved)) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "Cannot remove protected companion apps while Companion App Bundle Shield is active or cooling down."
+                )
+            }
+            if (!isOwner || dpm == null || admin == null) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "FocusLock is not set as Device Owner"
+                )
+            }
+            val newlyAddedInstalled = (cleaned - currentSaved).filter { pkg ->
+                BrowserDnsPolicyManager.isPackageInstalled(pm, pkg)
+            }
+            val newlyBlocked = ArrayList<String>()
+            val errors = ArrayList<String>()
+            for (pkg in newlyAddedInstalled) {
+                try {
+                    val wasBlocked = runCatching { dpm.isUninstallBlocked(admin, pkg) }.getOrDefault(false)
+                    dpm.setUninstallBlocked(admin, pkg, true)
+                    if (!dpm.isUninstallBlocked(admin, pkg)) {
+                        errors.add("Failed to block uninstall for $pkg")
+                    } else if (!wasBlocked) {
+                        newlyBlocked.add(pkg)
+                    }
+                } catch (e: Exception) {
+                    errors.add("setUninstallBlocked($pkg): ${e.localizedMessage ?: e.javaClass.simpleName}")
+                }
+            }
+            if (errors.isEmpty()) {
+                val userControlArmed = preStatus.isUserControlLockArmed
+                reconcileUserControlDisabledPackages(
+                    appContext = appContext,
+                    dpm = dpm,
+                    admin = admin,
+                    userControlLockArmed = userControlArmed,
+                    companionShieldArmed = true,
+                    companionPackages = cleaned
+                ).onFailure { err ->
+                    errors.add(err.localizedMessage ?: "Failed to update userControlDisabledPackages")
+                }
+            }
+            if (errors.isNotEmpty()) {
+                for (pkg in newlyBlocked) {
+                    runCatching { dpm.setUninstallBlocked(admin, pkg, false) }
+                }
+                return SystemPolicyResult(
+                    success = false,
+                    status = getSystemPolicyStatus(appContext),
+                    errorMessage = errors.joinToString("; ")
+                )
+            }
+            WatchdogPreferences.setProtectedCompanionPackagesDirectBoot(appContext, cleaned)
+            val verified = getSystemPolicyStatus(appContext)
+            Log.i(TAG, "updateProtectedCompanions (one-way while armed): added=$newlyAddedInstalled, total=${cleaned.size}")
+            return SystemPolicyResult(success = true, status = verified)
+        } else {
+            val saved = WatchdogPreferences.setProtectedCompanionPackagesDirectBoot(appContext, cleaned)
+            val verified = getSystemPolicyStatus(appContext)
+            return SystemPolicyResult(
+                success = saved,
+                status = verified,
+                errorMessage = if (saved) null else "Failed to persist protected companion selection."
+            )
+        }
+    }
+
+    fun setCompanionShieldLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val pm = appContext.packageManager
+        val selfPkg = appContext.packageName
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        if (dpm == null) {
+            val status = getSystemPolicyStatus(appContext)
+            return SystemPolicyResult(false, status, "DevicePolicyManager unavailable")
+        }
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            val status = getSystemPolicyStatus(appContext)
+            return SystemPolicyResult(false, status, "FocusLock is not set as Device Owner")
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val preStatus = getSystemPolicyStatus(appContext)
+        val savedCompanions = WatchdogPreferences.getProtectedCompanionPackagesDirectBoot(appContext)
+            .filter { it.isNotBlank() && it != selfPkg }
+            .toSet()
+        val installedCompanions = savedCompanions.filter { pkg ->
+            BrowserDnsPolicyManager.isPackageInstalled(pm, pkg)
+        }.toSet()
+        val isApi30 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+        if (enabled) {
+            if (installedCompanions.isEmpty()) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "Select at least one companion app (e.g., Focus Launcher) first."
+                )
+            }
+            val preUninstallBlocked = installedCompanions.associateWith { pkg ->
+                runCatching { dpm.isUninstallBlocked(admin, pkg) }.getOrDefault(false)
+            }
+            val preUserControlList = if (isApi30) {
+                runCatching { dpm.getUserControlDisabledPackages(admin)?.toList().orEmpty() }
+                    .getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val errors = ArrayList<String>()
+
+            for (pkg in installedCompanions) {
+                try {
+                    dpm.setUninstallBlocked(admin, pkg, true)
+                    if (!dpm.isUninstallBlocked(admin, pkg)) {
+                        errors.add("setUninstallBlocked verification failed for $pkg")
+                    }
+                } catch (e: Exception) {
+                    errors.add("setUninstallBlocked($pkg): ${e.localizedMessage ?: e.javaClass.simpleName}")
+                }
+            }
+
+            if (errors.isEmpty()) {
+                val userControlArmed = preStatus.isUserControlLockArmed
+                reconcileUserControlDisabledPackages(
+                    appContext = appContext,
+                    dpm = dpm,
+                    admin = admin,
+                    userControlLockArmed = userControlArmed,
+                    companionShieldArmed = true,
+                    companionPackages = installedCompanions
+                ).onFailure { err ->
+                    errors.add(err.localizedMessage ?: "Failed to update userControlDisabledPackages")
+                }
+            }
+
+            if (errors.isNotEmpty()) {
+                for (pkg in installedCompanions) {
+                    if (preUninstallBlocked[pkg] != true) {
+                        runCatching { dpm.setUninstallBlocked(admin, pkg, false) }
+                    }
+                }
+                if (isApi30) {
+                    runCatching { dpm.setUserControlDisabledPackages(admin, preUserControlList) }
+                }
+                val rollbackStatus = getSystemPolicyStatus(appContext)
+                return SystemPolicyResult(
+                    success = false,
+                    status = rollbackStatus,
+                    errorMessage = errors.joinToString("; ")
+                )
+            }
+
+            WatchdogPreferences.setCompanionShieldLockEnabledDirectBoot(appContext, true)
+            val verified = getSystemPolicyStatus(appContext)
+            Log.i(TAG, "setCompanionShieldLock(true): shielded=${verified.activeShieldedCompanionPackages}")
+            return SystemPolicyResult(
+                success = verified.isCompanionShieldLockArmed,
+                status = verified,
+                errorMessage = if (verified.isCompanionShieldLockArmed) null else "Companion shield verification failed"
+            )
+        } else {
+            val errors = ArrayList<String>()
+            for (pkg in installedCompanions) {
+                if (pkg == selfPkg) continue
+                try {
+                    dpm.setUninstallBlocked(admin, pkg, false)
+                    if (dpm.isUninstallBlocked(admin, pkg)) {
+                        errors.add("Failed to clear uninstall block for $pkg")
+                    }
+                } catch (e: Exception) {
+                    errors.add("setUninstallBlocked($pkg, false): ${e.localizedMessage ?: e.javaClass.simpleName}")
+                }
+            }
+
+            val userControlArmed = preStatus.isUserControlLockArmed
+            reconcileUserControlDisabledPackages(
+                appContext = appContext,
+                dpm = dpm,
+                admin = admin,
+                userControlLockArmed = userControlArmed,
+                companionShieldArmed = false,
+                companionPackages = emptySet()
+            ).onFailure { err ->
+                errors.add(err.localizedMessage ?: "Failed to reconcile userControlDisabledPackages")
+            }
+
+            if (errors.isEmpty()) {
+                WatchdogPreferences.setCompanionShieldLockEnabledDirectBoot(appContext, false)
+            }
+            val verified = getSystemPolicyStatus(appContext)
+            val disarmedOk = !verified.isCompanionShieldLockArmed && errors.isEmpty()
+            Log.i(
+                TAG,
+                "setCompanionShieldLock(false): armed=${verified.isCompanionShieldLockArmed}, " +
+                    "userControl=${verified.userControlDisabledPackages}, error=${errors.joinToString("; ").ifEmpty { "none" }}"
+            )
+            return SystemPolicyResult(
+                success = disarmedOk,
+                status = verified,
+                errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+            )
+        }
+    }
+
+    fun setUnknownSourcesLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val status = getSystemPolicyStatus(appContext)
+            return SystemPolicyResult(false, status, "Requires Android 10+ (API 29+)")
+        }
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "DevicePolicyManager unavailable")
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "FocusLock is not set as Device Owner")
+        }
+
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val errors = ArrayList<String>()
+
+        try {
+            if (enabled) {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY)
+            } else {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "setUnknownSourcesLock($enabled) failed", e)
+            errors.add("DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val ownMatches = verified.unknownSourcesOwnRestricted == enabled
+        val effectiveMatches = verified.unknownSourcesRestricted == enabled
+        if (ownMatches && effectiveMatches) {
+            WatchdogPreferences.setUnknownSourcesLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            errors.add(
+                "Verification mismatch: expected DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY=$enabled, " +
+                    "own=${verified.unknownSourcesOwnRestricted}, effective=${verified.unknownSourcesRestricted}"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setUnknownSourcesLock(enabled=$enabled): own=${verified.unknownSourcesOwnRestricted}, " +
+                "effective=${verified.unknownSourcesRestricted}, error=${errorSummary ?: "none"}"
+        )
+        return SystemPolicyResult(
+            success = ownMatches && effectiveMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun setAppsControlLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "DevicePolicyManager unavailable")
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "FocusLock is not set as Device Owner")
+        }
+
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val errors = ArrayList<String>()
+
+        try {
+            if (enabled) {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_APPS_CONTROL)
+            } else {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_APPS_CONTROL)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "setAppsControlLock($enabled) failed", e)
+            errors.add("DISALLOW_APPS_CONTROL: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val ownMatches = verified.appsControlOwnRestricted == enabled
+        val effectiveMatches = verified.appsControlRestricted == enabled
+        if (ownMatches && effectiveMatches) {
+            WatchdogPreferences.setAppsControlLockEnabledDirectBoot(appContext, enabled)
+        } else {
+            errors.add(
+                "Verification mismatch: expected DISALLOW_APPS_CONTROL=$enabled, " +
+                    "own=${verified.appsControlOwnRestricted}, effective=${verified.appsControlRestricted}"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setAppsControlLock(enabled=$enabled): own=${verified.appsControlOwnRestricted}, " +
+                "effective=${verified.appsControlRestricted}, error=${errorSummary ?: "none"}"
+        )
+        return SystemPolicyResult(
+            success = ownMatches && effectiveMatches && errors.isEmpty(),
             status = verified,
             errorMessage = errorSummary
         )

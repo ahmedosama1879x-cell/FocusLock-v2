@@ -52,6 +52,19 @@ object WatchdogPreferences {
     private const val DE_KEY_CHROME_POLICY_CONFIG_JSON = "chrome_policy_config_json"
     private const val DE_KEY_DNS_LOCK_ENABLED = "dns_lock_enabled"
     private const val DE_KEY_DNS_PROVIDER_HOSTNAME = "dns_provider_hostname"
+    private const val DE_KEY_DEFAULT_APP_LOCK_DURATION_MS = "default_app_lock_duration_ms"
+    private const val DE_KEY_COMPANION_SHIELD_LOCK_ENABLED = "companion_shield_lock_enabled"
+    private const val DE_KEY_PROTECTED_COMPANION_PACKAGES = "protected_companion_packages"
+    private const val DE_KEY_UNKNOWN_SOURCES_LOCK_ENABLED = "unknown_sources_lock_enabled"
+    private const val DE_KEY_APPS_CONTROL_LOCK_ENABLED = "apps_control_lock_enabled"
+    private const val DE_KEY_RECOVERY_ENABLED = "recovery_enabled"
+    private const val DE_KEY_RECOVERY_SALT_HEX = "recovery_salt_hex"
+    private const val DE_KEY_RECOVERY_HASH_HEX = "recovery_hash_hex"
+    private const val DE_KEY_RECOVERY_ALGO = "recovery_algo"
+    private const val DE_KEY_RECOVERY_FAILED_ATTEMPTS = "recovery_failed_attempts"
+    private const val DE_KEY_RECOVERY_LOCKOUT_BOOT_COUNT = "recovery_lockout_boot_count"
+    private const val DE_KEY_RECOVERY_LOCKOUT_TARGET_ELAPSED_MS = "recovery_lockout_target_elapsed_ms"
+    private const val DE_KEY_RECOVERY_LOCKOUT_TARGET_WALL_MS = "recovery_lockout_target_wall_ms"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -913,6 +926,197 @@ object WatchdogPreferences {
                 .commit()
             if (!committed) {
                 Log.e(SHIELD_TAG, "Failed to persist dnsProviderHostname=$hostname to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun addUserSuspendedPackagesDirectBoot(
+        context: Context,
+        packages: Collection<String>
+    ): Boolean {
+        if (packages.isEmpty()) return true
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val updated = readStringSetDirectBoot(appContext, DE_KEY_USER_SUSPENDED_PACKAGES)
+                .toMutableSet()
+            updated.addAll(packages)
+            return writeStringSetDirectBoot(
+                appContext,
+                DE_KEY_USER_SUSPENDED_PACKAGES,
+                updated.toSet(),
+                "userSuspendedPackages"
+            )
+        }
+    }
+
+    fun getDefaultAppLockDurationMsDirectBoot(context: Context): Long {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getLong(DE_KEY_DEFAULT_APP_LOCK_DURATION_MS, DEFAULT_UNLOCK_COOLDOWN_MS)
+                .coerceAtLeast(1_000L)
+        }
+    }
+
+    fun setDefaultAppLockDurationMsDirectBoot(context: Context, durationMs: Long): Boolean {
+        val safeDurationMs = durationMs.coerceAtLeast(1_000L)
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putLong(DE_KEY_DEFAULT_APP_LOCK_DURATION_MS, safeDurationMs)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist defaultAppLockDurationMs=$safeDurationMs to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isCompanionShieldLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_COMPANION_SHIELD_LOCK_ENABLED)
+
+    fun setCompanionShieldLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_COMPANION_SHIELD_LOCK_ENABLED,
+            enabled,
+            "companionShieldLockEnabled"
+        )
+
+    fun getProtectedCompanionPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_PROTECTED_COMPANION_PACKAGES)
+
+    fun setProtectedCompanionPackagesDirectBoot(context: Context, packages: Set<String>): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_PROTECTED_COMPANION_PACKAGES,
+            packages,
+            "protectedCompanionPackages"
+        )
+
+    fun isUnknownSourcesLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_UNKNOWN_SOURCES_LOCK_ENABLED)
+
+    fun setUnknownSourcesLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_UNKNOWN_SOURCES_LOCK_ENABLED,
+            enabled,
+            "unknownSourcesLockEnabled"
+        )
+
+    fun isAppsControlLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_APPS_CONTROL_LOCK_ENABLED)
+
+    fun setAppsControlLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_APPS_CONTROL_LOCK_ENABLED,
+            enabled,
+            "appsControlLockEnabled"
+        )
+
+    data class StoredRecoveryState(
+        val enabled: Boolean = false,
+        val saltHex: String = "",
+        val hashHex: String = "",
+        val algo: String = "",
+        val failedAttempts: Int = 0,
+        val lockoutBootCount: Int = BOOT_COUNT_UNSET,
+        val lockoutTargetElapsedMs: Long = 0L,
+        val lockoutTargetWallMs: Long = 0L
+    )
+
+    fun getRecoveryStateDirectBoot(context: Context): StoredRecoveryState {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return StoredRecoveryState(
+                enabled = dePrefs.getBoolean(DE_KEY_RECOVERY_ENABLED, false),
+                saltHex = dePrefs.getString(DE_KEY_RECOVERY_SALT_HEX, "") ?: "",
+                hashHex = dePrefs.getString(DE_KEY_RECOVERY_HASH_HEX, "") ?: "",
+                algo = dePrefs.getString(DE_KEY_RECOVERY_ALGO, "") ?: "",
+                failedAttempts = dePrefs.getInt(DE_KEY_RECOVERY_FAILED_ATTEMPTS, 0).coerceAtLeast(0),
+                lockoutBootCount = dePrefs.getInt(DE_KEY_RECOVERY_LOCKOUT_BOOT_COUNT, BOOT_COUNT_UNSET),
+                lockoutTargetElapsedMs = dePrefs.getLong(DE_KEY_RECOVERY_LOCKOUT_TARGET_ELAPSED_MS, 0L),
+                lockoutTargetWallMs = dePrefs.getLong(DE_KEY_RECOVERY_LOCKOUT_TARGET_WALL_MS, 0L)
+            )
+        }
+    }
+
+    fun saveActivatedRecoveryVerifierDirectBoot(
+        context: Context,
+        saltHex: String,
+        hashHex: String,
+        algo: String
+    ): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_RECOVERY_ENABLED, true)
+                .putString(DE_KEY_RECOVERY_SALT_HEX, saltHex)
+                .putString(DE_KEY_RECOVERY_HASH_HEX, hashHex)
+                .putString(DE_KEY_RECOVERY_ALGO, algo)
+                .putInt(DE_KEY_RECOVERY_FAILED_ATTEMPTS, 0)
+                .putInt(DE_KEY_RECOVERY_LOCKOUT_BOOT_COUNT, BOOT_COUNT_UNSET)
+                .putLong(DE_KEY_RECOVERY_LOCKOUT_TARGET_ELAPSED_MS, 0L)
+                .putLong(DE_KEY_RECOVERY_LOCKOUT_TARGET_WALL_MS, 0L)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist emergency recovery verifier to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun clearRecoveryVerifierDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_RECOVERY_ENABLED, false)
+                .remove(DE_KEY_RECOVERY_SALT_HEX)
+                .remove(DE_KEY_RECOVERY_HASH_HEX)
+                .remove(DE_KEY_RECOVERY_ALGO)
+                .putInt(DE_KEY_RECOVERY_FAILED_ATTEMPTS, 0)
+                .putInt(DE_KEY_RECOVERY_LOCKOUT_BOOT_COUNT, BOOT_COUNT_UNSET)
+                .putLong(DE_KEY_RECOVERY_LOCKOUT_TARGET_ELAPSED_MS, 0L)
+                .putLong(DE_KEY_RECOVERY_LOCKOUT_TARGET_WALL_MS, 0L)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to clear emergency recovery verifier in DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun updateRecoveryAttemptStateDirectBoot(
+        context: Context,
+        failedAttempts: Int,
+        lockoutBootCount: Int,
+        targetElapsedMs: Long,
+        targetWallMs: Long
+    ): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putInt(DE_KEY_RECOVERY_FAILED_ATTEMPTS, failedAttempts.coerceAtLeast(0))
+                .putInt(DE_KEY_RECOVERY_LOCKOUT_BOOT_COUNT, lockoutBootCount)
+                .putLong(DE_KEY_RECOVERY_LOCKOUT_TARGET_ELAPSED_MS, targetElapsedMs.coerceAtLeast(0L))
+                .putLong(DE_KEY_RECOVERY_LOCKOUT_TARGET_WALL_MS, targetWallMs.coerceAtLeast(0L))
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist emergency recovery attempt/lockout state to DE storage")
             }
             return committed
         }
