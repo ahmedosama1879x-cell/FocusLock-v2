@@ -495,6 +495,10 @@ object CooldownManager {
         )
     }
 
+    /**
+     * Clock model: targets are stored as SystemClock.elapsedRealtime() paired with
+     * Settings.Global.BOOT_COUNT. Wall-clock is used only after a reboot or when BOOT_COUNT is unavailable.
+     */
     fun startUnlockCooldown(
         context: Context,
         lockKey: String,
@@ -567,22 +571,7 @@ object CooldownManager {
         synchronized(cooldownLock) {
             val out = LinkedHashMap<String, Long>(records.size)
             for ((key, record) in records) {
-                val sameBoot = record.bootCount != WatchdogPreferences.BOOT_COUNT_UNSET &&
-                    currentBootCount == record.bootCount
-                out[key] = if (sameBoot) {
-                    (record.targetElapsedMs - nowElapsedMs).coerceAtLeast(0L)
-                } else {
-                    val maxDurationMs = resolveLockDurationMs(record.lockKey, record.durationMs)
-                    val rawWallRemaining = record.targetWallMs - nowWallMs
-                    val wallRemaining = rawWallRemaining.coerceIn(0L, maxDurationMs)
-                    if (loggedRebootFallbacks.add(record.lockKey)) {
-                        Log.i(
-                            TAG,
-                            "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, rawWallRemainingMs=$rawWallRemaining, clampedRemainingMs=$wallRemaining)"
-                        )
-                    }
-                    wallRemaining
-                }
+                out[key] = remainingForRecordLocked(record, currentBootCount, nowElapsedMs, nowWallMs)
             }
             return out
         }
@@ -708,25 +697,45 @@ object CooldownManager {
         }
     }
 
-    private fun computeRemainingMsLocked(appContext: Context, record: PendingCooldown): Long {
-        val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
+    private fun remainingForRecordLocked(
+        record: PendingCooldown,
+        currentBootCount: Int,
+        nowElapsedMs: Long,
+        nowWallMs: Long
+    ): Long {
+        val maxDurationMs = resolveLockDurationMs(record.lockKey, record.durationMs)
         val sameBoot = record.bootCount != WatchdogPreferences.BOOT_COUNT_UNSET &&
-            currentBootCount == record.bootCount
-
-        return if (sameBoot) {
-            (record.targetElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-        } else {
-            val maxDurationMs = resolveLockDurationMs(record.lockKey, record.durationMs)
-            val rawWallRemaining = record.targetWallMs - System.currentTimeMillis()
-            val wallRemaining = rawWallRemaining.coerceIn(0L, maxDurationMs)
-            if (loggedRebootFallbacks.add(record.lockKey)) {
-                Log.i(
-                    TAG,
-                    "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, rawWallRemainingMs=$rawWallRemaining, clampedRemainingMs=$wallRemaining)"
-                )
-            }
-            wallRemaining
+            currentBootCount == record.bootCount &&
+            record.targetElapsedMs > 0L
+        if (sameBoot) {
+            // Monotonic path: immune to wall-clock / timezone tampering within the same boot.
+            return (record.targetElapsedMs - nowElapsedMs).coerceIn(0L, maxDurationMs)
         }
+        // Reboot or BOOT_COUNT unavailable: wall-clock fallback, clamped so a backwards clock
+        // can never extend beyond the original duration.
+        val targetWallMs = when {
+            record.targetWallMs > 0L -> record.targetWallMs
+            record.startedWallMs > 0L -> record.startedWallMs + record.durationMs
+            else -> 0L
+        }
+        val rawWallRemaining = targetWallMs - nowWallMs
+        val wallRemaining = rawWallRemaining.coerceIn(0L, maxDurationMs)
+        if (loggedRebootFallbacks.add(record.lockKey)) {
+            Log.i(
+                TAG,
+                "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, rawWallRemainingMs=$rawWallRemaining, clampedRemainingMs=$wallRemaining)"
+            )
+        }
+        return wallRemaining
+    }
+
+    private fun computeRemainingMsLocked(appContext: Context, record: PendingCooldown): Long {
+        return remainingForRecordLocked(
+            record,
+            WatchdogPreferences.getCurrentBootCount(appContext),
+            SystemClock.elapsedRealtime(),
+            System.currentTimeMillis()
+        )
     }
 
     private fun readAllLocked(appContext: Context): Map<String, PendingCooldown> {
