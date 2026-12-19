@@ -743,6 +743,8 @@ private fun lockDisplayTitle(lockKey: String): String {
         CooldownManager.LOCK_KEY_COMPANION_SHIELD -> "Companion App Bundle Shield"
         CooldownManager.LOCK_KEY_WATCHDOG -> "Watchdog Protection Time Lock"
         CooldownManager.LOCK_KEY_OVERLAY_GUARD -> "Appear-on-Top Guard"
+        CooldownManager.LOCK_KEY_ASSIST_KEYGUARD -> "Android 15 Assist, User-Switch & Shortcuts Shield"
+        CooldownManager.LOCK_KEY_OEM_ESCAPE -> "One UI 7 Escape-Hatch Shield"
         CooldownManager.LOCK_KEY_APPS_CONTROL -> "Global App Control Lock"
         CooldownManager.LOCK_KEY_PROFILE -> "Block Private Space & New Users"
         CooldownManager.LOCK_KEY_SAFE_BOOT -> "Safe Mode Lock"
@@ -751,7 +753,8 @@ private fun lockDisplayTitle(lockKey: String): String {
         CooldownManager.LOCK_KEY_DEFAULT_APPS -> "Lock Default Apps Settings"
         CooldownManager.LOCK_KEY_RECENTS -> "Block Recent Apps"
         CooldownManager.LOCK_KEY_BROWSER -> "Chrome-Only Browser Lock"
-        CooldownManager.LOCK_KEY_CHROME_POLICY -> "Managed Chrome Policy Lock"
+        CooldownManager.LOCK_KEY_CHROME_POLICY -> "Managed Chrome Policy Lock v2"
+        CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> "Per-App System WebView Shield"
         CooldownManager.LOCK_KEY_DNS -> "Custom Private DNS & VPN Lock"
         CooldownManager.LOCK_KEY_RECOVERY_KEY -> "Offline Emergency Recovery Key"
         else -> lockKey
@@ -763,12 +766,15 @@ private fun batchExecutionOrder(lockKey: String): Int {
         CooldownManager.LOCK_KEY_LAUNCHER -> 10
         CooldownManager.LOCK_KEY_BROWSER -> 20
         CooldownManager.LOCK_KEY_CHROME_POLICY -> 25
+        CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> 26
         CooldownManager.LOCK_KEY_DNS -> 30
         CooldownManager.LOCK_KEY_DEFAULT_APPS -> 40
         CooldownManager.LOCK_KEY_RECENTS -> 50
         CooldownManager.LOCK_KEY_COMPANION_SHIELD -> 55
         CooldownManager.LOCK_KEY_WATCHDOG -> 56
         CooldownManager.LOCK_KEY_OVERLAY_GUARD -> 57
+        CooldownManager.LOCK_KEY_ASSIST_KEYGUARD -> 58
+        CooldownManager.LOCK_KEY_OEM_ESCAPE -> 59
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> 65
         CooldownManager.LOCK_KEY_APPS_CONTROL -> 95
         CooldownManager.LOCK_KEY_ADB -> 100
@@ -861,6 +867,9 @@ private fun reconcileSuspendLocksOnIo(
     }
     val browserOwnedSuspended = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
     val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
+    val oemEscapeArmed = WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)
+    val oemEscapeOwnedHidden = WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext)
+    val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
 
     // Upgrade backfill (zero lockout surprise): pre-Patch-2 suspended/hidden apps default to 30s
     for (app in loadedApps) {
@@ -885,7 +894,11 @@ private fun reconcileSuspendLocksOnIo(
         }
         if (app.isHidden) {
             val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
-            if (!CooldownManager.hasRecordedArmedDuration(appContext, freezeKey)) {
+            val exclusivelyOemEscapeOwned = oemEscapeArmed &&
+                oemEscapeOwnedHidden.contains(app.packageName) &&
+                !userHidden.contains(app.packageName) &&
+                !CooldownManager.hasRecordedArmedDuration(appContext, freezeKey)
+            if (!exclusivelyOemEscapeOwned && !CooldownManager.hasRecordedArmedDuration(appContext, freezeKey)) {
                 CooldownManager.recordArmedDuration(
                     appContext,
                     freezeKey,
@@ -1060,6 +1073,24 @@ private fun armLockKeyOnIo(
             )
         }
 
+        CooldownManager.LOCK_KEY_ASSIST_KEYGUARD -> {
+            val res = SystemPolicyManager.setAssistKeyguardLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isAssistKeyguardLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_OEM_ESCAPE -> {
+            val res = SystemPolicyManager.setOemEscapeLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isOemEscapeLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
         CooldownManager.LOCK_KEY_APPS_CONTROL -> {
             val res = SystemPolicyManager.setAppsControlLock(appContext, true)
             LockMutationOutcome(
@@ -1134,6 +1165,15 @@ private fun armLockKeyOnIo(
 
         CooldownManager.LOCK_KEY_CHROME_POLICY -> {
             val res = BrowserDnsPolicyManager.setChromePolicyLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.isArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> {
+            val res = WebViewPolicySyncManager.setWebViewShieldLock(appContext, true)
             LockMutationOutcome(
                 success = res.success,
                 verifiedArmed = res.isArmed,
@@ -1236,6 +1276,16 @@ private fun unlockLockKeyOnIo(
             (!res.status.isOverlayGuardLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Appear-on-Top Guard")
         }
 
+        CooldownManager.LOCK_KEY_ASSIST_KEYGUARD -> {
+            val res = SystemPolicyManager.setAssistKeyguardLock(appContext, false)
+            (!res.status.isAssistKeyguardLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Assist, User-Switch & Shortcuts Shield")
+        }
+
+        CooldownManager.LOCK_KEY_OEM_ESCAPE -> {
+            val res = SystemPolicyManager.setOemEscapeLock(appContext, false)
+            (!res.status.isOemEscapeLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock One UI 7 Escape-Hatch Shield")
+        }
+
         CooldownManager.LOCK_KEY_APPS_CONTROL -> {
             val res = SystemPolicyManager.setAppsControlLock(appContext, false)
             (!res.status.isAppsControlLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock Global App Control Lock")
@@ -1279,6 +1329,11 @@ private fun unlockLockKeyOnIo(
         CooldownManager.LOCK_KEY_CHROME_POLICY -> {
             val res = BrowserDnsPolicyManager.setChromePolicyLock(appContext, false)
             (!res.isArmed && res.success) to (res.errorMessage ?: "Failed to unlock Managed Chrome Policy Lock")
+        }
+
+        CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> {
+            val res = WebViewPolicySyncManager.setWebViewShieldLock(appContext, false)
+            (!res.isArmed && res.success) to (res.errorMessage ?: "Failed to unlock Per-App System WebView Shield")
         }
 
         CooldownManager.LOCK_KEY_DNS -> {
@@ -1376,6 +1431,7 @@ private fun FocusLockApp(
     var emergencyUnlockError by remember { mutableStateOf<String?>(null) }
     var verifyCurrentDialogMode by remember { mutableStateOf<VerifyCurrentMode?>(null) }
     var verifyCurrentError by remember { mutableStateOf<String?>(null) }
+    var webViewSyncNotice by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     val isWatchdogRunning by AccessibilityWatchdogService.isRunning.collectAsState()
@@ -1891,7 +1947,11 @@ private fun FocusLockApp(
                         errorMessage = null
                         scope.launch {
                             val ok = WatchdogPreferences.toggleService(appContext, componentString)
-                            if (!ok) {
+                            if (ok) {
+                                withContext(Dispatchers.IO) {
+                                    SystemPolicyManager.refreshPermittedAccessibilityServicesIfWatchdogArmed(appContext)
+                                }
+                            } else {
                                 errorMessage = if (watchdogLockPrefEnabled || systemPolicyStatus.isWatchdogLockArmed) {
                                     "Watchdog Time Lock is armed — cannot remove guarded services until unlocked in LOCKS tab."
                                 } else {
@@ -2101,7 +2161,13 @@ private fun FocusLockApp(
                                                 fallbackDurationMs = CooldownManager.DURATION_30S_MS
                                             )
                                         }
-                                        if (app.isHidden && CooldownManager.getPendingCooldown(appContext, freezeKey) == null) {
+                                        val isOemManaged = SystemPolicyManager.isManagedOemEscapePackageWhileArmed(
+                                            appContext,
+                                            app.packageName
+                                        )
+                                        val hasUserFreeze = app.isHidden &&
+                                            (!isOemManaged || CooldownManager.hasRecordedArmedDuration(appContext, freezeKey))
+                                        if (hasUserFreeze && CooldownManager.getPendingCooldown(appContext, freezeKey) == null) {
                                             CooldownManager.startSnapshottedUnlockCooldown(
                                                 context = appContext,
                                                 lockKey = freezeKey,
@@ -2386,30 +2452,54 @@ private fun FocusLockApp(
                                         errorMessage = err.localizedMessage ?: "Freeze update failed"
                                     }
                                 } else {
-                                    // Unfreezing ALWAYS goes through per-app cooldown
-                                    val (pendingNow, remNow, armedNow) = withContext(Dispatchers.IO) {
-                                        if (!CooldownManager.hasRecordedArmedDuration(appContext, freezeKey)) {
-                                            CooldownManager.recordArmedDuration(
+                                    // Unfreezing ALWAYS goes through per-app cooldown & oem_escape_lock guard
+                                    val (errMsg, pendingNow, remNow, armedNow) = withContext(Dispatchers.IO) {
+                                        data class FreezeCooldownOut(
+                                            val err: String?,
+                                            val pending: Map<String, PendingCooldown>,
+                                            val rem: Map<String, Long>,
+                                            val armed: Map<String, Long>
+                                        )
+                                        if (SystemPolicyManager.isManagedOemEscapePackageWhileArmed(
                                                 appContext,
-                                                freezeKey,
-                                                CooldownManager.DURATION_30S_MS
+                                                appItem.packageName
+                                            )
+                                        ) {
+                                            val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                            FreezeCooldownOut(
+                                                "Cannot unfreeze ${appItem.label} while One UI 7 Escape-Hatch Shield is armed.",
+                                                p,
+                                                CooldownManager.computeRemainingMap(appContext, p),
+                                                CooldownManager.getAllArmedDurations(appContext)
+                                            )
+                                        } else {
+                                            if (!CooldownManager.hasRecordedArmedDuration(appContext, freezeKey)) {
+                                                CooldownManager.recordArmedDuration(
+                                                    appContext,
+                                                    freezeKey,
+                                                    CooldownManager.DURATION_30S_MS
+                                                )
+                                            }
+                                            CooldownManager.startSnapshottedUnlockCooldown(
+                                                context = appContext,
+                                                lockKey = freezeKey,
+                                                fallbackDurationMs = CooldownManager.DURATION_30S_MS
+                                            )
+                                            val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                            FreezeCooldownOut(
+                                                null,
+                                                p,
+                                                CooldownManager.computeRemainingMap(appContext, p),
+                                                CooldownManager.getAllArmedDurations(appContext)
                                             )
                                         }
-                                        CooldownManager.startSnapshottedUnlockCooldown(
-                                            context = appContext,
-                                            lockKey = freezeKey,
-                                            fallbackDurationMs = CooldownManager.DURATION_30S_MS
-                                        )
-                                        val p = CooldownManager.getAllPendingCooldowns(appContext)
-                                        Triple(
-                                            p,
-                                            CooldownManager.computeRemainingMap(appContext, p),
-                                            CooldownManager.getAllArmedDurations(appContext)
-                                        )
                                     }
                                     pendingCooldowns = pendingNow
                                     cooldownRemainingByKey = remNow
                                     armedDurations = armedNow
+                                    if (errMsg != null) {
+                                        errorMessage = errMsg
+                                    }
                                 }
                             } finally {
                                 busyPackages = busyPackages - appItem.packageName
@@ -2448,6 +2538,21 @@ private fun FocusLockApp(
                                         return@withContext UnlockAppOut(
                                             false,
                                             "Cannot unsuspend ${appItem.label} while Chrome-Only Browser Lock is armed.",
+                                            p,
+                                            CooldownManager.computeRemainingMap(appContext, p),
+                                            CooldownManager.getAllArmedDurations(appContext)
+                                        )
+                                    }
+                                    if (isFreeze &&
+                                        SystemPolicyManager.isManagedOemEscapePackageWhileArmed(
+                                            appContext,
+                                            appItem.packageName
+                                        )
+                                    ) {
+                                        val p = CooldownManager.getAllPendingCooldowns(appContext)
+                                        return@withContext UnlockAppOut(
+                                            false,
+                                            "Cannot unfreeze ${appItem.label} while One UI 7 Escape-Hatch Shield is armed.",
                                             p,
                                             CooldownManager.computeRemainingMap(appContext, p),
                                             CooldownManager.getAllArmedDurations(appContext)
@@ -2595,6 +2700,7 @@ private fun FocusLockApp(
                         val spec = lockSpecs.firstOrNull { it.lockKey == lockKey } ?: return@LocksTab
                         if (!spec.isSupported) return@LocksTab
                         val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+                        val hasOemEscape = systemPolicyStatus.oemEscapeCandidates.any { it.isSelected && it.isInstalled }
                         val guardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled
                         val requiresGuard = lockKey == CooldownManager.LOCK_KEY_WATCHDOG ||
                             lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
@@ -2608,6 +2714,7 @@ private fun FocusLockApp(
                         )
                         val eligibleArm = !spec.isArmed && spec.canArm &&
                             (lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions) &&
+                            (lockKey != CooldownManager.LOCK_KEY_OEM_ESCAPE || hasOemEscape) &&
                             (!requiresGuard || guardEnabled)
                         val eligibleRatchet = spec.isArmed && resolvedTargetMs > existingSnapMs
                         if (!eligibleArm && !eligibleRatchet) return@LocksTab
@@ -2620,6 +2727,7 @@ private fun FocusLockApp(
                     onSelectAllSafeBatch = {
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
                         val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+                        val hasOemEscape = systemPolicyStatus.oemEscapeCandidates.any { it.isSelected && it.isInstalled }
                         val guardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled
                         batchSelectedKeys = lockSpecs
                             .filter { spec ->
@@ -2629,6 +2737,7 @@ private fun FocusLockApp(
                                         spec.lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
                                     spec.canArm &&
                                         (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions) &&
+                                        (spec.lockKey != CooldownManager.LOCK_KEY_OEM_ESCAPE || hasOemEscape) &&
                                         (!requiresGuard || guardEnabled)
                                 } else {
                                     val targetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
@@ -2652,6 +2761,7 @@ private fun FocusLockApp(
                     onRequestBatchArm = {
                         if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.isNotEmpty()) return@LocksTab
                         val hasCompanions = systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+                        val hasOemEscape = systemPolicyStatus.oemEscapeCandidates.any { it.isSelected && it.isInstalled }
                         val guardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled
                         val eligibleSpecs = lockSpecs.filter { spec ->
                             if (!batchSelectedKeys.contains(spec.lockKey) || !spec.isSupported) return@filter false
@@ -2660,6 +2770,7 @@ private fun FocusLockApp(
                                     spec.lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
                                 spec.canArm &&
                                     (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasCompanions) &&
+                                    (spec.lockKey != CooldownManager.LOCK_KEY_OEM_ESCAPE || hasOemEscape) &&
                                     (!requiresGuard || guardEnabled)
                             } else {
                                 val targetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
@@ -2942,7 +3053,8 @@ private fun FocusLockApp(
                                 applyLockSnapshot(snapshot)
                                 if (unlocked &&
                                     (lockKey == CooldownManager.LOCK_KEY_BROWSER ||
-                                        lockKey == CooldownManager.LOCK_KEY_RECENTS) &&
+                                        lockKey == CooldownManager.LOCK_KEY_RECENTS ||
+                                        lockKey == CooldownManager.LOCK_KEY_OEM_ESCAPE) &&
                                     busyPackages.isEmpty()
                                 ) {
                                     triggerAppsRefresh(showSystemApps)
@@ -2976,6 +3088,58 @@ private fun FocusLockApp(
                                 }
                             } finally {
                                 busyLockKeys = busyLockKeys - shieldKey
+                            }
+                        }
+                    },
+                    onUpdateOemEscapePackages = { nextPackages ->
+                        val escapeKey = CooldownManager.LOCK_KEY_OEM_ESCAPE
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(escapeKey)) {
+                            return@LocksTab
+                        }
+                        errorMessage = null
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + escapeKey
+                        scope.launch {
+                            try {
+                                val (res, snapshot) = withContext(Dispatchers.IO) {
+                                    val out = SystemPolicyManager.updateOemEscapePackages(appContext, nextPackages)
+                                    out to loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                                if (!res.success) {
+                                    errorMessage = res.errorMessage ?: "Failed to update One UI 7 escape-hatch selection."
+                                }
+                            } finally {
+                                busyLockKeys = busyLockKeys - escapeKey
+                            }
+                        }
+                    },
+                    webViewSyncNotice = webViewSyncNotice,
+                    onResyncWebViewShield = {
+                        val wvKey = CooldownManager.LOCK_KEY_WEBVIEW_SHIELD
+                        if (!hasLoadedPolicyOnce || isBatchArming || busyLockKeys.contains(wvKey)) {
+                            return@LocksTab
+                        }
+                        errorMessage = null
+                        webViewSyncNotice = null
+                        jobHolder.refreshJob?.cancel()
+                        jobHolder.policyRequestId++
+                        busyLockKeys = busyLockKeys + wvKey
+                        scope.launch {
+                            try {
+                                val (res, snapshot) = withContext(Dispatchers.IO) {
+                                    val out = WebViewPolicySyncManager.syncWebViewPolicies(appContext)
+                                    out to loadFullLockSnapshotOnIo(appContext)
+                                }
+                                applyLockSnapshot(snapshot)
+                                if (res.success) {
+                                    webViewSyncNotice = "Synced WebView policies to ${res.syncedCount} app(s)."
+                                } else {
+                                    errorMessage = res.errorMessage ?: "WebView policy sync failed."
+                                }
+                            } finally {
+                                busyLockKeys = busyLockKeys - wvKey
                             }
                         }
                     },
@@ -3029,6 +3193,8 @@ private fun FocusLockApp(
                                 applyLockSnapshot(snapshot)
                                 if (!res.success) {
                                     errorMessage = res.errorMessage ?: "Failed to update Chrome policy configuration."
+                                } else if (!res.noticeMessage.isNullOrBlank()) {
+                                    webViewSyncNotice = res.noticeMessage
                                 }
                             } finally {
                                 busyLockKeys = busyLockKeys - policyKey
@@ -3624,19 +3790,24 @@ private fun WatchdogTab(
             }
         }
 
-        Text(
-            text = "GUARDED ACCESSIBILITY SERVICES (${guardedServices.size})",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            color = TextSecondary
-        )
-
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             contentPadding = PaddingValues(bottom = 12.dp)
         ) {
+            item(key = "one_ui_persistence_checklist") {
+                OneUiPersistenceChecklistCard(packageName = packageName)
+            }
+            item(key = "guarded_services_header") {
+                Text(
+                    text = "GUARDED ACCESSIBILITY SERVICES (${guardedServices.size})",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = TextSecondary,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
             items(
                 items = installedServices,
                 key = { it.componentString },
@@ -3797,6 +3968,9 @@ private fun LocksTab(
     onCancelCooldown: (String) -> Unit,
     onConfirmCooldownUnlock: (String) -> Unit,
     onUpdateProtectedCompanions: (Set<String>) -> Unit,
+    onUpdateOemEscapePackages: (Set<String>) -> Unit,
+    webViewSyncNotice: String?,
+    onResyncWebViewShield: () -> Unit,
     onUpdateOverlayGuardBlockEntireScreen: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onUpdateChromePolicyConfig: (ChromePolicyConfig) -> Unit,
@@ -3826,6 +4000,9 @@ private fun LocksTab(
     val isAnyMutationBusy = isHydrating || isBatchArming || isRecoveryBusy || busyLockKeys.isNotEmpty()
     val hasInstalledSelectedCompanions = remember(systemPolicyStatus.companionCandidates) {
         systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
+    }
+    val hasInstalledSelectedOemEscape = remember(systemPolicyStatus.oemEscapeCandidates) {
+        systemPolicyStatus.oemEscapeCandidates.any { it.isSelected && it.isInstalled }
     }
 
     @Composable
@@ -3873,13 +4050,38 @@ private fun LocksTab(
                 }
             }
 
+            CooldownManager.LOCK_KEY_OEM_ESCAPE -> {
+                {
+                    OemEscapeConfigPanel(
+                        candidates = systemPolicyStatus.oemEscapeCandidates,
+                        isShieldLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isBusy = isCardBusy,
+                        onUpdateSelectedPackages = onUpdateOemEscapePackages
+                    )
+                }
+            }
+
             CooldownManager.LOCK_KEY_CHROME_POLICY -> {
                 {
+                    val webViewLocked = systemPolicyStatus.isWebViewShieldLockArmed ||
+                        pendingCooldowns.containsKey(CooldownManager.LOCK_KEY_WEBVIEW_SHIELD)
                     ChromePolicyConfigPanel(
                         config = systemPolicyStatus.browserDns.chromePolicyConfig,
-                        isPolicyLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isPolicyLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey) || webViewLocked,
                         isBusy = isCardBusy,
                         onUpdateConfig = onUpdateChromePolicyConfig
+                    )
+                }
+            }
+
+            CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> {
+                {
+                    WebViewShieldConfigPanel(
+                        status = systemPolicyStatus.webViewShield,
+                        isLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isBusy = isCardBusy,
+                        syncNotice = webViewSyncNotice,
+                        onResyncNow = onResyncWebViewShield
                     )
                 }
             }
@@ -3941,6 +4143,7 @@ private fun LocksTab(
             preferredDurations = preferredDurations,
             pendingCooldowns = pendingCooldowns,
             hasInstalledSelectedCompanions = hasInstalledSelectedCompanions,
+            hasInstalledSelectedOemEscape = hasInstalledSelectedOemEscape,
             isSettingsGuardEnabled = systemPolicyStatus.settingsGuardAccessibilityEnabled,
             expanded = batchExpanded,
             batchDurationMs = batchDurationMs,

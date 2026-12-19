@@ -63,6 +63,12 @@ object WatchdogPreferences {
     internal const val DE_KEY_OVERLAY_GUARD_BLOCK_ENTIRE_SCREEN = "overlay_guard_block_entire_screen"
     private const val DE_KEY_UNKNOWN_SOURCES_LOCK_ENABLED = "unknown_sources_lock_enabled"
     private const val DE_KEY_APPS_CONTROL_LOCK_ENABLED = "apps_control_lock_enabled"
+    private const val DE_KEY_WEBVIEW_SHIELD_LOCK_ENABLED = "webview_shield_lock_enabled"
+    private const val DE_KEY_WEBVIEW_SHIELD_SYNCED_PACKAGES = "webview_shield_synced_packages"
+    private const val DE_KEY_ASSIST_KEYGUARD_LOCK_ENABLED = "assist_keyguard_lock_enabled"
+    private const val DE_KEY_OEM_ESCAPE_LOCK_ENABLED = "oem_escape_lock_enabled"
+    private const val DE_KEY_OEM_ESCAPE_SELECTED_PACKAGES = "oem_escape_selected_packages"
+    private const val DE_KEY_OEM_ESCAPE_HIDDEN_PACKAGES = "oem_escape_hidden_packages"
     private const val DE_KEY_RECOVERY_ENABLED = "recovery_enabled"
     private const val DE_KEY_RECOVERY_SALT_HEX = "recovery_salt_hex"
     private const val DE_KEY_RECOVERY_HASH_HEX = "recovery_hash_hex"
@@ -1325,4 +1331,134 @@ object WatchdogPreferences {
                 hasPendingCooldownKeyLocked(dePrefs, CooldownManager.LOCK_KEY_WATCHDOG)
         }
     }
+
+    fun isWebViewShieldLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_WEBVIEW_SHIELD_LOCK_ENABLED, defaultValue = false)
+
+    fun setWebViewShieldLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_WEBVIEW_SHIELD_LOCK_ENABLED,
+            enabled,
+            "webViewShieldLockEnabled"
+        )
+
+    fun isWebViewShieldLockedOrCoolingDownDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getBoolean(DE_KEY_WEBVIEW_SHIELD_LOCK_ENABLED, false) ||
+                hasPendingCooldownKeyLocked(dePrefs, CooldownManager.LOCK_KEY_WEBVIEW_SHIELD)
+        }
+    }
+
+    fun getWebViewShieldSyncedPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_WEBVIEW_SHIELD_SYNCED_PACKAGES)
+
+    fun setWebViewShieldSyncedPackagesDirectBoot(context: Context, packages: Set<String>): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_WEBVIEW_SHIELD_SYNCED_PACKAGES,
+            packages,
+            "webViewShieldSyncedPackages"
+        )
+
+    fun addWebViewShieldSyncedPackagesDirectBoot(
+        context: Context,
+        packages: Collection<String>
+    ): Boolean {
+        if (packages.isEmpty()) return true
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val updated = readStringSetDirectBoot(appContext, DE_KEY_WEBVIEW_SHIELD_SYNCED_PACKAGES)
+                .toMutableSet()
+            updated.addAll(packages)
+            return writeStringSetDirectBoot(
+                appContext,
+                DE_KEY_WEBVIEW_SHIELD_SYNCED_PACKAGES,
+                updated.toSet(),
+                "webViewShieldSyncedPackages"
+            )
+        }
+    }
+
+    fun clearWebViewShieldSyncedPackagesDirectBoot(context: Context): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_WEBVIEW_SHIELD_SYNCED_PACKAGES,
+            emptySet(),
+            "webViewShieldSyncedPackages"
+        )
+
+    fun isAssistKeyguardLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_ASSIST_KEYGUARD_LOCK_ENABLED, defaultValue = false)
+
+    fun setAssistKeyguardLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_ASSIST_KEYGUARD_LOCK_ENABLED,
+            enabled,
+            "assistKeyguardLockEnabled"
+        )
+
+    fun isOemEscapeLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_OEM_ESCAPE_LOCK_ENABLED, defaultValue = false)
+
+    fun setOemEscapeLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_OEM_ESCAPE_LOCK_ENABLED,
+            enabled,
+            "oemEscapeLockEnabled"
+        )
+
+    fun getOemEscapeSelectedPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_OEM_ESCAPE_SELECTED_PACKAGES)
+
+    fun setOemEscapeSelectedPackagesDirectBoot(context: Context, packages: Set<String>): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_OEM_ESCAPE_SELECTED_PACKAGES,
+            packages,
+            "oemEscapeSelectedPackages"
+        )
+
+    fun getOemEscapeHiddenPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_OEM_ESCAPE_HIDDEN_PACKAGES)
+
+    fun setOemEscapeHiddenPackagesDirectBoot(context: Context, packages: Set<String>): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_OEM_ESCAPE_HIDDEN_PACKAGES,
+            packages,
+            "oemEscapeHiddenPackages"
+        )
+
+    fun addOemEscapeHiddenPackagesDirectBoot(
+        context: Context,
+        packages: Collection<String>
+    ): Boolean {
+        if (packages.isEmpty()) return true
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val updated = readStringSetDirectBoot(appContext, DE_KEY_OEM_ESCAPE_HIDDEN_PACKAGES)
+                .toMutableSet()
+            updated.addAll(packages)
+            return writeStringSetDirectBoot(
+                appContext,
+                DE_KEY_OEM_ESCAPE_HIDDEN_PACKAGES,
+                updated.toSet(),
+                "oemEscapeHiddenPackages"
+            )
+        }
+    }
+
+    fun clearOemEscapeHiddenPackagesDirectBoot(context: Context): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_OEM_ESCAPE_HIDDEN_PACKAGES,
+            emptySet(),
+            "oemEscapeHiddenPackages"
+        )
 }

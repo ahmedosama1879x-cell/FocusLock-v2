@@ -11,7 +11,9 @@ import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.os.Build
 import android.os.UserManager
+import android.provider.Settings
 import android.util.Log
+import android.webkit.WebView
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import java.util.Locale
@@ -24,6 +26,16 @@ data class CompanionAppCandidate(
     val isRecommendedCompanion: Boolean,
     val isSelected: Boolean,
     val isActivelyShielded: Boolean
+)
+
+@Immutable
+data class OemEscapeCandidate(
+    val packageName: String,
+    val label: String,
+    val cautionTag: String? = null,
+    val isInstalled: Boolean,
+    val isSelected: Boolean,
+    val isActivelyHidden: Boolean
 )
 
 @Immutable
@@ -72,6 +84,20 @@ data class SystemPolicyStatus(
     val watchdogLockPrefEnabled: Boolean = false,
     val overlayGuardLockPrefEnabled: Boolean = false,
     val overlayGuardBlockEntireScreen: Boolean = true,
+    val assistContentSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM,
+    val assistContentRestricted: Boolean = false,
+    val assistContentOwnRestricted: Boolean = false,
+    val userSwitchSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P,
+    val userSwitchRestricted: Boolean = false,
+    val userSwitchOwnRestricted: Boolean = false,
+    val keyguardShortcutsSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+    val keyguardShortcutsDisabled: Boolean = false,
+    val secondaryUserCount: Int = 0,
+    val assistKeyguardPrefEnabled: Boolean = false,
+    val oemEscapePrefEnabled: Boolean = false,
+    val oemEscapeHiddenPackages: Set<String> = emptySet(),
+    val oemEscapeCandidates: List<OemEscapeCandidate> = emptyList(),
+    val webViewShield: WebViewShieldStatus = WebViewShieldStatus(),
     val browserDns: BrowserDnsStatus = BrowserDnsStatus()
 ) {
     val isInstallLockArmed: Boolean
@@ -84,7 +110,9 @@ data class SystemPolicyStatus(
         get() = dateTimeOwnRestricted || dateTimeRestricted
 
     val isUserControlLockArmed: Boolean
-        get() = if (companionShieldPrefEnabled || activeShieldedCompanionPackages.isNotEmpty()) {
+        get() = if (companionShieldPrefEnabled || activeShieldedCompanionPackages.isNotEmpty() ||
+            browserDns.isChromePolicyLockArmed || browserDns.isBrowserLockArmed
+        ) {
             userControlLockPrefEnabled && focusLockUserControlDisabled
         } else {
             focusLockUserControlDisabled
@@ -98,6 +126,17 @@ data class SystemPolicyStatus(
 
     val isOverlayGuardLockArmed: Boolean
         get() = overlayGuardLockPrefEnabled
+
+    val isAssistKeyguardLockArmed: Boolean
+        get() = (assistContentSupported && assistContentOwnRestricted) ||
+            (userSwitchSupported && userSwitchOwnRestricted) ||
+            (keyguardShortcutsSupported && keyguardShortcutsDisabled)
+
+    val isOemEscapeLockArmed: Boolean
+        get() = oemEscapePrefEnabled && oemEscapeCandidates.any { it.isSelected && it.isActivelyHidden }
+
+    val isWebViewShieldLockArmed: Boolean
+        get() = webViewShield.isArmed
 
     val isProfileBlockArmed: Boolean
         get() = addUserOwnRestricted || addUserRestricted ||
@@ -148,6 +187,58 @@ object SystemPolicyManager {
     private const val TAG = "FocusLock"
     const val FOCUS_LAUNCHER_PACKAGE = "com.focus.launcher"
     const val ONE_UI_HOME_PACKAGE = "com.sec.android.app.launcher"
+
+    private data class OemEscapeSpec(
+        val packageName: String,
+        val label: String,
+        val cautionTag: String? = null
+    )
+
+    private val CURATED_OEM_ESCAPE_SPECS: List<OemEscapeSpec> = listOf(
+        OemEscapeSpec("com.sec.android.app.sbrowser", "Samsung Internet"),
+        OemEscapeSpec("com.samsung.android.app.cocktailbarservice", "Edge Panels"),
+        OemEscapeSpec("com.samsung.android.kidsinstaller", "Samsung Kids Installer"),
+        OemEscapeSpec("com.sec.android.app.kidshome", "Samsung Kids Home"),
+        OemEscapeSpec("com.samsung.android.app.routines", "Modes & Routines"),
+        OemEscapeSpec("com.samsung.android.da.daagent", "Dual Messenger"),
+        OemEscapeSpec("com.samsung.knox.securefolder", "Secure Folder UI"),
+        OemEscapeSpec("com.sec.android.easyMover", "Smart Switch"),
+        OemEscapeSpec("com.sec.android.easyMover.Agent", "Smart Switch Agent"),
+        OemEscapeSpec("com.samsung.android.smartswitchassistant", "Smart Switch Assistant"),
+        OemEscapeSpec("com.samsung.android.bixby.agent", "Bixby Voice"),
+        OemEscapeSpec("com.samsung.android.bixby.wakeup", "Bixby Wakeup"),
+        OemEscapeSpec("com.samsung.android.visionintelligence", "Bixby Vision"),
+        OemEscapeSpec("com.samsung.android.bixbyvision.framework", "Bixby Vision Framework"),
+        OemEscapeSpec("com.android.htmlviewer", "HTML Viewer"),
+        OemEscapeSpec("com.sec.android.widgetapp.webmanual", "Samsung User Manual"),
+        OemEscapeSpec("com.samsung.android.app.assistantmenu", "Assistant Menu", "Test on 30s"),
+        OemEscapeSpec("com.sec.android.app.samsungapps", "Galaxy Store", "Pauses Samsung updates"),
+        OemEscapeSpec("com.google.android.googlequicksearchbox", "Google App / Discover / Lens", "May affect voice typing")
+    )
+
+    private val CURATED_OEM_ESCAPE_PACKAGES: Set<String> =
+        CURATED_OEM_ESCAPE_SPECS.map { it.packageName }.toSet()
+
+    private val OEM_ESCAPE_HARD_DENYLIST: Set<String> = setOf(
+        "android",
+        "com.android.systemui",
+        "com.android.settings",
+        "com.google.android.gms",
+        "com.android.vending",
+        "com.focuslock.app",
+        "com.google.android.webview",
+        "com.android.webview",
+        "com.samsung.android.lool",
+        "com.sec.android.app.launcher",
+        "com.sec.android.emergencylauncher",
+        "com.focus.launcher",
+        "com.samsung.android.honeyboard",
+        "com.android.chrome",
+        "com.android.phone",
+        "com.android.server.telecom",
+        "com.samsung.android.dialer",
+        "com.samsung.android.incallui"
+    )
 
     private fun buildHomeIntent(): Intent {
         return Intent(Intent.ACTION_MAIN).apply {
@@ -331,6 +422,53 @@ object SystemPolicyManager {
         val overlayGuardLockPrefEnabled = WatchdogPreferences.isOverlayGuardLockEnabledDirectBoot(appContext)
         val overlayGuardBlockEntireScreen = WatchdogPreferences.isOverlayGuardBlockEntireScreenDirectBoot(appContext)
 
+        val isApi28 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val assistContentRestricted = if (isApi35) {
+            runCatching { um?.hasUserRestriction(UserManager.DISALLOW_ASSIST_CONTENT) == true }.getOrDefault(false)
+        } else {
+            false
+        }
+        val assistContentOwnRestricted = if (isApi35) {
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_ASSIST_CONTENT, false) == true
+        } else {
+            false
+        }
+        val userSwitchRestricted = if (isApi28) {
+            runCatching { um?.hasUserRestriction(UserManager.DISALLOW_USER_SWITCH) == true }.getOrDefault(false)
+        } else {
+            false
+        }
+        val userSwitchOwnRestricted = if (isApi28) {
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_USER_SWITCH, false) == true
+        } else {
+            false
+        }
+        val keyguardShortcutsDisabled = if (isApi34 && isOwner && dpm != null && admin != null) {
+            runCatching {
+                (dpm.getKeyguardDisabledFeatures(admin) and DevicePolicyManager.KEYGUARD_DISABLE_SHORTCUTS_ALL) != 0
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        val secondaryUserCount = if (isApi28 && isOwner && dpm != null && admin != null) {
+            runCatching { dpm.getSecondaryUsers(admin)?.size ?: 0 }.getOrDefault(0)
+        } else {
+            0
+        }
+        val assistKeyguardPrefEnabled = WatchdogPreferences.isAssistKeyguardLockEnabledDirectBoot(appContext)
+
+        val oemEscapePrefEnabled = WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)
+        val oemEscapeSelected = WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext)
+        val oemEscapeHidden = WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext)
+        val oemEscapeCandidates = loadOemEscapeCandidates(
+            appContext = appContext,
+            pm = pm,
+            dpm = dpm,
+            admin = admin,
+            selectedPackages = oemEscapeSelected
+        )
+        val webViewShieldStatus = WebViewPolicySyncManager.getWebViewShieldStatus(appContext)
+
         val browserDnsStatus = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
 
         return SystemPolicyStatus(
@@ -378,6 +516,20 @@ object SystemPolicyManager {
             watchdogLockPrefEnabled = watchdogLockPrefEnabled,
             overlayGuardLockPrefEnabled = overlayGuardLockPrefEnabled,
             overlayGuardBlockEntireScreen = overlayGuardBlockEntireScreen,
+            assistContentSupported = isApi35,
+            assistContentRestricted = assistContentRestricted,
+            assistContentOwnRestricted = assistContentOwnRestricted,
+            userSwitchSupported = isApi28,
+            userSwitchRestricted = userSwitchRestricted,
+            userSwitchOwnRestricted = userSwitchOwnRestricted,
+            keyguardShortcutsSupported = isApi34,
+            keyguardShortcutsDisabled = keyguardShortcutsDisabled,
+            secondaryUserCount = secondaryUserCount,
+            assistKeyguardPrefEnabled = assistKeyguardPrefEnabled,
+            oemEscapePrefEnabled = oemEscapePrefEnabled,
+            oemEscapeHiddenPackages = oemEscapeHidden,
+            oemEscapeCandidates = oemEscapeCandidates,
+            webViewShield = webViewShieldStatus,
             browserDns = browserDnsStatus
         )
     }
@@ -462,6 +614,93 @@ object SystemPolicyManager {
         )
     }
 
+    private fun isBlockedByOemEscapeHardDenylist(
+        appContext: Context,
+        pm: PackageManager,
+        dpm: DevicePolicyManager?,
+        packageName: String
+    ): Boolean {
+        if (!CURATED_OEM_ESCAPE_PACKAGES.contains(packageName)) return true
+        if (OEM_ESCAPE_HARD_DENYLIST.contains(packageName) || packageName == appContext.packageName) {
+            return true
+        }
+        val activeHomePkg = BrowserDnsPolicyManager.resolveActivityCompat(
+            pm = pm,
+            intent = buildHomeIntent(),
+            flags = PackageManager.MATCH_DEFAULT_ONLY
+        )?.activityInfo?.packageName
+        if (activeHomePkg == packageName) return true
+
+        val defaultImePkg = runCatching {
+            val ime = Settings.Secure.getString(
+                appContext.contentResolver,
+                Settings.Secure.DEFAULT_INPUT_METHOD
+            )
+            ime?.let { ComponentName.unflattenFromString(it)?.packageName }
+        }.getOrNull()
+        if (defaultImePkg == packageName) return true
+
+        val webViewPkg = runCatching { WebView.getCurrentWebViewPackage()?.packageName }.getOrNull()
+        if (webViewPkg == packageName) return true
+
+        val isAdmin = runCatching {
+            dpm?.activeAdmins?.any { it.packageName == packageName } == true
+        }.getOrDefault(false)
+        if (isAdmin) return true
+
+        val isGuarded = WatchdogPreferences.getGuardedServicesDirectBoot(appContext).any { entry ->
+            ComponentName.unflattenFromString(entry.trim())?.packageName == packageName
+        }
+        return isGuarded
+    }
+
+    private fun isPackagePresentEvenIfHidden(
+        pm: PackageManager,
+        dpm: DevicePolicyManager?,
+        admin: ComponentName?,
+        packageName: String
+    ): Pair<Boolean, Boolean> {
+        val hidden = if (dpm != null && admin != null) {
+            runCatching { dpm.isApplicationHidden(admin, packageName) }.getOrDefault(false)
+        } else {
+            false
+        }
+        val appInfo = BrowserDnsPolicyManager.getApplicationInfoCompat(
+            pm = pm,
+            packageName = packageName,
+            flags = PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.MATCH_DISABLED_COMPONENTS
+        )
+        val installed = appInfo != null &&
+            ((appInfo.flags and ApplicationInfo.FLAG_INSTALLED) != 0 || hidden)
+        return installed to hidden
+    }
+
+    private fun loadOemEscapeCandidates(
+        appContext: Context,
+        pm: PackageManager,
+        dpm: DevicePolicyManager?,
+        admin: ComponentName?,
+        selectedPackages: Set<String>
+    ): List<OemEscapeCandidate> {
+        val out = ArrayList<OemEscapeCandidate>(CURATED_OEM_ESCAPE_SPECS.size)
+        for (spec in CURATED_OEM_ESCAPE_SPECS) {
+            if (isBlockedByOemEscapeHardDenylist(appContext, pm, dpm, spec.packageName)) continue
+            val (installed, hidden) = isPackagePresentEvenIfHidden(pm, dpm, admin, spec.packageName)
+            if (!installed) continue
+            out.add(
+                OemEscapeCandidate(
+                    packageName = spec.packageName,
+                    label = spec.label,
+                    cautionTag = spec.cautionTag,
+                    isInstalled = true,
+                    isSelected = selectedPackages.contains(spec.packageName),
+                    isActivelyHidden = hidden
+                )
+            )
+        }
+        return out
+    }
+
     fun getActiveLockKeys(
         status: SystemPolicyStatus,
         bootShieldEnabled: Boolean,
@@ -476,6 +715,8 @@ object SystemPolicyManager {
         if (status.isCompanionShieldLockArmed) active.add(CooldownManager.LOCK_KEY_COMPANION_SHIELD)
         if (status.isWatchdogLockArmed) active.add(CooldownManager.LOCK_KEY_WATCHDOG)
         if (status.isOverlayGuardLockArmed) active.add(CooldownManager.LOCK_KEY_OVERLAY_GUARD)
+        if (status.isAssistKeyguardLockArmed) active.add(CooldownManager.LOCK_KEY_ASSIST_KEYGUARD)
+        if (status.isOemEscapeLockArmed) active.add(CooldownManager.LOCK_KEY_OEM_ESCAPE)
         if (hideBootShieldExitButton) active.add(CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT)
         if (status.isProfileBlockArmed) active.add(CooldownManager.LOCK_KEY_PROFILE)
         if (status.isSafeBootLockArmed) active.add(CooldownManager.LOCK_KEY_SAFE_BOOT)
@@ -487,6 +728,7 @@ object SystemPolicyManager {
         if (status.isRecentsLockArmed) active.add(CooldownManager.LOCK_KEY_RECENTS)
         if (status.isBrowserLockArmed) active.add(CooldownManager.LOCK_KEY_BROWSER)
         if (status.isChromePolicyLockArmed) active.add(CooldownManager.LOCK_KEY_CHROME_POLICY)
+        if (status.isWebViewShieldLockArmed) active.add(CooldownManager.LOCK_KEY_WEBVIEW_SHIELD)
         if (status.isDnsLockArmed) active.add(CooldownManager.LOCK_KEY_DNS)
         return active
     }
@@ -670,13 +912,51 @@ object SystemPolicyManager {
         )
     }
 
+    internal fun reconcileUserControlDisabledPackagesFromCurrentState(context: Context): Result<List<String>> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Result.success(emptyList())
+        }
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return Result.failure(IllegalStateException("DevicePolicyManager unavailable"))
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return Result.failure(IllegalStateException("FocusLock is not set as Device Owner"))
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val companionShieldArmed = WatchdogPreferences.isCompanionShieldLockEnabledDirectBoot(appContext)
+        val chromePolicyArmed = WatchdogPreferences.isChromePolicyLockEnabledDirectBoot(appContext)
+        val browserLockArmed = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext) ||
+            WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext).isNotEmpty()
+        val userControlPref = WatchdogPreferences.isUserControlLockEnabledDirectBoot(appContext)
+        val currentList = runCatching {
+            dpm.getUserControlDisabledPackages(admin)?.toSet().orEmpty()
+        }.getOrDefault(emptySet())
+        val userControlLockArmed = if (companionShieldArmed || chromePolicyArmed || browserLockArmed) {
+            userControlPref
+        } else {
+            userControlPref || currentList.contains(appContext.packageName)
+        }
+        return reconcileUserControlDisabledPackages(
+            appContext = appContext,
+            dpm = dpm,
+            admin = admin,
+            userControlLockArmed = userControlLockArmed,
+            companionShieldArmed = companionShieldArmed,
+            chromePolicyArmed = chromePolicyArmed,
+            browserLockArmed = browserLockArmed
+        )
+    }
+
     private fun reconcileUserControlDisabledPackages(
         appContext: Context,
         dpm: DevicePolicyManager,
         admin: ComponentName,
         userControlLockArmed: Boolean,
         companionShieldArmed: Boolean,
-        companionPackages: Set<String> = WatchdogPreferences.getProtectedCompanionPackagesDirectBoot(appContext)
+        companionPackages: Set<String> = WatchdogPreferences.getProtectedCompanionPackagesDirectBoot(appContext),
+        chromePolicyArmed: Boolean = WatchdogPreferences.isChromePolicyLockEnabledDirectBoot(appContext),
+        browserLockArmed: Boolean = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext) ||
+            WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext).isNotEmpty()
     ): Result<List<String>> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return Result.success(emptyList())
@@ -696,6 +976,11 @@ object SystemPolicyManager {
                     desired.add(pkg)
                 }
             }
+        }
+        if ((chromePolicyArmed || browserLockArmed) &&
+            BrowserDnsPolicyManager.isPackageInstalled(pm, BrowserDnsPolicyManager.CHROME_PACKAGE)
+        ) {
+            desired.add(BrowserDnsPolicyManager.CHROME_PACKAGE)
         }
         return try {
             dpm.setUserControlDisabledPackages(admin, desired.toList())
@@ -815,6 +1100,11 @@ object SystemPolicyManager {
         try {
             if (enabled) {
                 dpm.addUserRestriction(admin, UserManager.DISALLOW_DEBUGGING_FEATURES)
+                runCatching {
+                    dpm.setGlobalSetting(admin, Settings.Global.ADB_ENABLED, "0")
+                }.onFailure { err ->
+                    Log.w(TAG, "setAdbLock(true): setGlobalSetting(ADB_ENABLED=0) warning", err)
+                }
             } else {
                 dpm.clearUserRestriction(admin, UserManager.DISALLOW_DEBUGGING_FEATURES)
             }
@@ -1701,6 +1991,48 @@ object SystemPolicyManager {
         }
     }
 
+    private fun buildPermittedAccessibilityPackages(appContext: Context): List<String> {
+        val pkgs = LinkedHashSet<String>()
+        pkgs.add(appContext.packageName)
+        for (flattened in WatchdogPreferences.getGuardedServicesDirectBoot(appContext)) {
+            ComponentName.unflattenFromString(flattened.trim())
+                ?.packageName
+                ?.takeIf { it.isNotBlank() }
+                ?.let { pkgs.add(it) }
+        }
+        return pkgs.toList()
+    }
+
+    private fun applyPermittedAccessibilityServicesBestEffort(
+        appContext: Context,
+        dpm: DevicePolicyManager,
+        admin: ComponentName
+    ) {
+        val permittedPkgs = buildPermittedAccessibilityPackages(appContext)
+        runCatching {
+            val applied = dpm.setPermittedAccessibilityServices(admin, permittedPkgs)
+            if (applied) {
+                Log.i(TAG, "setPermittedAccessibilityServices applied: $permittedPkgs")
+            } else {
+                Log.w(
+                    TAG,
+                    "setPermittedAccessibilityServices returned false (another unguarded accessibility service may be enabled); continuing without failing watchdog_lock"
+                )
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "setPermittedAccessibilityServices threw (non-blocking)", err)
+        }
+    }
+
+    fun refreshPermittedAccessibilityServicesIfWatchdogArmed(context: Context) {
+        val appContext = context.applicationContext
+        if (!WatchdogPreferences.isWatchdogLockEnabledDirectBoot(appContext)) return
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) return
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        applyPermittedAccessibilityServicesBestEffort(appContext, dpm, admin)
+    }
+
     fun setWatchdogLock(context: Context, enabled: Boolean): SystemPolicyResult {
         val appContext = context.applicationContext
         if (enabled && !SettingsGuardAccessibilityService.isServiceEnabledInSettings(appContext)) {
@@ -1711,9 +2043,38 @@ object SystemPolicyManager {
                 errorMessage = "Enable FocusLock Accessibility Watchdog in Android Settings first before arming Watchdog Time Lock."
             )
         }
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+        val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+
         val committed = WatchdogPreferences.setWatchdogLockEnabledDirectBoot(appContext, enabled)
         if (enabled && committed) {
             ensureSettingsGuardSelfHealing(appContext)
+            if (isOwner && dpm != null && admin != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    runCatching {
+                        val granted = dpm.setPermissionGrantState(
+                            admin,
+                            appContext.packageName,
+                            Manifest.permission.POST_NOTIFICATIONS,
+                            DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED
+                        )
+                        Log.i(TAG, "setWatchdogLock(true): POST_NOTIFICATIONS grant locked=$granted")
+                    }.onFailure { err ->
+                        Log.w(TAG, "setWatchdogLock(true): POST_NOTIFICATIONS grant lock warning", err)
+                    }
+                }
+                applyPermittedAccessibilityServicesBestEffort(appContext, dpm, admin)
+            }
+        } else if (!enabled && committed) {
+            if (isOwner && dpm != null && admin != null) {
+                runCatching {
+                    val cleared = dpm.setPermittedAccessibilityServices(admin, null)
+                    Log.i(TAG, "setWatchdogLock(false): setPermittedAccessibilityServices(null)=$cleared")
+                }.onFailure { err ->
+                    Log.w(TAG, "setWatchdogLock(false): clearing permitted accessibility services warning", err)
+                }
+            }
         }
         val verified = getSystemPolicyStatus(appContext)
         val matches = committed && verified.isWatchdogLockArmed == enabled
@@ -1784,5 +2145,297 @@ object SystemPolicyManager {
                 "Cannot weaken Appear-on-Top Guard scope while armed or cooling down."
             }
         )
+    }
+
+    fun setAssistKeyguardLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "DevicePolicyManager unavailable")
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "FocusLock is not set as Device Owner")
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val errors = ArrayList<String>()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            runCatching {
+                if (enabled) {
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_ASSIST_CONTENT)
+                } else {
+                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_ASSIST_CONTENT)
+                }
+            }.onFailure { err ->
+                Log.e(TAG, "setAssistKeyguardLock($enabled): DISALLOW_ASSIST_CONTENT failed", err)
+                errors.add("DISALLOW_ASSIST_CONTENT: ${err.localizedMessage ?: err.javaClass.simpleName}")
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                if (enabled) {
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_USER_SWITCH)
+                } else {
+                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_USER_SWITCH)
+                }
+            }.onFailure { err ->
+                Log.e(TAG, "setAssistKeyguardLock($enabled): DISALLOW_USER_SWITCH failed", err)
+                errors.add("DISALLOW_USER_SWITCH: ${err.localizedMessage ?: err.javaClass.simpleName}")
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                val existing = runCatching { dpm.getKeyguardDisabledFeatures(admin) }.getOrDefault(0)
+                val updated = if (enabled) {
+                    existing or DevicePolicyManager.KEYGUARD_DISABLE_SHORTCUTS_ALL
+                } else {
+                    existing and DevicePolicyManager.KEYGUARD_DISABLE_SHORTCUTS_ALL.inv()
+                }
+                dpm.setKeyguardDisabledFeatures(admin, updated)
+            }.onFailure { err ->
+                Log.e(TAG, "setAssistKeyguardLock($enabled): KEYGUARD_DISABLE_SHORTCUTS_ALL failed", err)
+                errors.add("KEYGUARD_DISABLE_SHORTCUTS_ALL: ${err.localizedMessage ?: err.javaClass.simpleName}")
+            }
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val assistOk = !verified.assistContentSupported || verified.assistContentOwnRestricted == enabled
+        val userSwitchOk = !verified.userSwitchSupported || verified.userSwitchOwnRestricted == enabled
+        val shortcutsOk = !verified.keyguardShortcutsSupported || verified.keyguardShortcutsDisabled == enabled
+        val allMatched = assistOk && userSwitchOk && shortcutsOk
+
+        if (allMatched && errors.isEmpty()) {
+            WatchdogPreferences.setAssistKeyguardLockEnabledDirectBoot(appContext, enabled)
+        } else if (!allMatched) {
+            errors.add(
+                "Verification mismatch (assistOwn=${verified.assistContentOwnRestricted}, " +
+                    "userSwitchOwn=${verified.userSwitchOwnRestricted}, shortcutsDisabled=${verified.keyguardShortcutsDisabled})"
+            )
+        }
+
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setAssistKeyguardLock(enabled=$enabled): assistOwn=${verified.assistContentOwnRestricted}, " +
+                "userSwitchOwn=${verified.userSwitchOwnRestricted}, shortcutsDisabled=${verified.keyguardShortcutsDisabled}, " +
+                "secondaryUsers=${verified.secondaryUserCount}, error=${errorSummary ?: "none"}"
+        )
+        return SystemPolicyResult(
+            success = allMatched && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun isManagedOemEscapePackageWhileArmed(context: Context, packageName: String): Boolean {
+        val appContext = context.applicationContext
+        if (!WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)) return false
+        val trackedHidden = WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext)
+        val selected = WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext)
+        return trackedHidden.contains(packageName) || selected.contains(packageName)
+    }
+
+    fun updateOemEscapePackages(
+        context: Context,
+        proposedPackages: Set<String>
+    ): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val pm = appContext.packageManager
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+        val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+        val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
+        val preStatus = getSystemPolicyStatus(appContext)
+
+        val cleaned = proposedPackages
+            .map { it.trim() }
+            .filter { pkg ->
+                pkg.isNotEmpty() && !isBlockedByOemEscapeHardDenylist(appContext, pm, dpm, pkg)
+            }
+            .toSet()
+
+        val coolingDown = CooldownManager.getPendingCooldown(
+            appContext,
+            CooldownManager.LOCK_KEY_OEM_ESCAPE
+        ) != null
+
+        if (preStatus.isOemEscapeLockArmed || coolingDown) {
+            val currentSelected = WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext)
+                .filter { CURATED_OEM_ESCAPE_PACKAGES.contains(it) }
+                .toSet()
+            if (!cleaned.containsAll(currentSelected)) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "Cannot uncheck already-hidden One UI 7 escape-hatch apps while shield is active or cooling down."
+                )
+            }
+            if (!isOwner || dpm == null || admin == null) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "FocusLock is not set as Device Owner"
+                )
+            }
+            val newlyAdded = (cleaned - currentSelected).filter { pkg ->
+                isPackagePresentEvenIfHidden(pm, dpm, admin, pkg).first
+            }
+            val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
+            val newlyHiddenByUs = ArrayList<String>()
+            val errors = ArrayList<String>()
+            for (pkg in newlyAdded) {
+                try {
+                    val wasHidden = runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
+                    dpm.setApplicationHidden(admin, pkg, true)
+                    val verifiedHidden = runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
+                    if (!verifiedHidden) {
+                        errors.add("Android refused to hide $pkg")
+                    } else if (!wasHidden && !userHidden.contains(pkg)) {
+                        newlyHiddenByUs.add(pkg)
+                    }
+                } catch (e: Exception) {
+                    errors.add("setApplicationHidden($pkg): ${e.localizedMessage ?: e.javaClass.simpleName}")
+                }
+            }
+            if (errors.isNotEmpty()) {
+                for (pkg in newlyHiddenByUs) {
+                    runCatching { dpm.setApplicationHidden(admin, pkg, false) }
+                }
+                return SystemPolicyResult(
+                    success = false,
+                    status = getSystemPolicyStatus(appContext),
+                    errorMessage = errors.joinToString("; ")
+                )
+            }
+            if (newlyHiddenByUs.isNotEmpty()) {
+                WatchdogPreferences.addOemEscapeHiddenPackagesDirectBoot(appContext, newlyHiddenByUs)
+            }
+            WatchdogPreferences.setOemEscapeSelectedPackagesDirectBoot(appContext, cleaned)
+            val verified = getSystemPolicyStatus(appContext)
+            Log.i(TAG, "updateOemEscapePackages (one-way while armed): added=$newlyAdded, newlyHidden=$newlyHiddenByUs")
+            return SystemPolicyResult(success = true, status = verified)
+        } else {
+            val saved = WatchdogPreferences.setOemEscapeSelectedPackagesDirectBoot(appContext, cleaned)
+            return SystemPolicyResult(
+                success = saved,
+                status = getSystemPolicyStatus(appContext),
+                errorMessage = if (saved) null else "Failed to persist One UI 7 escape-hatch selection."
+            )
+        }
+    }
+
+    fun setOemEscapeLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val pm = appContext.packageManager
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "DevicePolicyManager unavailable")
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "FocusLock is not set as Device Owner")
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val preStatus = getSystemPolicyStatus(appContext)
+
+        if (enabled) {
+            val selectedInstalled = WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext)
+                .filter { pkg ->
+                    !isBlockedByOemEscapeHardDenylist(appContext, pm, dpm, pkg) &&
+                        isPackagePresentEvenIfHidden(pm, dpm, admin, pkg).first
+                }
+                .toSet()
+            if (selectedInstalled.isEmpty()) {
+                return SystemPolicyResult(
+                    success = false,
+                    status = preStatus,
+                    errorMessage = "Select at least one installed One UI 7 escape-hatch app first."
+                )
+            }
+            val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
+            val newlyHiddenByUs = ArrayList<String>()
+            val trackedForShield = LinkedHashSet<String>()
+            val errors = ArrayList<String>()
+            for (pkg in selectedInstalled) {
+                try {
+                    val wasHidden = runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
+                    dpm.setApplicationHidden(admin, pkg, true)
+                    val verifiedHidden = runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
+                    if (!verifiedHidden) {
+                        errors.add("Android refused to hide $pkg")
+                    } else {
+                        if (!wasHidden && !userHidden.contains(pkg)) {
+                            newlyHiddenByUs.add(pkg)
+                            trackedForShield.add(pkg)
+                        } else if (!userHidden.contains(pkg)) {
+                            trackedForShield.add(pkg)
+                        }
+                    }
+                } catch (e: Exception) {
+                    errors.add("setApplicationHidden($pkg): ${e.localizedMessage ?: e.javaClass.simpleName}")
+                }
+            }
+            if (errors.isNotEmpty()) {
+                for (pkg in newlyHiddenByUs) {
+                    runCatching { dpm.setApplicationHidden(admin, pkg, false) }
+                }
+                return SystemPolicyResult(
+                    success = false,
+                    status = getSystemPolicyStatus(appContext),
+                    errorMessage = errors.joinToString("; ")
+                )
+            }
+            if (trackedForShield.isNotEmpty()) {
+                WatchdogPreferences.addOemEscapeHiddenPackagesDirectBoot(appContext, trackedForShield)
+            }
+            WatchdogPreferences.setOemEscapeLockEnabledDirectBoot(appContext, true)
+            val verified = getSystemPolicyStatus(appContext)
+            Log.i(TAG, "setOemEscapeLock(true): hidden=${selectedInstalled.size}, trackedOwned=${trackedForShield.size}")
+            return SystemPolicyResult(
+                success = verified.isOemEscapeLockArmed,
+                status = verified,
+                errorMessage = if (verified.isOemEscapeLockArmed) null else "One UI 7 Escape-Hatch Shield verification failed"
+            )
+        } else {
+            val trackedOwned = WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext)
+            val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
+            val armedMap = CooldownManager.getAllArmedDurations(appContext)
+            val pendingMap = CooldownManager.getAllPendingCooldowns(appContext)
+            val errors = ArrayList<String>()
+            val stillHiddenFailed = LinkedHashSet<String>()
+
+            for (pkg in trackedOwned) {
+                val freezeKey = CooldownManager.appFreezeLockKey(pkg)
+                // Ownership isolation: never unhide an app owned by SUSPEND tab
+                if (userHidden.contains(pkg) ||
+                    armedMap.containsKey(freezeKey) ||
+                    pendingMap.containsKey(freezeKey)
+                ) {
+                    continue
+                }
+                try {
+                    dpm.setApplicationHidden(admin, pkg, false)
+                    val stillHidden = runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
+                    if (stillHidden) {
+                        stillHiddenFailed.add(pkg)
+                        errors.add("Failed to unhide $pkg")
+                    }
+                } catch (e: Exception) {
+                    stillHiddenFailed.add(pkg)
+                    errors.add("setApplicationHidden($pkg, false): ${e.localizedMessage ?: e.javaClass.simpleName}")
+                }
+            }
+
+            if (stillHiddenFailed.isEmpty() && errors.isEmpty()) {
+                WatchdogPreferences.clearOemEscapeHiddenPackagesDirectBoot(appContext)
+                WatchdogPreferences.setOemEscapeLockEnabledDirectBoot(appContext, false)
+                Log.i(TAG, "setOemEscapeLock(false): unhid ${trackedOwned.size} tracked package(s)")
+            } else {
+                WatchdogPreferences.setOemEscapeHiddenPackagesDirectBoot(appContext, stillHiddenFailed)
+            }
+            val verified = getSystemPolicyStatus(appContext)
+            val disarmedOk = !verified.isOemEscapeLockArmed && errors.isEmpty()
+            return SystemPolicyResult(
+                success = disarmedOk,
+                status = verified,
+                errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+            )
+        }
     }
 }

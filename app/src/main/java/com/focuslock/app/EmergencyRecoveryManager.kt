@@ -63,6 +63,8 @@ object EmergencyRecoveryManager {
         CooldownManager.LOCK_KEY_APPS_CONTROL,
         CooldownManager.LOCK_KEY_OVERLAY_GUARD,
         CooldownManager.LOCK_KEY_WATCHDOG,
+        CooldownManager.LOCK_KEY_OEM_ESCAPE,
+        CooldownManager.LOCK_KEY_ASSIST_KEYGUARD,
         CooldownManager.LOCK_KEY_DEFAULT_APPS,
         CooldownManager.LOCK_KEY_ADB,
         CooldownManager.LOCK_KEY_SAFE_BOOT,
@@ -78,6 +80,7 @@ object EmergencyRecoveryManager {
         // recents_lock MUST release strictly before launcher_lock
         CooldownManager.LOCK_KEY_RECENTS,
         CooldownManager.LOCK_KEY_LAUNCHER,
+        CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
         CooldownManager.LOCK_KEY_CHROME_POLICY,
         CooldownManager.LOCK_KEY_BROWSER,
         CooldownManager.LOCK_KEY_DNS
@@ -86,11 +89,13 @@ object EmergencyRecoveryManager {
     private val HIGH_IMPACT_SCOPE_KEYS: Set<String> = setOf(
         CooldownManager.LOCK_KEY_APPS_CONTROL,
         CooldownManager.LOCK_KEY_OVERLAY_GUARD,
+        CooldownManager.LOCK_KEY_OEM_ESCAPE,
         CooldownManager.LOCK_KEY_DEFAULT_APPS,
         CooldownManager.LOCK_KEY_ADB,
         CooldownManager.LOCK_KEY_INSTALL,
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
         CooldownManager.LOCK_KEY_RECENTS,
+        CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
         CooldownManager.LOCK_KEY_DNS
     )
 
@@ -655,6 +660,12 @@ object EmergencyRecoveryManager {
                 CooldownManager.LOCK_KEY_WATCHDOG ->
                     !SystemPolicyManager.setWatchdogLock(appContext, false).status.isWatchdogLockArmed
 
+                CooldownManager.LOCK_KEY_OEM_ESCAPE ->
+                    !SystemPolicyManager.setOemEscapeLock(appContext, false).status.isOemEscapeLockArmed
+
+                CooldownManager.LOCK_KEY_ASSIST_KEYGUARD ->
+                    !SystemPolicyManager.setAssistKeyguardLock(appContext, false).status.isAssistKeyguardLockArmed
+
                 CooldownManager.LOCK_KEY_DEFAULT_APPS ->
                     !SystemPolicyManager.setDefaultAppsLock(appContext, false).status.isDefaultAppsLockArmed
 
@@ -701,6 +712,9 @@ object EmergencyRecoveryManager {
                 CooldownManager.LOCK_KEY_LAUNCHER ->
                     !SystemPolicyManager.setLauncherLock(appContext, false).status.isLauncherLockArmed
 
+                CooldownManager.LOCK_KEY_WEBVIEW_SHIELD ->
+                    !WebViewPolicySyncManager.setWebViewShieldLock(appContext, false).isArmed
+
                 CooldownManager.LOCK_KEY_CHROME_POLICY ->
                     !BrowserDnsPolicyManager.setChromePolicyLock(appContext, false).isArmed
 
@@ -720,6 +734,9 @@ object EmergencyRecoveryManager {
             } else {
                 failed.add(lockKey)
             }
+        }
+        runCatching {
+            SystemPolicyManager.reconcileUserControlDisabledPackagesFromCurrentState(appContext)
         }
         return released to failed
     }
