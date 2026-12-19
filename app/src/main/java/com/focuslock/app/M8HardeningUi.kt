@@ -54,7 +54,7 @@ internal fun WebViewShieldConfigPanel(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Text(
-            text = "Targets all installed user apps + Captive Portal, Gmail, Samsung Account & Settings (excludes Chrome & FocusLock).",
+            text = "Targets eligible installed user & updated apps via non-destructive restriction merge (skips Play Store, GMS, Gemini, Chrome, Settings & core system apps).",
             color = TextSecondary,
             fontSize = 10.sp
         )

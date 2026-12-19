@@ -38,19 +38,50 @@ object WebViewPolicySyncManager {
 
     private const val TAG = "FocusLock"
 
+    private const val WEBVIEW_KEY_PREFIX = "com.android.browser:"
     private const val WEBVIEW_KEY_URL_BLOCKLIST = "com.android.browser:URLBlocklist"
     private const val WEBVIEW_KEY_URL_ALLOWLIST = "com.android.browser:URLAllowlist"
     private const val WEBVIEW_KEY_DOH_MODE = "com.android.browser:DnsOverHttpsMode"
 
-    val VERIFIED_SYSTEM_WEBVIEW_HOSTS: Set<String> = setOf(
+    val WEBVIEW_HARD_DENYLIST: Set<String> = setOf(
+        "android",
+        // Google / Play core
+        "com.android.vending",
+        "com.google.android.gms",
+        "com.google.android.gsf",
+        "com.google.android.googlequicksearchbox",
+        "com.google.android.apps.bard",
+        "com.google.android.gm",
+        "com.google.android.safetycore",
+        "com.google.android.contactkeys",
+        "com.google.android.tts",
+        // Browsers / WebView APKs
+        BrowserDnsPolicyManager.CHROME_PACKAGE,
+        "com.android.webview",
+        "com.google.android.webview",
+        // Samsung / System core
+        "com.sec.android.app.samsungapps",
+        "com.osp.app.signin",
+        "com.samsung.android.lool",
+        "com.wssyncmldm",
+        "com.sec.android.soagent",
+        "com.sec.imsservice",
+        "com.google.android.ims",
+        "com.samsung.android.honeyboard",
+        "com.sec.android.app.launcher",
+        "com.android.settings",
         "com.google.android.captiveportallogin",
         "com.android.captiveportallogin",
-        "com.google.android.gm",
-        "com.osp.app.signin",
-        "com.android.settings"
+        // Self / Companion default
+        "com.focuslock.app",
+        "com.focus.launcher"
     )
 
     private val syncLock = Any()
+
+    internal fun isExcludedFromWebViewSync(pkg: String, selfPkg: String): Boolean {
+        return pkg.isBlank() || pkg == selfPkg || WEBVIEW_HARD_DENYLIST.contains(pkg)
+    }
 
     internal fun isChromeOnlyRule(rule: String): Boolean {
         val trimmed = rule.trim()
@@ -76,7 +107,7 @@ object WebViewPolicySyncManager {
         }
         for (rule in config.urlBlocklist) {
             if (merged.size >= BrowserDnsPolicyManager.MAX_CHROME_URL_RULES) break
-            val normalized = BrowserDnsPolicyManager.normalizeSingleChromeUrlRule(rule) ?: continue
+            val normalized = BrowserDnsPolicyManager.normalizeChromeBlocklistRule(rule) ?: continue
             if (!isChromeOnlyRule(normalized)) {
                 merged.add(normalized)
             }
@@ -96,24 +127,6 @@ object WebViewPolicySyncManager {
         return out.toList()
     }
 
-    internal fun buildWebViewRestrictionsBundle(config: ChromePolicyConfig): Bundle {
-        val blocklist = buildEffectiveWebViewBlocklist(config)
-        val allowlist = buildEffectiveWebViewAllowlist(config)
-        return Bundle().apply {
-            putString(
-                WEBVIEW_KEY_URL_BLOCKLIST,
-                BrowserDnsPolicyManager.encodeJsonStringArray(blocklist)
-            )
-            if (allowlist.isNotEmpty()) {
-                putString(
-                    WEBVIEW_KEY_URL_ALLOWLIST,
-                    BrowserDnsPolicyManager.encodeJsonStringArray(allowlist)
-                )
-            }
-            putString(WEBVIEW_KEY_DOH_MODE, "off")
-        }
-    }
-
     fun isWebViewShieldLockedOrCoolingDown(context: Context): Boolean {
         return WatchdogPreferences.isWebViewShieldLockedOrCoolingDownDirectBoot(
             context.applicationContext
@@ -124,12 +137,13 @@ object WebViewPolicySyncManager {
         val appContext = context.applicationContext
         val prefEnabled = WatchdogPreferences.isWebViewShieldLockEnabledDirectBoot(appContext)
         val synced = WatchdogPreferences.getWebViewShieldSyncedPackagesDirectBoot(appContext)
+        val selfPkg = appContext.packageName
         val cfg = BrowserDnsPolicyManager.loadChromePolicyConfig(appContext)
         val blockCount = buildEffectiveWebViewBlocklist(cfg).size
         val allowCount = buildEffectiveWebViewAllowlist(cfg).size
         return WebViewShieldStatus(
             prefEnabled = prefEnabled,
-            syncedPackageCount = synced.size,
+            syncedPackageCount = synced.count { !isExcludedFromWebViewSync(it, selfPkg) },
             effectiveBlockRuleCount = blockCount,
             effectiveAllowRuleCount = allowCount
         )
@@ -149,22 +163,14 @@ object WebViewPolicySyncManager {
 
         for (appInfo in installed) {
             val pkg = appInfo.packageName?.takeIf { it.isNotBlank() } ?: continue
-            if (pkg == selfPkg || pkg == BrowserDnsPolicyManager.CHROME_PACKAGE || pkg == "android") {
+            if (isExcludedFromWebViewSync(pkg, selfPkg)) {
                 continue
             }
             if ((appInfo.flags and ApplicationInfo.FLAG_INSTALLED) == 0) continue
             val isUserApp = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0
             val isUpdatedSystem = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-            val isVerifiedHost = VERIFIED_SYSTEM_WEBVIEW_HOSTS.contains(pkg)
-            if (isUserApp || isUpdatedSystem || isVerifiedHost) {
+            if (isUserApp || isUpdatedSystem) {
                 targets.add(pkg)
-            }
-        }
-
-        for (hostPkg in VERIFIED_SYSTEM_WEBVIEW_HOSTS) {
-            if (hostPkg == selfPkg || hostPkg == BrowserDnsPolicyManager.CHROME_PACKAGE) continue
-            if (BrowserDnsPolicyManager.isPackageInstalled(pm, hostPkg)) {
-                targets.add(hostPkg)
             }
         }
 
@@ -192,12 +198,18 @@ object WebViewPolicySyncManager {
 
         synchronized(syncLock) {
             val config = BrowserDnsPolicyManager.loadChromePolicyConfig(appContext)
-            val bundle = buildWebViewRestrictionsBundle(config)
+            val blocklist = buildEffectiveWebViewBlocklist(config)
+            val allowlist = buildEffectiveWebViewAllowlist(config)
+            val blocklistJson = BrowserDnsPolicyManager.encodeJsonStringArray(blocklist)
+            val allowlistJson = if (allowlist.isNotEmpty()) {
+                BrowserDnsPolicyManager.encodeJsonStringArray(allowlist)
+            } else {
+                null
+            }
             val targets = LinkedHashSet<String>(discoverTargetPackages(appContext, pm))
-            // Keep previously synced installed apps up to date even if flags changed
+            // Keep previously synced eligible installed apps up to date even if flags changed
             for (prevPkg in WatchdogPreferences.getWebViewShieldSyncedPackagesDirectBoot(appContext)) {
-                if (prevPkg != selfPkg &&
-                    prevPkg != BrowserDnsPolicyManager.CHROME_PACKAGE &&
+                if (!isExcludedFromWebViewSync(prevPkg, selfPkg) &&
                     BrowserDnsPolicyManager.isPackageInstalled(pm, prevPkg)
                 ) {
                     targets.add(prevPkg)
@@ -216,7 +228,15 @@ object WebViewPolicySyncManager {
             var failCount = 0
             for (pkg in targets) {
                 val ok = runCatching {
-                    dpm.setApplicationRestrictions(admin, pkg, bundle)
+                    val merged = dpm.getApplicationRestrictions(admin, pkg)?.let { Bundle(it) } ?: Bundle()
+                    merged.putString(WEBVIEW_KEY_URL_BLOCKLIST, blocklistJson)
+                    if (allowlistJson != null) {
+                        merged.putString(WEBVIEW_KEY_URL_ALLOWLIST, allowlistJson)
+                    } else {
+                        merged.remove(WEBVIEW_KEY_URL_ALLOWLIST)
+                    }
+                    merged.putString(WEBVIEW_KEY_DOH_MODE, "off")
+                    dpm.setApplicationRestrictions(admin, pkg, merged)
                 }.onFailure { err ->
                     Log.w(TAG, "WebViewPolicySyncManager: setApplicationRestrictions failed for $pkg", err)
                 }.isSuccess
@@ -239,7 +259,7 @@ object WebViewPolicySyncManager {
             WatchdogPreferences.setWebViewShieldLockEnabledDirectBoot(appContext, true)
             Log.i(
                 TAG,
-                "WebViewPolicySyncManager synced ${succeeded.size}/${targets.size} apps (failed=$failCount, blockRules=${buildEffectiveWebViewBlocklist(config).size}, allowRules=${buildEffectiveWebViewAllowlist(config).size})"
+                "WebViewPolicySyncManager synced ${succeeded.size}/${targets.size} apps (failed=$failCount, blockRules=${blocklist.size}, allowRules=${allowlist.size})"
             )
             return WebViewSyncResult(
                 success = true,
@@ -273,7 +293,6 @@ object WebViewPolicySyncManager {
 
         synchronized(syncLock) {
             val tracked = WatchdogPreferences.getWebViewShieldSyncedPackagesDirectBoot(appContext)
-            val emptyBundle = Bundle()
             val cleared = HashSet<String>()
             val failed = LinkedHashSet<String>()
             for (pkg in tracked) {
@@ -286,7 +305,17 @@ object WebViewPolicySyncManager {
                     continue
                 }
                 val ok = runCatching {
-                    dpm.setApplicationRestrictions(admin, pkg, emptyBundle)
+                    val existing = dpm.getApplicationRestrictions(admin, pkg)
+                    if (existing != null && !existing.isEmpty) {
+                        val cleaned = Bundle(existing)
+                        val keysToRemove = cleaned.keySet().filter { it.startsWith(WEBVIEW_KEY_PREFIX) }
+                        if (keysToRemove.isNotEmpty()) {
+                            for (key in keysToRemove) {
+                                cleaned.remove(key)
+                            }
+                            dpm.setApplicationRestrictions(admin, pkg, cleaned)
+                        }
+                    }
                 }.onFailure { err ->
                     Log.w(TAG, "WebViewPolicySyncManager: failed clearing restrictions for $pkg", err)
                 }.isSuccess
