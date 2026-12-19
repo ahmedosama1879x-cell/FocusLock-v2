@@ -5,22 +5,36 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.FrameLayout
+import android.widget.TextView
 import java.util.ArrayDeque
 import java.util.Locale
 
 /**
- * Dedicated AccessibilityService for M7.5 Vault guards:
+ * Dedicated AccessibilityService for M7.5 / M8A Vault guards:
  * - Guards Accessibility Settings & Samsung Device Care sleeping rules when `watchdog_lock` is armed.
  * - Surgically guards "Appear on top" (SYSTEM_ALERT_WINDOW) Settings screens when `overlay_guard_lock`
  *   is armed, without touching DISALLOW_APPS_CONTROL.
+ * - Uses zero-timeout runtime serviceInfo, pre-emptive TYPE_VIEW_CLICKED interception, an instant
+ *   touch-eating TYPE_ACCESSIBILITY_OVERLAY shield (auto-dismissed safely), and direct
+ *   GLOBAL_ACTION_HOME bouncing.
  *
  * Strictly scoped via XML packageNames and runtime fast-path checks; zero disk I/O per event.
  */
@@ -42,8 +56,12 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
 
         private const val MAX_NODES = 120
         private const val MAX_DEPTH = 10
-        private const val DEBOUNCE_MS = 450L
-        private const val ESCALATION_WINDOW_MS = 1_500L
+        private const val MAX_CLICK_NODES = 16
+        private const val MAX_CLICK_DEPTH = 2
+        private const val MAX_CLICK_PARENT_CHILDREN = 12
+        private const val BOUNCE_THROTTLE_MS = 120L
+        private const val SHIELD_NON_SETTINGS_DISMISS_MS = 350L
+        private const val SHIELD_HARD_TTL_MS = 1_500L
         private const val LOG_RATE_LIMIT_MS = 1_500L
         private const val CLASS_FRESHNESS_MS = 2_000L
 
@@ -87,6 +105,11 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         private val FOCUSLOCK_IDENTITY_MARKERS: List<String> = listOf(
             "focuslock",
             "com.focuslock.app",
+            "settingsguardaccessibilityservice"
+        )
+
+        private val FOCUSLOCK_GUARD_EXPLICIT_MARKERS: List<String> = listOf(
+            "focuslock guard",
             "settingsguardaccessibilityservice"
         )
 
@@ -213,23 +236,57 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var registeredPrefs: SharedPreferences? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var shieldOverlayView: View? = null
+    private var shieldAttached: Boolean = false
+    private var nonSettingsDismissScheduled: Boolean = false
+
+    private val hardFailsafeDismissRunnable = Runnable {
+        dismissShieldOverlayImmediate("hard_ttl_1500ms")
+    }
+    private val nonSettingsDismissRunnable = Runnable {
+        dismissShieldOverlayImmediate("non_settings_350ms")
+    }
+    private val postHomeWindowCheckRunnable = Runnable {
+        checkActiveWindowForEarlyDismiss()
+    }
+
     private var lastSettingsPackage: String? = null
     private var lastSettingsActivityClass: String = ""
     private var lastSettingsClassUpdatedElapsedMs: Long = 0L
     private var lastBounceElapsedMs: Long = 0L
-    private var lastMatchedSurfaceKey: String? = null
-    private var consecutiveMatches: Int = 0
     private var lastLogElapsedMs: Long = 0L
     private var lastLoggedKey: String? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        runCatching {
+            val info = serviceInfo
+            if (info != null) {
+                info.notificationTimeout = 0L
+                info.eventTypes = info.eventTypes or
+                    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+                    AccessibilityEvent.TYPE_VIEW_CLICKED
+                info.flags = info.flags or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                if (info.packageNames.isNullOrEmpty()) {
+                    info.packageNames = GUARDED_SETTINGS_PACKAGES.toTypedArray()
+                }
+                serviceInfo = info
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "SettingsGuardAccessibilityService: runtime serviceInfo update failed", err)
+        }
+
         val dePrefs = WatchdogPreferences.getDirectBootSharedPreferences(applicationContext)
         refreshCachedPolicyState(dePrefs)
         registerPrefsListener(dePrefs)
         Log.i(
             TAG,
-            "SettingsGuardAccessibilityService connected (watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, blockEntire=$overlayBlockEntireScreen)"
+            "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, blockEntire=$overlayBlockEntireScreen)"
         )
     }
 
@@ -298,7 +355,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         protectedOverlayTokens = tokens.toSet()
 
         if (!watchdog && !overlay) {
-            resetBounceState()
+            dismissShieldOverlayImmediate("both_locks_disarmed")
         }
     }
 
@@ -306,27 +363,53 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         if (event == null) return
         val watchArmed = watchdogLockArmed
         val overlayArmed = overlayGuardLockArmed
-        if (!watchArmed && !overlayArmed) return
+        if (!watchArmed && !overlayArmed) {
+            if (shieldAttached) {
+                dismissShieldOverlayImmediate("locks_inactive_event")
+            }
+            return
+        }
 
         val selfPkg = packageName
         val eventPkg = event.packageName?.toString()
         if (eventPkg == selfPkg) {
-            resetBounceState()
+            if (shieldAttached) {
+                scheduleShieldDismissAfterNonSettings()
+            }
             return
         }
 
         val eventType = event.eventType
+        val isClickEvent = eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
         val isWindowEvent = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
             eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        if (!isWindowEvent) return
+        if (!isWindowEvent && !isClickEvent) return
 
         if (eventPkg != null && !GUARDED_SETTINGS_PACKAGES.contains(eventPkg)) {
             if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 lastSettingsPackage = null
                 lastSettingsActivityClass = ""
                 lastSettingsClassUpdatedElapsedMs = 0L
-                resetBounceState()
+                if (shieldAttached) {
+                    scheduleShieldDismissAfterNonSettings()
+                }
+            }
+            return
+        }
+
+        if (isClickEvent) {
+            val clickDecision = evaluateClickedEvent(
+                event = event,
+                eventPkg = eventPkg ?: return,
+                selfPkg = selfPkg,
+                watchArmed = watchArmed,
+                overlayArmed = overlayArmed,
+                blockEntireOverlay = overlayBlockEntireScreen,
+                protectedTokens = protectedOverlayTokens
+            )
+            if (clickDecision != null) {
+                triggerGuardBounce(clickDecision)
             }
             return
         }
@@ -344,7 +427,12 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         }
 
         val candidateWindows = collectCandidateRoots(selfPkg)
-        if (candidateWindows.isEmpty()) return
+        if (candidateWindows.isEmpty()) {
+            if (shieldAttached && eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+                scheduleShieldDismissAfterNonSettings()
+            }
+            return
+        }
 
         var matched: MatchDecision? = null
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -381,11 +469,256 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         }
 
         if (matched == null) {
-            resetBounceState()
             return
         }
 
-        triggerDebouncedBounce(matched)
+        triggerGuardBounce(matched)
+    }
+
+    private fun evaluateClickedEvent(
+        event: AccessibilityEvent,
+        eventPkg: String,
+        selfPkg: String,
+        watchArmed: Boolean,
+        overlayArmed: Boolean,
+        blockEntireOverlay: Boolean,
+        protectedTokens: Set<String>
+    ): MatchDecision? {
+        val clickedTexts = LinkedHashSet<String>()
+        event.text?.forEach { cs ->
+            val t = cs?.toString()?.trim()?.lowercase(Locale.US)
+            if (!t.isNullOrEmpty()) clickedTexts.add(t)
+        }
+        val eventDesc = event.contentDescription?.toString()?.trim()?.lowercase(Locale.US)
+        if (!eventDesc.isNullOrEmpty()) {
+            clickedTexts.add(eventDesc)
+        }
+        val sourceNode = runCatching { event.source }.getOrNull()
+        if (sourceNode != null) {
+            try {
+                collectClickedRowTexts(sourceNode, clickedTexts)
+            } finally {
+                recycleQuietly(sourceNode)
+            }
+        }
+        if (clickedTexts.isEmpty()) return null
+
+        // Pre-emptive Appear-on-Top row click intercept (never blocks normal App Info actions)
+        if (overlayArmed && ACCESSIBILITY_SETTINGS_PACKAGES.contains(eventPkg)) {
+            val clickedOverlayRow = clickedTexts.any { txt ->
+                OVERLAY_TEXT_MARKERS.any { marker -> txt.contains(marker) }
+            }
+            if (clickedOverlayRow) {
+                if (blockEntireOverlay) {
+                    return MatchDecision(
+                        surfaceKey = "overlay_click_all:$eventPkg",
+                        isOverlayGuard = true,
+                        reason = "click_appear_on_top"
+                    )
+                }
+                val isProtectedAppScreen = scanCandidateWindowsMatch(selfPkg) { _, _, scan ->
+                    scan.hasAnyFocusLockIdentity || scan.textsLower.any { t ->
+                        protectedTokens.any { token -> t.contains(token) }
+                    }
+                }
+                if (isProtectedAppScreen) {
+                    return MatchDecision(
+                        surfaceKey = "overlay_click_protected:$eventPkg",
+                        isOverlayGuard = true,
+                        reason = "click_appear_on_top_protected"
+                    )
+                }
+            }
+        }
+
+        // Pre-emptive Watchdog self-defense click intercept inside Accessibility Settings / Device Care
+        if (watchArmed && ACCESSIBILITY_SETTINGS_PACKAGES.contains(eventPkg)) {
+            val clickedGuardExplicit = clickedTexts.any { txt ->
+                FOCUSLOCK_GUARD_EXPLICIT_MARKERS.any { marker -> txt.contains(marker) }
+            }
+            val clickedFocusLock = clickedGuardExplicit || clickedTexts.any { txt ->
+                FOCUSLOCK_IDENTITY_MARKERS.any { marker -> txt.contains(marker) }
+            }
+            val clickedDisableVerb = clickedTexts.any { txt ->
+                txt == "turn off" || txt == "stop" || txt.contains("turn off ") ||
+                    FOCUSLOCK_DISABLE_DIALOG_MARKERS.any { m -> txt.contains(m) }
+            }
+
+            if (clickedGuardExplicit) {
+                return MatchDecision(
+                    surfaceKey = "watchdog_click_guard:$eventPkg",
+                    isOverlayGuard = false,
+                    reason = "click_focuslock_guard"
+                )
+            }
+
+            if (clickedFocusLock || clickedDisableVerb) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val freshClassLower = if (
+                    lastSettingsPackage == eventPkg &&
+                    lastSettingsClassUpdatedElapsedMs > 0L &&
+                    (nowElapsed - lastSettingsClassUpdatedElapsedMs) <= CLASS_FRESHNESS_MS
+                ) {
+                    lastSettingsActivityClass
+                } else {
+                    ""
+                }
+                val inKnownA11yContext = eventPkg == "com.samsung.accessibility" ||
+                    ACCESSIBILITY_CLASS_SUBSTRINGS.any { freshClassLower.contains(it) } ||
+                    freshClassLower.contains("accessibility")
+                if (inKnownA11yContext) {
+                    return MatchDecision(
+                        surfaceKey = "watchdog_click_a11y:$eventPkg",
+                        isOverlayGuard = false,
+                        reason = if (clickedFocusLock) "click_focuslock_in_a11y" else "click_disable_in_a11y"
+                    )
+                }
+
+                // Guard against false positives when opening Settings -> Apps -> FocusLock (App Info)
+                val confirmedA11ySurface = scanCandidateWindowsMatch(selfPkg) { winPkg, clsLower, scan ->
+                    if (APP_INFO_CLASS_SUBSTRINGS.any { clsLower.contains(it) }) return@scanCandidateWindowsMatch false
+                    val texts = scan.textsLower
+                    val isGeneralAppInfo = texts.any { it == "force stop" || it.contains("إيقاف إجباري") } &&
+                        texts.any { t -> APP_INFO_SECONDARY_MARKERS.any { t.contains(it) } }
+                    if (isGeneralAppInfo) return@scanCandidateWindowsMatch false
+
+                    val isA11ySurface = texts.any { t ->
+                        INSTALLED_APPS_LIST_MARKERS.any { t.contains(it) } ||
+                            ACCESSIBILITY_MARKERS.any { t.contains(it) } ||
+                            FOCUSLOCK_DISABLE_DIALOG_MARKERS.any { t.contains(it) }
+                    } || winPkg == "com.samsung.accessibility"
+                    isA11ySurface && (clickedFocusLock || scan.hasAnyFocusLockIdentity)
+                }
+                if (confirmedA11ySurface) {
+                    return MatchDecision(
+                        surfaceKey = "watchdog_click_a11y:$eventPkg",
+                        isOverlayGuard = false,
+                        reason = "click_focuslock_a11y_surface"
+                    )
+                }
+            }
+        }
+
+        if (watchArmed && eventPkg == DEVICE_CARE_PACKAGE) {
+            val clickedFocusLock = clickedTexts.any { txt ->
+                FOCUSLOCK_IDENTITY_MARKERS.any { marker -> txt.contains(marker) }
+            }
+            if (clickedFocusLock) {
+                val confirmedSleepSurface = scanCandidateWindowsMatch(selfPkg) { _, _, scan ->
+                    scan.textsLower.any { t ->
+                        DEVICE_CARE_SLEEP_MARKERS.any { t.contains(it) }
+                    }
+                }
+                if (confirmedSleepSurface) {
+                    return MatchDecision(
+                        surfaceKey = "watchdog_click_device_care:$eventPkg",
+                        isOverlayGuard = false,
+                        reason = "click_device_care_focuslock"
+                    )
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun scanCandidateWindowsMatch(
+        selfPkg: String,
+        predicate: (windowPkg: String, activityClassLower: String, scan: WindowScanResult) -> Boolean
+    ): Boolean {
+        val candidateWindows = collectCandidateRoots(selfPkg)
+        if (candidateWindows.isEmpty()) return false
+        val nowElapsed = SystemClock.elapsedRealtime()
+        try {
+            for ((winPkg, root) in candidateWindows) {
+                val clsLower = if (
+                    lastSettingsPackage == winPkg &&
+                    lastSettingsClassUpdatedElapsedMs > 0L &&
+                    (nowElapsed - lastSettingsClassUpdatedElapsedMs) <= CLASS_FRESHNESS_MS
+                ) {
+                    lastSettingsActivityClass
+                } else {
+                    ""
+                }
+                val scan = scanWindowBounded(root)
+                if (predicate(winPkg, clsLower, scan)) {
+                    return true
+                }
+            }
+            return false
+        } finally {
+            for ((_, root) in candidateWindows) {
+                recycleQuietly(root)
+            }
+        }
+    }
+
+    private fun collectClickedRowTexts(
+        source: AccessibilityNodeInfo,
+        out: MutableSet<String>
+    ) {
+        val beforeSize = out.size
+        val queue = ArrayDeque<NodeFrame>()
+        queue.add(NodeFrame(source, 0))
+        var visited = 0
+        try {
+            while (queue.isNotEmpty() && visited < MAX_CLICK_NODES) {
+                val frame = queue.removeFirst()
+                val node = frame.node
+                visited++
+
+                node.text?.toString()?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let {
+                    out.add(it)
+                }
+                node.contentDescription?.toString()?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let {
+                    out.add(it)
+                }
+
+                if (frame.depth < MAX_CLICK_DEPTH && visited < MAX_CLICK_NODES) {
+                    val childCount = node.childCount
+                    for (i in 0 until childCount) {
+                        if (visited + queue.size >= MAX_CLICK_NODES) break
+                        val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                        queue.addLast(NodeFrame(child, frame.depth + 1))
+                    }
+                }
+                if (node !== source) {
+                    recycleQuietly(node)
+                }
+            }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val rem = queue.removeFirst().node
+                if (rem !== source) {
+                    recycleQuietly(rem)
+                }
+            }
+        }
+
+        // If the tapped node itself had no label (e.g. a switch inside a row container), peek at siblings once
+        if (out.size == beforeSize) {
+            val parent = runCatching { source.parent }.getOrNull() ?: return
+            try {
+                val siblingCount = parent.childCount.coerceAtMost(MAX_CLICK_PARENT_CHILDREN)
+                for (i in 0 until siblingCount) {
+                    val sib = runCatching { parent.getChild(i) }.getOrNull() ?: continue
+                    try {
+                        sib.text?.toString()?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let {
+                            out.add(it)
+                        }
+                        sib.contentDescription?.toString()?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let {
+                            out.add(it)
+                        }
+                    } finally {
+                        if (sib !== source) {
+                            recycleQuietly(sib)
+                        }
+                    }
+                }
+            } finally {
+                recycleQuietly(parent)
+            }
+        }
     }
 
     private fun collectCandidateRoots(selfPkg: String): List<Pair<String, AccessibilityNodeInfo>> {
@@ -607,59 +940,166 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun triggerDebouncedBounce(decision: MatchDecision) {
+    private fun triggerGuardBounce(decision: MatchDecision) {
+        // Attach the opaque touch-eating shield immediately — even during the 120ms action throttle
+        showShieldOverlayImmediate(decision.surfaceKey)
+
         val now = SystemClock.elapsedRealtime()
         val elapsedSinceLast = now - lastBounceElapsedMs
-        if (lastBounceElapsedMs > 0L && elapsedSinceLast < DEBOUNCE_MS) {
+        if (lastBounceElapsedMs > 0L && elapsedSinceLast < BOUNCE_THROTTLE_MS) {
             return
         }
 
-        val escalateHome = lastMatchedSurfaceKey == decision.surfaceKey &&
-            consecutiveMatches >= 1 &&
-            elapsedSinceLast in DEBOUNCE_MS..ESCALATION_WINDOW_MS
-
-        val action = if (escalateHome) {
-            GLOBAL_ACTION_HOME
-        } else {
-            GLOBAL_ACTION_BACK
-        }
-
-        performGlobalAction(action)
+        performGlobalAction(GLOBAL_ACTION_HOME)
         lastSettingsPackage = null
         lastSettingsActivityClass = ""
         lastSettingsClassUpdatedElapsedMs = 0L
         lastBounceElapsedMs = now
-        if (escalateHome) {
-            consecutiveMatches = 0
-            lastMatchedSurfaceKey = null
-        } else {
-            consecutiveMatches = 1
-            lastMatchedSurfaceKey = decision.surfaceKey
-        }
 
-        val logKey = "${decision.surfaceKey}:${if (escalateHome) "HOME" else "BACK"}"
+        val logKey = "${decision.surfaceKey}:HOME_SHIELD"
         if (lastLoggedKey != logKey || (now - lastLogElapsedMs) >= LOG_RATE_LIMIT_MS) {
             lastLoggedKey = logKey
             lastLogElapsedMs = now
-            val actionLabel = if (escalateHome) "HOME" else "BACK"
             if (decision.isOverlayGuard) {
                 val modeLabel = if (overlayBlockEntireScreen) "entire_screen" else "protected_only"
                 Log.i(
                     TAG,
-                    "Overlay guard blocked Appear-on-top Settings (mode=$modeLabel, action=$actionLabel, reason=${decision.reason})"
+                    "Overlay guard blocked Appear-on-top Settings (mode=$modeLabel, action=HOME+SHIELD, reason=${decision.reason})"
                 )
             } else {
                 Log.i(
                     TAG,
-                    "Watchdog self-defense blocked Accessibility Settings (action=$actionLabel, reason=${decision.reason})"
+                    "Watchdog self-defense blocked Accessibility Settings (action=HOME+SHIELD, reason=${decision.reason})"
                 )
             }
         }
     }
 
-    private fun resetBounceState() {
-        consecutiveMatches = 0
-        lastMatchedSurfaceKey = null
+    private fun buildShieldOverlayView(): View {
+        val horizontalPadPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            24f,
+            resources.displayMetrics
+        ).toInt()
+        val label = TextView(this).apply {
+            text = "FOCUSLOCK SHIELD // PROTECTED SETTING"
+            setTextColor(Color.parseColor("#FFB74D"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(horizontalPadPx, horizontalPadPx, horizontalPadPx, horizontalPadPx)
+        }
+        return FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            isClickable = true
+            isFocusable = false
+            setOnTouchListener { _, _ -> true }
+            addView(
+                label,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+            )
+        }
+    }
+
+    private fun showShieldOverlayImmediate(triggerReason: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { showShieldOverlayImmediate(triggerReason) }
+            return
+        }
+        mainHandler.removeCallbacks(nonSettingsDismissRunnable)
+        mainHandler.removeCallbacks(postHomeWindowCheckRunnable)
+        mainHandler.removeCallbacks(hardFailsafeDismissRunnable)
+        nonSettingsDismissScheduled = false
+
+        if (!shieldAttached) {
+            val wm = getSystemService(WindowManager::class.java)
+            if (wm == null) {
+                Log.w(TAG, "SettingsGuard overlay skipped: WindowManager unavailable")
+                return
+            }
+            val view = buildShieldOverlayView()
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                // MUST NOT include FLAG_NOT_TOUCHABLE — eats 100% of rapid double-taps
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.OPAQUE
+            ).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            val added = runCatching {
+                wm.addView(view, params)
+            }.onFailure { err ->
+                Log.w(TAG, "SettingsGuard overlay addView failed ($triggerReason)", err)
+            }.isSuccess
+            if (added) {
+                shieldOverlayView = view
+                shieldAttached = true
+            } else {
+                shieldOverlayView = null
+                shieldAttached = false
+                return
+            }
+        }
+
+        // Unconditional safety backstops: confirm Home at 350ms and hard-dismiss at 1,500ms
+        mainHandler.postDelayed(postHomeWindowCheckRunnable, SHIELD_NON_SETTINGS_DISMISS_MS)
+        mainHandler.postDelayed(hardFailsafeDismissRunnable, SHIELD_HARD_TTL_MS)
+    }
+
+    private fun scheduleShieldDismissAfterNonSettings() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { scheduleShieldDismissAfterNonSettings() }
+            return
+        }
+        if (!shieldAttached || nonSettingsDismissScheduled) return
+        nonSettingsDismissScheduled = true
+        mainHandler.postDelayed(nonSettingsDismissRunnable, SHIELD_NON_SETTINGS_DISMISS_MS)
+    }
+
+    private fun checkActiveWindowForEarlyDismiss() {
+        if (!shieldAttached) return
+        val roots = collectCandidateRoots(packageName)
+        val hasSettingsWindow = roots.isNotEmpty()
+        for ((_, root) in roots) {
+            recycleQuietly(root)
+        }
+        if (!hasSettingsWindow) {
+            dismissShieldOverlayImmediate("home_confirmed_350ms")
+        } else {
+            // Re-check once more soon; hard_ttl_1500ms remains armed as the absolute ceiling
+            mainHandler.postDelayed(postHomeWindowCheckRunnable, 150L)
+        }
+    }
+
+    private fun dismissShieldOverlayImmediate(reason: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { dismissShieldOverlayImmediate(reason) }
+            return
+        }
+        mainHandler.removeCallbacks(hardFailsafeDismissRunnable)
+        mainHandler.removeCallbacks(nonSettingsDismissRunnable)
+        mainHandler.removeCallbacks(postHomeWindowCheckRunnable)
+        nonSettingsDismissScheduled = false
+
+        val view = shieldOverlayView
+        shieldOverlayView = null
+        shieldAttached = false
+        if (view != null) {
+            val wm = getSystemService(WindowManager::class.java)
+            runCatching { wm?.removeViewImmediate(view) }
+                .onFailure { runCatching { wm?.removeView(view) } }
+            Log.d(TAG, "SettingsGuard overlay dismissed (reason=$reason)")
+        }
     }
 
     private fun recycleQuietly(node: AccessibilityNodeInfo) {
@@ -670,18 +1110,18 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        resetBounceState()
+        dismissShieldOverlayImmediate("onInterrupt")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         unregisterPrefsListener()
-        resetBounceState()
+        dismissShieldOverlayImmediate("onUnbind")
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         unregisterPrefsListener()
-        resetBounceState()
+        dismissShieldOverlayImmediate("onDestroy")
         super.onDestroy()
     }
 }

@@ -305,13 +305,58 @@ internal fun buildLockFeatureSpecs(
             section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
             title = "Appear-on-Top Guard (Overlay Only)",
             shortLabel = "OVERLAY GUARD",
-            description = "Surgically blocks changing \"Appear on top\" via Accessibility Watchdog WITHOUT disabling Force Stop, Clear Data, or Uninstall on other apps.",
+            description = "Surgically blocks \"Appear on top\" with zero-timeout click intercept, instant touch-eating black shield overlay, and direct HOME bounce — WITHOUT disabling Force Stop, Clear Data, or Uninstall on other apps.",
             livePreviewText = "Scope: ${if (policyStatus.overlayGuardBlockEntireScreen) "Block Entire Screen" else "Protected Apps Only"} · " +
                 "FocusLock Guard: ${if (policyStatus.settingsGuardAccessibilityEnabled) "ENABLED" else "DISABLED"}",
             statusSummary = "Status: ${if (policyStatus.isOverlayGuardLockArmed) "LOCKED" else "OPEN"}",
             isArmed = policyStatus.isOverlayGuardLockArmed,
             canArm = true,
             canDisarm = true
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_ASSIST_KEYGUARD,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "Android 15 Assist, User-Switch & Lock-Screen Shield",
+            shortLabel = "ASSIST & SHORTCUTS",
+            description = "Blocks Circle to Search / Assist screenshots (DISALLOW_ASSIST_CONTENT, API 35+), user switching (DISALLOW_USER_SWITCH), and lock-screen quick shortcuts (KEYGUARD_DISABLE_SHORTCUTS_ALL, keeps fingerprint/biometrics).",
+            livePreviewText = if (policyStatus.secondaryUserCount > 0) {
+                "Secondary Profile Audit: WARNING — ${policyStatus.secondaryUserCount} secondary user(s) detected!"
+            } else {
+                "Secondary Profile Audit: Secondary users detected: 0"
+            },
+            statusSummary = "Status: ${if (policyStatus.isAssistKeyguardLockArmed) "LOCKED" else "OPEN"} · " +
+                "Assist: ${if (!policyStatus.assistContentSupported) "N/A" else if (policyStatus.assistContentOwnRestricted) "OFF" else "ON"} · " +
+                "UserSwitch: ${if (policyStatus.userSwitchOwnRestricted) "OFF" else "ON"} · " +
+                "Shortcuts: ${if (!policyStatus.keyguardShortcutsSupported) "N/A" else if (policyStatus.keyguardShortcutsDisabled) "OFF" else "ON"}",
+            isArmed = policyStatus.isAssistKeyguardLockArmed,
+            isSupported = policyStatus.assistContentSupported || policyStatus.userSwitchSupported || policyStatus.keyguardShortcutsSupported,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_OEM_ESCAPE,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "One UI 7 Escape-Hatch Shield (Opt-In)",
+            shortLabel = "OEM ESCAPE SHIELD",
+            description = "Hides selected Samsung One UI 7 escape hatches (Samsung Internet, Edge Panels, Bixby, Routines, Dual Messenger, etc.) monotonically while armed. Never touches Settings, SystemUI, WebView, GMS, Device Care, or IME.",
+            livePreviewText = run {
+                val sel = policyStatus.oemEscapeCandidates.filter { it.isSelected }
+                if (sel.isEmpty()) {
+                    "Select at least one installed One UI 7 escape-hatch app below before arming."
+                } else {
+                    "Selected (${sel.size}): ${sel.joinToString(", ") { it.label }}"
+                }
+            },
+            statusSummary = if (policyStatus.isOemEscapeLockArmed) {
+                val hiddenCount = policyStatus.oemEscapeCandidates.count { it.isSelected && it.isActivelyHidden }
+                "Status: LOCKED ($hiddenCount hidden)"
+            } else {
+                val selectedCount = policyStatus.oemEscapeCandidates.count { it.isSelected }
+                "Status: OPEN · $selectedCount selected"
+            },
+            isArmed = policyStatus.isOemEscapeLockArmed,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner
         ),
         LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_APPS_CONTROL,
@@ -351,7 +396,7 @@ internal fun buildLockFeatureSpecs(
             section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
             title = "ADB Debugging Lock",
             shortLabel = "ADB DEBUGGING LOCK",
-            description = "Cuts off USB & Wireless ADB debugging immediately (DISALLOW_DEBUGGING_FEATURES).",
+            description = "Cuts off USB & Wireless ADB debugging immediately (DISALLOW_DEBUGGING_FEATURES + ADB_ENABLED=0).",
             statusSummary = "Status: ${if (policyStatus.isAdbLockArmed) "LOCKED" else "OPEN"} · min 12h enforced",
             isArmed = policyStatus.isAdbLockArmed,
             canArm = isDeviceOwner,
@@ -422,7 +467,7 @@ internal fun buildLockFeatureSpecs(
             section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
             title = "Chrome-Only Browser Lock",
             shortLabel = "CHROME-ONLY LOCK",
-            description = "Pins Google Chrome for http/https and suspends all secondary browsers (auto-sweeps newly installed browsers).",
+            description = "Pins Google Chrome for http/https, blocks clearing Chrome data, and suspends all secondary browsers (auto-sweeps newly installed browsers).",
             livePreviewText = browserPreviewText,
             statusSummary = "Status: ${if (policyStatus.isBrowserLockArmed) "LOCKED" else "OPEN"} · " +
                 "Chrome: ${if (browserDns.chromeInstalledAndReady) "READY" else "UNAVAILABLE"}",
@@ -433,15 +478,28 @@ internal fun buildLockFeatureSpecs(
         LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_CHROME_POLICY,
             section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
-            title = "Managed Chrome Policy Lock",
+            title = "Managed Chrome Policy Lock v2",
             shortLabel = "CHROME POLICY",
-            description = "Enforces Incognito disabled, DoH off, SafeSearch, YouTube Restrict, and URL Blocklist/Allowlist. Verify live enforcement anytime in Chrome by opening chrome://policy.",
+            description = "Enforces 22 Android-verified Chrome policies (Incognito off, DoH off, SafeSites, direct proxy, Sync/Translate/Suggest off, SafeSearch, YouTube Restrict, anti-bypass URLBlocklist) and protects Chrome from Clear Data. Verify in chrome://policy.",
             statusSummary = "Status: ${if (policyStatus.isChromePolicyLockArmed) "LOCKED" else "OPEN"} · " +
                 "SafeSearch: ${if (chromeCfg.forceSafeSearch) "ON" else "OFF"} · " +
                 "YT: ${formatYoutubeRestrictLabel(chromeCfg.youtubeRestrictMode)} · " +
                 "StudyMode: ${if (chromeCfg.allowlistOnlyMode) "ON" else "OFF"} · " +
-                "Rules: ${chromeCfg.urlBlocklist.size} block / ${chromeCfg.urlAllowlist.size} allow",
+                "Custom Rules: ${chromeCfg.urlBlocklist.size} block / ${chromeCfg.urlAllowlist.size} allow",
             isArmed = policyStatus.isChromePolicyLockArmed,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
+            section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
+            title = "Per-App System WebView Shield",
+            shortLabel = "WEBVIEW SHIELD",
+            description = "Pushes com.android.browser:URLBlocklist, URLAllowlist & DoH-off restrictions directly to every installed user app plus Captive Portal, Gmail, Samsung Account & Settings so in-app WebViews cannot bypass Chrome policies.",
+            livePreviewText = "Synced Apps: ${policyStatus.webViewShield.syncedPackageCount} | " +
+                "Active Rules: ${policyStatus.webViewShield.effectiveBlockRuleCount} block / ${policyStatus.webViewShield.effectiveAllowRuleCount} allow",
+            statusSummary = "Status: ${if (policyStatus.isWebViewShieldLockArmed) "LOCKED (${policyStatus.webViewShield.syncedPackageCount} apps)" else "OPEN"}",
+            isArmed = policyStatus.isWebViewShieldLockArmed,
             canArm = isDeviceOwner,
             canDisarm = isDeviceOwner
         ),
@@ -450,7 +508,7 @@ internal fun buildLockFeatureSpecs(
             section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
             title = "Custom Private DNS & VPN Lock",
             shortLabel = "PRIVATE DNS LOCK",
-            description = "Locks Android Private DNS to a verified DoT host and disables Private DNS & VPN changes (DISALLOW_CONFIG_PRIVATE_DNS + DISALLOW_CONFIG_VPN).",
+            description = "Locks Android Private DNS to a verified DoT host and disables Private DNS, VPN & Network Reset changes (DISALLOW_CONFIG_PRIVATE_DNS + DISALLOW_CONFIG_VPN + DISALLOW_NETWORK_RESET).",
             statusSummary = when {
                 !browserDns.dnsLockSupported -> "Status: Requires Android 10+"
                 policyStatus.isDnsLockArmed -> "Status: LOCKED · Live OS DNS: $activeDnsDisplayHost"
@@ -1769,6 +1827,7 @@ internal fun BatchArmCard(
     preferredDurations: Map<String, Long>,
     pendingCooldowns: Map<String, PendingCooldown>,
     hasInstalledSelectedCompanions: Boolean,
+    hasInstalledSelectedOemEscape: Boolean,
     isSettingsGuardEnabled: Boolean,
     expanded: Boolean,
     batchDurationMs: Long,
@@ -1790,6 +1849,7 @@ internal fun BatchArmCard(
         preferredDurations,
         batchDurationMs,
         hasInstalledSelectedCompanions,
+        hasInstalledSelectedOemEscape,
         isSettingsGuardEnabled
     ) {
         specs.filter { spec ->
@@ -1799,6 +1859,7 @@ internal fun BatchArmCard(
                     spec.lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
                 spec.canArm &&
                     (spec.lockKey != CooldownManager.LOCK_KEY_COMPANION_SHIELD || hasInstalledSelectedCompanions) &&
+                    (spec.lockKey != CooldownManager.LOCK_KEY_OEM_ESCAPE || hasInstalledSelectedOemEscape) &&
                     (!requiresAccessibility || isSettingsGuardEnabled)
             } else {
                 val resolvedTargetMs = CooldownManager.resolveLockDurationMs(spec.lockKey, batchDurationMs)
@@ -1965,9 +2026,9 @@ internal fun BatchArmCard(
 
                 Text(
                     text = if (isSettingsGuardEnabled) {
-                        "Select All Safe skips ADB, Install, Sideload, Apps Control, Recents, Default Apps & Private DNS (manual opt-in)."
+                        "Select All Safe skips ADB, Install, Sideload, Apps Control, One UI Escape, Recents, Default Apps & Private DNS (manual opt-in)."
                     } else {
-                        "Select All Safe skips ADB, Install, Sideload, Apps Control, Recents, Default Apps & Private DNS. Watchdog Lock & Appear-on-Top Guard skipped until FocusLock Guard Accessibility is enabled."
+                        "Select All Safe skips ADB, Install, Sideload, Apps Control, One UI Escape, Recents, Default Apps & Private DNS. Watchdog Lock & Appear-on-Top Guard skipped until FocusLock Guard Accessibility is enabled."
                     },
                     color = TextMuted,
                     fontSize = 10.sp,
@@ -1996,6 +2057,10 @@ internal fun BatchArmCard(
                             spec.lockKey == CooldownManager.LOCK_KEY_COMPANION_SHIELD &&
                                 !spec.isArmed &&
                                 !hasInstalledSelectedCompanions
+                        val missingOemEscapeSelection =
+                            spec.lockKey == CooldownManager.LOCK_KEY_OEM_ESCAPE &&
+                                !spec.isArmed &&
+                                !hasInstalledSelectedOemEscape
                         val missingAccessibilityGuard =
                             (spec.lockKey == CooldownManager.LOCK_KEY_WATCHDOG ||
                                 spec.lockKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD) &&
@@ -2107,7 +2172,7 @@ internal fun BatchArmCard(
                                     )
                                 }
 
-                                missingCompanionSelection -> {
+                                missingCompanionSelection || missingOemEscapeSelection -> {
                                     Text(
                                         text = "SELECT APP",
                                         color = TextMuted,
@@ -2247,7 +2312,7 @@ internal fun BatchArmCard(
 }
 
 @Composable
-private fun BatchNoticeBox(
+internal fun BatchNoticeBox(
     text: String,
     accentColor: Color,
     bgColor: Color
@@ -2565,6 +2630,20 @@ internal fun PolicyStatusOverviewCard(
             valueColor = if (policyStatus.isOverlayGuardLockArmed) AccentRed else TextMuted
         )
         OverviewStatusLine(
+            label = "Android 15 Assist & Shortcuts",
+            value = if (policyStatus.isAssistKeyguardLockArmed) "LOCKED" else "OPEN",
+            valueColor = if (policyStatus.isAssistKeyguardLockArmed) AccentRed else TextMuted
+        )
+        OverviewStatusLine(
+            label = "One UI 7 Escape-Hatch Shield",
+            value = if (policyStatus.isOemEscapeLockArmed) {
+                "LOCKED (${policyStatus.oemEscapeCandidates.count { it.isSelected && it.isActivelyHidden }})"
+            } else {
+                "OPEN"
+            },
+            valueColor = if (policyStatus.isOemEscapeLockArmed) AccentRed else TextMuted
+        )
+        OverviewStatusLine(
             label = "Global App Control Lock",
             value = if (policyStatus.isAppsControlLockArmed) "LOCKED" else "OPEN",
             valueColor = if (policyStatus.isAppsControlLockArmed) AccentRed else TextMuted
@@ -2619,9 +2698,18 @@ internal fun PolicyStatusOverviewCard(
             valueColor = if (policyStatus.isBrowserLockArmed) AccentRed else TextMuted
         )
         OverviewStatusLine(
-            label = "Chrome Managed Policy",
+            label = "Chrome Managed Policy v2",
             value = if (policyStatus.isChromePolicyLockArmed) "LOCKED" else "OPEN",
             valueColor = if (policyStatus.isChromePolicyLockArmed) AccentRed else TextMuted
+        )
+        OverviewStatusLine(
+            label = "Per-App WebView Shield",
+            value = if (policyStatus.isWebViewShieldLockArmed) {
+                "LOCKED (${policyStatus.webViewShield.syncedPackageCount} apps)"
+            } else {
+                "OPEN"
+            },
+            valueColor = if (policyStatus.isWebViewShieldLockArmed) AccentRed else TextMuted
         )
         OverviewStatusLine(
             label = "Private DNS & VPN Lock",
@@ -3079,7 +3167,7 @@ internal fun EmergencyRecoveryUnlockDialog(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Releases ADB, Installs, Sideloading, Private DNS/VPN, Recents, Default Apps, Appear-on-Top Guard & App Control Lock.",
+                        text = "Releases ADB, Installs, Sideloading, Private DNS/VPN, WebView Shield, Recents, Default Apps, One UI Escape Shield, Appear-on-Top Guard & App Control Lock.",
                         color = TextSecondary,
                         fontSize = 10.sp
                     )
@@ -3109,7 +3197,7 @@ internal fun EmergencyRecoveryUnlockDialog(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Releases all 20 system, watchdog, overlay, launcher, browser & DNS locks in dependency-safe order (never removes Device Owner or user data).",
+                        text = "Releases all 23 system, watchdog, overlay, assist/shortcuts, One UI escape, launcher, browser, WebView & DNS locks in dependency-safe order (never removes Device Owner or user data).",
                         color = TextSecondary,
                         fontSize = 10.sp
                     )

@@ -74,7 +74,9 @@ data class BrowserDnsStatus(
     val privateDnsOwnRestricted: Boolean = false,
     val privateDnsRestricted: Boolean = false,
     val vpnOwnRestricted: Boolean = false,
-    val vpnRestricted: Boolean = false
+    val vpnRestricted: Boolean = false,
+    val networkResetOwnRestricted: Boolean = false,
+    val networkResetRestricted: Boolean = false
 ) {
     val isBrowserLockArmed: Boolean
         get() = (browserLockPrefEnabled && chromeInstalledAndReady) ||
@@ -85,7 +87,8 @@ data class BrowserDnsStatus(
 
     val isDnsLockArmed: Boolean
         get() = dnsLockSupported &&
-            (privateDnsOwnRestricted || privateDnsRestricted || vpnOwnRestricted || vpnRestricted)
+            (privateDnsOwnRestricted || privateDnsRestricted || vpnOwnRestricted || vpnRestricted ||
+                networkResetOwnRestricted || networkResetRestricted)
 }
 
 @Immutable
@@ -121,6 +124,68 @@ object BrowserDnsPolicyManager {
     private const val CHROME_PREF_YOUTUBE_RESTRICT = "ForceYouTubeRestrict"
     private const val CHROME_PREF_URL_BLOCKLIST = "URLBlocklist"
     private const val CHROME_PREF_URL_ALLOWLIST = "URLAllowlist"
+    private const val CHROME_PREF_SAFE_SITES_FILTER = "SafeSitesFilterBehavior"
+    private const val CHROME_PREF_DSP_ENABLED = "DefaultSearchProviderEnabled"
+    private const val CHROME_PREF_DSP_NAME = "DefaultSearchProviderName"
+    private const val CHROME_PREF_DSP_KEYWORD = "DefaultSearchProviderKeyword"
+    private const val CHROME_PREF_DSP_SEARCH_URL = "DefaultSearchProviderSearchURL"
+    private const val CHROME_PREF_PROXY_SETTINGS = "ProxySettings"
+    private const val CHROME_PREF_TRANSLATE_ENABLED = "TranslateEnabled"
+    private const val CHROME_PREF_TRANSLATOR_API_ALLOWED = "TranslatorAPIAllowed"
+    private const val CHROME_PREF_NTP_SUGGESTIONS = "NTPContentSuggestionsEnabled"
+    private const val CHROME_PREF_SEARCH_SUGGEST = "SearchSuggestEnabled"
+    private const val CHROME_PREF_SAFE_BROWSING_LEVEL = "SafeBrowsingProtectionLevel"
+    private const val CHROME_PREF_HTTPS_ONLY_MODE = "HttpsOnlyMode"
+    private const val CHROME_PREF_DOWNLOAD_RESTRICTIONS = "DownloadRestrictions"
+    private const val CHROME_PREF_DEFAULT_POPUPS = "DefaultPopupsSetting"
+    private const val CHROME_PREF_BUILTIN_DNS_CLIENT = "BuiltInDnsClientEnabled"
+    private const val CHROME_PREF_SYNC_DISABLED = "SyncDisabled"
+
+    private const val CHROME_PROXY_DIRECT_JSON = """{"ProxyMode":"direct"}"""
+
+    internal val NON_HTTP_BLOCKED_SCHEMES: List<String> = listOf(
+        "view-source:*",
+        "file:*",
+        "filesystem:*",
+        "javascript:*"
+    )
+
+    internal val SHARED_ANTI_BYPASS_URL_BLOCKLIST: List<String> = listOf(
+        // Translation & archive proxies
+        "translate.goog",
+        "translate.google.com",
+        "translate.googleusercontent.com",
+        "webcache.googleusercontent.com",
+        "web.archive.org",
+        "archive.org",
+        "archive.today",
+        "archive.ph",
+        "archive.is",
+        "archive.md",
+        // Unfiltered alternative search engines
+        "bing.com",
+        "duckduckgo.com",
+        "yandex.com",
+        "yandex.ru",
+        "search.brave.com",
+        "search.yahoo.com",
+        "startpage.com",
+        "qwant.com",
+        "ecosia.org",
+        "baidu.com",
+        // Non-HTTP schemes
+        "view-source:*",
+        "file:*",
+        "filesystem:*",
+        "javascript:*"
+    )
+
+    internal val CHROME_ONLY_INTERNAL_URL_BLOCKLIST: List<String> = listOf(
+        "chrome://flags",
+        "chrome://inspect",
+        "chrome://net-internals",
+        "chrome://net-export"
+    )
 
     private val DNS_LABEL_REGEX = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
     private val SCHEME_PREFIX_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]*$")
@@ -456,6 +521,11 @@ object BrowserDnsPolicyManager {
         val vpnRestricted = runCatching {
             um?.hasUserRestriction(UserManager.DISALLOW_CONFIG_VPN) == true
         }.getOrDefault(false)
+        val networkResetOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_NETWORK_RESET, false) == true
+        val networkResetRestricted = runCatching {
+            um?.hasUserRestriction(UserManager.DISALLOW_NETWORK_RESET) == true
+        }.getOrDefault(false)
 
         val liveState = readLivePrivateDnsState(appContext, dpm, admin)
         val configuredDnsHost = WatchdogPreferences.getDnsProviderHostnameDirectBoot(appContext)
@@ -478,7 +548,9 @@ object BrowserDnsPolicyManager {
             privateDnsOwnRestricted = privateDnsOwnRestricted,
             privateDnsRestricted = privateDnsRestricted,
             vpnOwnRestricted = vpnOwnRestricted,
-            vpnRestricted = vpnRestricted
+            vpnRestricted = vpnRestricted,
+            networkResetOwnRestricted = networkResetOwnRestricted,
+            networkResetRestricted = networkResetRestricted
         )
     }
 
@@ -724,6 +796,10 @@ object BrowserDnsPolicyManager {
                     existingOwned + newlySuspended
                 )
                 WatchdogPreferences.setBrowserLockEnabledDirectBoot(appContext, true)
+                SystemPolicyManager.reconcileUserControlDisabledPackagesFromCurrentState(appContext)
+                    .onFailure { err ->
+                        Log.w(TAG, "setBrowserLock(true): reconcileUserControlDisabledPackages warning", err)
+                    }
                 Log.i(
                     TAG,
                     "setBrowserLock(true): Chrome pinned ($httpsComponent), newlySuspended=$newlySuspended"
@@ -795,6 +871,10 @@ object BrowserDnsPolicyManager {
             if (failedToRestore.isEmpty() && errors.isEmpty()) {
                 WatchdogPreferences.clearBrowserLockSuspendedPackagesDirectBoot(appContext)
                 WatchdogPreferences.setBrowserLockEnabledDirectBoot(appContext, false)
+                SystemPolicyManager.reconcileUserControlDisabledPackagesFromCurrentState(appContext)
+                    .onFailure { err ->
+                        Log.w(TAG, "setBrowserLock(false): reconcileUserControlDisabledPackages warning", err)
+                    }
                 Log.i(TAG, "setBrowserLock(false): Chrome unpinned, restored=$toRestore")
                 BrowserDnsMutationResult(success = true, isArmed = false)
             } else {
@@ -966,21 +1046,88 @@ object BrowserDnsPolicyManager {
         )
     }
 
+    internal fun encodeJsonStringArray(items: List<String>): String {
+        val capped = if (items.size > MAX_CHROME_URL_RULES) items.take(MAX_CHROME_URL_RULES) else items
+        val arr = JSONArray()
+        for (item in capped) {
+            arr.put(item)
+        }
+        // Keep Chrome URL filter slashes unescaped for readability on chrome://policy
+        return arr.toString().replace("\\/", "/")
+    }
+
+    internal fun decodeJsonStringArray(rawJson: String?): List<String> {
+        if (rawJson.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(rawJson)
+            val out = ArrayList<String>(arr.length().coerceAtMost(MAX_CHROME_URL_RULES))
+            for (i in 0 until arr.length()) {
+                if (out.size >= MAX_CHROME_URL_RULES) break
+                out.add(arr.optString(i, ""))
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun buildEffectiveChromeBlocklist(config: ChromePolicyConfig): List<String> {
+        val normalized = normalizeConfig(config)
+        val merged = LinkedHashSet<String>(MAX_CHROME_URL_RULES.coerceAtMost(256))
+        if (normalized.allowlistOnlyMode) {
+            merged.add("*")
+            for (rule in CHROME_ONLY_INTERNAL_URL_BLOCKLIST) {
+                if (merged.size >= MAX_CHROME_URL_RULES) break
+                merged.add(rule)
+            }
+            for (rule in NON_HTTP_BLOCKED_SCHEMES) {
+                if (merged.size >= MAX_CHROME_URL_RULES) break
+                merged.add(rule)
+            }
+            return merged.toList()
+        }
+        for (rule in SHARED_ANTI_BYPASS_URL_BLOCKLIST) {
+            if (merged.size >= MAX_CHROME_URL_RULES) break
+            merged.add(rule)
+        }
+        for (rule in CHROME_ONLY_INTERNAL_URL_BLOCKLIST) {
+            if (merged.size >= MAX_CHROME_URL_RULES) break
+            merged.add(rule)
+        }
+        for (rule in normalized.urlBlocklist) {
+            if (merged.size >= MAX_CHROME_URL_RULES) break
+            merged.add(rule)
+        }
+        return merged.toList()
+    }
+
     private fun buildChromeRestrictionsBundle(config: ChromePolicyConfig): Bundle {
         val normalized = normalizeConfig(config)
-        val effectiveBlocklist = if (normalized.allowlistOnlyMode) {
-            arrayOf("*")
-        } else {
-            normalized.urlBlocklist.toTypedArray()
-        }
-        val effectiveAllowlist = normalized.urlAllowlist.toTypedArray()
+        val effectiveBlocklist = buildEffectiveChromeBlocklist(normalized)
+        val effectiveAllowlist = normalized.urlAllowlist
         return Bundle().apply {
             putInt(CHROME_PREF_INCOGNITO_MODE, 1)
             putString(CHROME_PREF_DOH_MODE, "off")
             putBoolean(CHROME_PREF_SAFE_SEARCH, normalized.forceSafeSearch)
             putInt(CHROME_PREF_YOUTUBE_RESTRICT, normalized.youtubeRestrictMode)
-            putStringArray(CHROME_PREF_URL_BLOCKLIST, effectiveBlocklist)
-            putStringArray(CHROME_PREF_URL_ALLOWLIST, effectiveAllowlist)
+            putInt(CHROME_PREF_SAFE_SITES_FILTER, 1)
+            putBoolean(CHROME_PREF_DSP_ENABLED, true)
+            putString(CHROME_PREF_DSP_NAME, "Google")
+            putString(CHROME_PREF_DSP_KEYWORD, "google.com")
+            putString(CHROME_PREF_DSP_SEARCH_URL, "{google:baseURL}search?q={searchTerms}")
+            putString(CHROME_PREF_PROXY_SETTINGS, CHROME_PROXY_DIRECT_JSON)
+            putBoolean(CHROME_PREF_TRANSLATE_ENABLED, false)
+            putBoolean(CHROME_PREF_TRANSLATOR_API_ALLOWED, false)
+            putBoolean(CHROME_PREF_NTP_SUGGESTIONS, false)
+            putBoolean(CHROME_PREF_SEARCH_SUGGEST, false)
+            putInt(CHROME_PREF_SAFE_BROWSING_LEVEL, 1)
+            putString(CHROME_PREF_HTTPS_ONLY_MODE, "force_balanced_enabled")
+            putInt(CHROME_PREF_DOWNLOAD_RESTRICTIONS, 1)
+            putInt(CHROME_PREF_DEFAULT_POPUPS, 2)
+            putBoolean(CHROME_PREF_BUILTIN_DNS_CLIENT, false)
+            putBoolean(CHROME_PREF_SYNC_DISABLED, true)
+            putString(CHROME_PREF_URL_BLOCKLIST, encodeJsonStringArray(effectiveBlocklist))
+            if (effectiveAllowlist.isNotEmpty()) {
+                putString(CHROME_PREF_URL_ALLOWLIST, encodeJsonStringArray(effectiveAllowlist))
+            }
         }
     }
 
@@ -997,17 +1144,26 @@ object BrowserDnsPolicyManager {
     ): Boolean {
         val applied = runCatching { dpm.getApplicationRestrictions(admin, CHROME_PACKAGE) }
             .getOrNull() ?: return false
-        val expectedBlocklist = if (expectedConfig.allowlistOnlyMode) {
-            listOf("*")
-        } else {
-            expectedConfig.urlBlocklist
-        }
-        val actualBlocklist = applied.getStringArray(CHROME_PREF_URL_BLOCKLIST)?.toList().orEmpty()
-        val actualAllowlist = applied.getStringArray(CHROME_PREF_URL_ALLOWLIST)?.toList().orEmpty()
+        val expectedBlocklist = buildEffectiveChromeBlocklist(expectedConfig)
+        val actualBlocklist = decodeJsonStringArray(applied.getString(CHROME_PREF_URL_BLOCKLIST))
+        val actualAllowlist = decodeJsonStringArray(applied.getString(CHROME_PREF_URL_ALLOWLIST))
         return applied.getInt(CHROME_PREF_INCOGNITO_MODE, -1) == 1 &&
             applied.getString(CHROME_PREF_DOH_MODE) == "off" &&
             applied.getBoolean(CHROME_PREF_SAFE_SEARCH, false) == expectedConfig.forceSafeSearch &&
             applied.getInt(CHROME_PREF_YOUTUBE_RESTRICT, -1) == expectedConfig.youtubeRestrictMode &&
+            applied.getInt(CHROME_PREF_SAFE_SITES_FILTER, -1) == 1 &&
+            applied.getBoolean(CHROME_PREF_DSP_ENABLED, false) &&
+            applied.getString(CHROME_PREF_PROXY_SETTINGS) == CHROME_PROXY_DIRECT_JSON &&
+            !applied.getBoolean(CHROME_PREF_TRANSLATE_ENABLED, true) &&
+            !applied.getBoolean(CHROME_PREF_TRANSLATOR_API_ALLOWED, true) &&
+            !applied.getBoolean(CHROME_PREF_NTP_SUGGESTIONS, true) &&
+            !applied.getBoolean(CHROME_PREF_SEARCH_SUGGEST, true) &&
+            applied.getInt(CHROME_PREF_SAFE_BROWSING_LEVEL, -1) == 1 &&
+            applied.getString(CHROME_PREF_HTTPS_ONLY_MODE) == "force_balanced_enabled" &&
+            applied.getInt(CHROME_PREF_DOWNLOAD_RESTRICTIONS, -1) == 1 &&
+            applied.getInt(CHROME_PREF_DEFAULT_POPUPS, -1) == 2 &&
+            !applied.getBoolean(CHROME_PREF_BUILTIN_DNS_CLIENT, true) &&
+            applied.getBoolean(CHROME_PREF_SYNC_DISABLED, false) &&
             actualBlocklist == expectedBlocklist &&
             actualAllowlist == expectedConfig.urlAllowlist
     }
@@ -1032,6 +1188,7 @@ object BrowserDnsPolicyManager {
             }
             val coolingDown =
                 CooldownManager.getPendingCooldown(appContext, CooldownManager.LOCK_KEY_CHROME_POLICY) != null
+            val webViewLocked = WebViewPolicySyncManager.isWebViewShieldLockedOrCoolingDown(appContext)
 
             if (liveArmed || coolingDown) {
                 if (current.forceSafeSearch && !proposed.forceSafeSearch) {
@@ -1048,25 +1205,32 @@ object BrowserDnsPolicyManager {
                         errorMessage = "Cannot lower YouTube Restrict mode while Managed Chrome Policy Lock is active."
                     )
                 }
+            }
+            if (liveArmed || coolingDown || webViewLocked) {
+                val guardLabel = if (webViewLocked && !liveArmed && !coolingDown) {
+                    "Per-App System WebView Shield"
+                } else {
+                    "Managed Chrome Policy Lock"
+                }
                 if (current.allowlistOnlyMode && !proposed.allowlistOnlyMode) {
                     return BrowserDnsMutationResult(
                         success = false,
                         isArmed = liveArmed,
-                        errorMessage = "Cannot disable Allowlist-Only Study Mode while Managed Chrome Policy Lock is active."
+                        errorMessage = "Cannot disable Allowlist-Only Study Mode while $guardLabel is active."
                     )
                 }
                 if (!proposed.urlBlocklist.toSet().containsAll(current.urlBlocklist)) {
                     return BrowserDnsMutationResult(
                         success = false,
                         isArmed = liveArmed,
-                        errorMessage = "Cannot remove URLBlocklist entries while Managed Chrome Policy Lock is active."
+                        errorMessage = "Cannot remove URLBlocklist entries while $guardLabel is active."
                     )
                 }
                 if (!current.urlAllowlist.toSet().containsAll(proposed.urlAllowlist)) {
                     return BrowserDnsMutationResult(
                         success = false,
                         isArmed = liveArmed,
-                        errorMessage = "Cannot add new URLAllowlist entries while Managed Chrome Policy Lock is active."
+                        errorMessage = "Cannot add new URLAllowlist entries while $guardLabel is active."
                     )
                 }
             }
@@ -1098,11 +1262,24 @@ object BrowserDnsPolicyManager {
                         )
                     } else {
                         saveChromePolicyConfigLocked(appContext, proposed)
+                        var syncNotice: String? = null
+                        if (WatchdogPreferences.isWebViewShieldLockEnabledDirectBoot(appContext)) {
+                            val syncRes = WebViewPolicySyncManager.syncWebViewPolicies(appContext)
+                            if (syncRes.success) {
+                                syncNotice = "Auto-synced WebView shield to ${syncRes.syncedCount} app(s)."
+                            } else {
+                                Log.w(TAG, "Auto WebView re-sync failed: ${syncRes.errorMessage}")
+                            }
+                        }
                         Log.i(
                             TAG,
-                            "updateChromePolicyConfig: live-pushed (safeSearch=${proposed.forceSafeSearch}, yt=${proposed.youtubeRestrictMode}, allowlistOnly=${proposed.allowlistOnlyMode}, block=${proposed.urlBlocklist.size}, allow=${proposed.urlAllowlist.size})"
+                            "updateChromePolicyConfig: live-pushed v2 (safeSearch=${proposed.forceSafeSearch}, yt=${proposed.youtubeRestrictMode}, allowlistOnly=${proposed.allowlistOnlyMode}, block=${proposed.urlBlocklist.size}, allow=${proposed.urlAllowlist.size})"
                         )
-                        BrowserDnsMutationResult(success = true, isArmed = true)
+                        BrowserDnsMutationResult(
+                            success = true,
+                            isArmed = true,
+                            noticeMessage = syncNotice
+                        )
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "updateChromePolicyConfig live push failed", e)
@@ -1114,10 +1291,18 @@ object BrowserDnsPolicyManager {
                 }
             } else {
                 val saved = saveChromePolicyConfigLocked(appContext, proposed)
+                var syncNotice: String? = null
+                if (saved && WatchdogPreferences.isWebViewShieldLockEnabledDirectBoot(appContext)) {
+                    val syncRes = WebViewPolicySyncManager.syncWebViewPolicies(appContext)
+                    if (syncRes.success) {
+                        syncNotice = "Auto-synced WebView shield to ${syncRes.syncedCount} app(s)."
+                    }
+                }
                 return BrowserDnsMutationResult(
                     success = saved,
                     isArmed = false,
-                    errorMessage = if (saved) null else "Failed to persist Chrome policy configuration"
+                    errorMessage = if (saved) null else "Failed to persist Chrome policy configuration",
+                    noticeMessage = syncNotice
                 )
             }
         }
@@ -1174,9 +1359,13 @@ object BrowserDnsPolicyManager {
                     }
                     saveChromePolicyConfigLocked(appContext, config)
                     WatchdogPreferences.setChromePolicyLockEnabledDirectBoot(appContext, true)
+                    SystemPolicyManager.reconcileUserControlDisabledPackagesFromCurrentState(appContext)
+                        .onFailure { err ->
+                            Log.w(TAG, "setChromePolicyLock(true): reconcileUserControlDisabledPackages warning", err)
+                        }
                     Log.i(
                         TAG,
-                        "setChromePolicyLock(true): applied & verified (safeSearch=${config.forceSafeSearch}, yt=${config.youtubeRestrictMode}, allowlistOnly=${config.allowlistOnlyMode}, block=${config.urlBlocklist.size}, allow=${config.urlAllowlist.size})"
+                        "setChromePolicyLock(true): applied & verified v2 (safeSearch=${config.forceSafeSearch}, yt=${config.youtubeRestrictMode}, allowlistOnly=${config.allowlistOnlyMode}, block=${config.urlBlocklist.size}, allow=${config.urlAllowlist.size})"
                     )
                     BrowserDnsMutationResult(success = true, isArmed = true)
                 } catch (e: Exception) {
@@ -1205,6 +1394,10 @@ object BrowserDnsPolicyManager {
                         )
                     }
                     WatchdogPreferences.setChromePolicyLockEnabledDirectBoot(appContext, false)
+                    SystemPolicyManager.reconcileUserControlDisabledPackagesFromCurrentState(appContext)
+                        .onFailure { err ->
+                            Log.w(TAG, "setChromePolicyLock(false): reconcileUserControlDisabledPackages warning", err)
+                        }
                     Log.i(TAG, "setChromePolicyLock(false): cleared Chrome restrictions (saved rules preserved)")
                     BrowserDnsMutationResult(success = true, isArmed = false)
                 } catch (e: Exception) {
@@ -1339,6 +1532,7 @@ object BrowserDnsPolicyManager {
         val preStatus = getBrowserDnsStatus(appContext)
         val hadPrevDnsRestriction = preStatus.privateDnsOwnRestricted
         val hadPrevVpnRestriction = preStatus.vpnOwnRestricted
+        val hadPrevNetworkResetRestriction = preStatus.networkResetOwnRestricted
 
         // Step 1: Try DPM global Private DNS first; fall back to verified manual Settings Private DNS on probe error
         var usedManualFallback = false
@@ -1376,20 +1570,25 @@ object BrowserDnsPolicyManager {
             }
         }
 
-        // Step 2: Add DISALLOW_CONFIG_PRIVATE_DNS and DISALLOW_CONFIG_VPN; roll back atomically on failure
+        // Step 2: Add DISALLOW_CONFIG_PRIVATE_DNS, DISALLOW_CONFIG_VPN, and DISALLOW_NETWORK_RESET; roll back atomically on failure
         try {
             dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
             dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
+            dpm.addUserRestriction(admin, UserManager.DISALLOW_NETWORK_RESET)
 
             val liveAfter = readLivePrivateDnsState(appContext, dpm, admin)
             val ownRestrictions = dpm.getUserRestrictions(admin)
             val dnsOwnOk = ownRestrictions.getBoolean(UserManager.DISALLOW_CONFIG_PRIVATE_DNS, false)
             val vpnOwnOk = ownRestrictions.getBoolean(UserManager.DISALLOW_CONFIG_VPN, false)
+            val netResetOwnOk = ownRestrictions.getBoolean(UserManager.DISALLOW_NETWORK_RESET, false)
             val dnsEffectiveOk = um.hasUserRestriction(UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
             val vpnEffectiveOk = um.hasUserRestriction(UserManager.DISALLOW_CONFIG_VPN)
+            val netResetEffectiveOk = um.hasUserRestriction(UserManager.DISALLOW_NETWORK_RESET)
             val hostVerified = liveAfter.matchesHost(validHost)
 
-            val allVerified = hostVerified && dnsOwnOk && vpnOwnOk && dnsEffectiveOk && vpnEffectiveOk
+            val allVerified = hostVerified &&
+                dnsOwnOk && vpnOwnOk && netResetOwnOk &&
+                dnsEffectiveOk && vpnEffectiveOk && netResetEffectiveOk
 
             if (!allVerified) {
                 rollbackDnsLockOnFailure(
@@ -1398,11 +1597,12 @@ object BrowserDnsPolicyManager {
                     admin = admin,
                     hadPrevDnsRestriction = hadPrevDnsRestriction,
                     hadPrevVpnRestriction = hadPrevVpnRestriction,
+                    hadPrevNetworkResetRestriction = hadPrevNetworkResetRestriction,
                     resetToOpportunistic = !usedManualFallback
                 )
                 val msg = "Verification mismatch after arming Private DNS " +
-                    "(mode=${liveAfter.effectiveMode}, host=${liveAfter.effectiveLiveHost}, dnsOwn=$dnsOwnOk, vpnOwn=$vpnOwnOk, " +
-                    "dnsEff=$dnsEffectiveOk, vpnEff=$vpnEffectiveOk)"
+                    "(mode=${liveAfter.effectiveMode}, host=${liveAfter.effectiveLiveHost}, dnsOwn=$dnsOwnOk, vpnOwn=$vpnOwnOk, netResetOwn=$netResetOwnOk, " +
+                    "dnsEff=$dnsEffectiveOk, vpnEff=$vpnEffectiveOk, netResetEff=$netResetEffectiveOk)"
                 Log.e(TAG, "armDnsLock($validHost): $msg")
                 return BrowserDnsMutationResult(
                     success = false,
@@ -1414,9 +1614,9 @@ object BrowserDnsPolicyManager {
             WatchdogPreferences.setDnsProviderHostnameDirectBoot(appContext, validHost)
             WatchdogPreferences.setDnsLockEnabledDirectBoot(appContext, true)
             if (usedManualFallback) {
-                Log.i(TAG, "Armed dns_lock via verified manual Private DNS fallback: $validHost")
+                Log.i(TAG, "Armed dns_lock via verified manual Private DNS fallback: $validHost (DISALLOW_NETWORK_RESET=ON)")
             } else {
-                Log.i(TAG, "armDnsLock($validHost): Private DNS + VPN lock active and verified")
+                Log.i(TAG, "armDnsLock($validHost): Private DNS + VPN + Network Reset lock active and verified")
             }
             return BrowserDnsMutationResult(success = true, isArmed = true)
         } catch (e: Exception) {
@@ -1427,6 +1627,7 @@ object BrowserDnsPolicyManager {
                 admin = admin,
                 hadPrevDnsRestriction = hadPrevDnsRestriction,
                 hadPrevVpnRestriction = hadPrevVpnRestriction,
+                hadPrevNetworkResetRestriction = hadPrevNetworkResetRestriction,
                 resetToOpportunistic = !usedManualFallback
             )
             return BrowserDnsMutationResult(
@@ -1443,6 +1644,7 @@ object BrowserDnsPolicyManager {
         admin: ComponentName,
         hadPrevDnsRestriction: Boolean,
         hadPrevVpnRestriction: Boolean,
+        hadPrevNetworkResetRestriction: Boolean,
         resetToOpportunistic: Boolean
     ) {
         if (!hadPrevDnsRestriction && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1451,10 +1653,13 @@ object BrowserDnsPolicyManager {
         if (!hadPrevVpnRestriction) {
             runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN) }
         }
+        if (!hadPrevNetworkResetRestriction) {
+            runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_NETWORK_RESET) }
+        }
         if (resetToOpportunistic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { dpm.setGlobalPrivateDnsModeOpportunistic(admin) }
         }
-        if (!hadPrevDnsRestriction && !hadPrevVpnRestriction) {
+        if (!hadPrevDnsRestriction && !hadPrevVpnRestriction && !hadPrevNetworkResetRestriction) {
             WatchdogPreferences.setDnsLockEnabledDirectBoot(appContext, false)
         }
     }
@@ -1499,6 +1704,13 @@ object BrowserDnsPolicyManager {
             errors.add("DISALLOW_CONFIG_VPN: ${err.localizedMessage ?: err.javaClass.simpleName}")
         }
 
+        runCatching {
+            dpm.clearUserRestriction(admin, UserManager.DISALLOW_NETWORK_RESET)
+        }.onFailure { err ->
+            Log.e(TAG, "disarmDnsLock: clear DISALLOW_NETWORK_RESET failed", err)
+            errors.add("DISALLOW_NETWORK_RESET: ${err.localizedMessage ?: err.javaClass.simpleName}")
+        }
+
         val resetCode = runCatching {
             dpm.setGlobalPrivateDnsModeOpportunistic(admin)
         }.getOrElse { err ->
@@ -1514,7 +1726,7 @@ object BrowserDnsPolicyManager {
         if (restrictionsCleared) {
             WatchdogPreferences.setDnsLockEnabledDirectBoot(appContext, false)
         } else {
-            errors.add("Private DNS or VPN restriction remained active")
+            errors.add("Private DNS, VPN, or Network Reset restriction remained active")
         }
 
         val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")

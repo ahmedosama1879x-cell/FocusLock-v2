@@ -54,7 +54,10 @@ object CooldownManager {
     const val LOCK_KEY_RECENTS = "recents_lock"
     const val LOCK_KEY_BROWSER = "browser_lock"
     const val LOCK_KEY_CHROME_POLICY = "chrome_policy_lock"
+    const val LOCK_KEY_WEBVIEW_SHIELD = "webview_shield_lock"
     const val LOCK_KEY_DNS = "dns_lock"
+    const val LOCK_KEY_ASSIST_KEYGUARD = "assist_keyguard_lock"
+    const val LOCK_KEY_OEM_ESCAPE = "oem_escape_lock"
     const val LOCK_KEY_RECOVERY_KEY = "recovery_key_lock"
 
     const val APP_SUSPEND_KEY_PREFIX = "app_suspend:"
@@ -76,6 +79,8 @@ object CooldownManager {
         LOCK_KEY_COMPANION_SHIELD,
         LOCK_KEY_WATCHDOG,
         LOCK_KEY_OVERLAY_GUARD,
+        LOCK_KEY_ASSIST_KEYGUARD,
+        LOCK_KEY_OEM_ESCAPE,
         LOCK_KEY_BOOT_SHIELD_EXIT,
         LOCK_KEY_PROFILE,
         LOCK_KEY_SAFE_BOOT,
@@ -87,6 +92,7 @@ object CooldownManager {
         LOCK_KEY_RECENTS,
         LOCK_KEY_BROWSER,
         LOCK_KEY_CHROME_POLICY,
+        LOCK_KEY_WEBVIEW_SHIELD,
         LOCK_KEY_DNS
     )
 
@@ -123,7 +129,8 @@ object CooldownManager {
         LOCK_KEY_APPS_CONTROL,
         LOCK_KEY_RECENTS,
         LOCK_KEY_DEFAULT_APPS,
-        LOCK_KEY_DNS
+        LOCK_KEY_DNS,
+        LOCK_KEY_OEM_ESCAPE
     )
 
     val STANDARD_PRESETS: List<CooldownPreset> = listOf(
