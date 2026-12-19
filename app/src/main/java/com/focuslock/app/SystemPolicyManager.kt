@@ -94,6 +94,8 @@ data class SystemPolicyStatus(
     val keyguardShortcutsDisabled: Boolean = false,
     val secondaryUserCount: Int = 0,
     val assistKeyguardPrefEnabled: Boolean = false,
+    val profileBlockPrefEnabled: Boolean = false,
+    val safeBootLockPrefEnabled: Boolean = false,
     val oemEscapePrefEnabled: Boolean = false,
     val oemEscapeHiddenPackages: Set<String> = emptySet(),
     val oemEscapeCandidates: List<OemEscapeCandidate> = emptyList(),
@@ -130,7 +132,12 @@ data class SystemPolicyStatus(
     val isAssistKeyguardLockArmed: Boolean
         get() = (assistContentSupported && assistContentOwnRestricted) ||
             (userSwitchSupported && userSwitchOwnRestricted) ||
-            (keyguardShortcutsSupported && keyguardShortcutsDisabled)
+            (keyguardShortcutsSupported && keyguardShortcutsDisabled) ||
+            (if (profileBlockPrefEnabled || (isApi35OrHigher && privateProfileOwnRestricted)) {
+                assistKeyguardPrefEnabled && addUserOwnRestricted
+            } else {
+                addUserOwnRestricted
+            })
 
     val isOemEscapeLockArmed: Boolean
         get() = oemEscapePrefEnabled && oemEscapeCandidates.any { it.isSelected && it.isActivelyHidden }
@@ -139,11 +146,20 @@ data class SystemPolicyStatus(
         get() = webViewShield.isArmed
 
     val isProfileBlockArmed: Boolean
-        get() = addUserOwnRestricted || addUserRestricted ||
-            (isApi35OrHigher && privateProfileOwnRestricted)
+        get() = if (assistKeyguardPrefEnabled) {
+            (profileBlockPrefEnabled && (addUserOwnRestricted || addUserRestricted)) ||
+                (isApi35OrHigher && privateProfileOwnRestricted)
+        } else {
+            addUserOwnRestricted || addUserRestricted ||
+                (isApi35OrHigher && privateProfileOwnRestricted)
+        }
 
     val isSafeBootLockArmed: Boolean
-        get() = safeBootOwnRestricted || safeBootRestricted
+        get() = if (watchdogLockPrefEnabled) {
+            safeBootLockPrefEnabled && (safeBootOwnRestricted || safeBootRestricted)
+        } else {
+            safeBootOwnRestricted || safeBootRestricted
+        }
 
     val isAdbLockArmed: Boolean
         get() = adbOwnRestricted || adbRestricted
@@ -213,7 +229,7 @@ object SystemPolicyManager {
         OemEscapeSpec("com.sec.android.widgetapp.webmanual", "Samsung User Manual"),
         OemEscapeSpec("com.samsung.android.app.assistantmenu", "Assistant Menu", "Test on 30s"),
         OemEscapeSpec("com.sec.android.app.samsungapps", "Galaxy Store", "Pauses Samsung updates"),
-        OemEscapeSpec("com.google.android.googlequicksearchbox", "Google App / Discover / Lens", "May affect voice typing")
+        OemEscapeSpec("com.google.android.googlequicksearchbox", "Google App / Discover / Lens", "Breaks Gemini app & voice typing")
     )
 
     private val CURATED_OEM_ESCAPE_PACKAGES: Set<String> =
@@ -456,6 +472,8 @@ object SystemPolicyManager {
             0
         }
         val assistKeyguardPrefEnabled = WatchdogPreferences.isAssistKeyguardLockEnabledDirectBoot(appContext)
+        val profileBlockPrefEnabled = WatchdogPreferences.isProfileBlockEnabledDirectBoot(appContext)
+        val safeBootLockPrefEnabled = WatchdogPreferences.isSafeBootLockEnabledDirectBoot(appContext)
 
         val oemEscapePrefEnabled = WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)
         val oemEscapeSelected = WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext)
@@ -526,6 +544,8 @@ object SystemPolicyManager {
             keyguardShortcutsDisabled = keyguardShortcutsDisabled,
             secondaryUserCount = secondaryUserCount,
             assistKeyguardPrefEnabled = assistKeyguardPrefEnabled,
+            profileBlockPrefEnabled = profileBlockPrefEnabled,
+            safeBootLockPrefEnabled = safeBootLockPrefEnabled,
             oemEscapePrefEnabled = oemEscapePrefEnabled,
             oemEscapeHiddenPackages = oemEscapeHidden,
             oemEscapeCandidates = oemEscapeCandidates,
@@ -836,10 +856,13 @@ object SystemPolicyManager {
 
         val admin = AppSuspensionManager.getAdminComponent(appContext)
         val errors = ArrayList<String>()
+        val keepAddUserForAssist =
+            !enabled && WatchdogPreferences.isAssistKeyguardLockEnabledDirectBoot(appContext)
+        val expectedAddUser = enabled || keepAddUserForAssist
 
-        // Apply/clear DISALLOW_ADD_USER independently
+        // Apply/clear DISALLOW_ADD_USER independently (shared with assist_keyguard_lock)
         try {
-            if (enabled) {
+            if (expectedAddUser) {
                 dpm.addUserRestriction(admin, UserManager.DISALLOW_ADD_USER)
             } else {
                 dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_USER)
@@ -868,7 +891,7 @@ object SystemPolicyManager {
         }
 
         val verified = getSystemPolicyStatus(appContext)
-        val addUserMatches = verified.addUserRestricted == enabled
+        val addUserMatches = verified.addUserRestricted == expectedAddUser
         // On Android 15 Device Owner devices, the OS may keep effective DISALLOW_ADD_PRIVATE_PROFILE true
         // even after FocusLock clears its own restriction; check FocusLock's own admin bundle on clear.
         val privateProfileMatches = if (!verified.isApi35OrHigher) {
@@ -881,7 +904,7 @@ object SystemPolicyManager {
 
         if (!addUserMatches) {
             errors.add(
-                "Verification mismatch: expected addUserRestricted=$enabled, actual=${verified.addUserRestricted}"
+                "Verification mismatch: expected addUserRestricted=$expectedAddUser, actual=${verified.addUserRestricted}"
             )
         }
         if (!privateProfileMatches) {
@@ -895,19 +918,21 @@ object SystemPolicyManager {
         if (addUserMatches && privateProfileMatches) {
             WatchdogPreferences.setProfileBlockEnabledDirectBoot(appContext, enabled)
         }
+        val finalStatus = getSystemPolicyStatus(appContext)
 
         val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
         Log.i(
             TAG,
-            "setProfileCreationBlocked(enabled=$enabled): addUserRestricted=${verified.addUserRestricted}, " +
-                "privateProfileOwnRestricted=${verified.privateProfileOwnRestricted}, " +
-                "addPrivateProfileRestricted=${verified.addPrivateProfileRestricted}, " +
-                "isApi35OrHigher=${verified.isApi35OrHigher}, error=${errorSummary ?: "none"}"
+            "setProfileCreationBlocked(enabled=$enabled, keepAddUserForAssist=$keepAddUserForAssist): " +
+                "addUserRestricted=${finalStatus.addUserRestricted}, " +
+                "privateProfileOwnRestricted=${finalStatus.privateProfileOwnRestricted}, " +
+                "addPrivateProfileRestricted=${finalStatus.addPrivateProfileRestricted}, " +
+                "isApi35OrHigher=${finalStatus.isApi35OrHigher}, error=${errorSummary ?: "none"}"
         )
 
         return SystemPolicyResult(
             success = addUserMatches && privateProfileMatches && errors.isEmpty(),
-            status = verified,
+            status = finalStatus,
             errorMessage = errorSummary
         )
     }
@@ -1164,9 +1189,12 @@ object SystemPolicyManager {
 
         val admin = AppSuspensionManager.getAdminComponent(appContext)
         val errors = ArrayList<String>()
+        val keepForWatchdog =
+            !enabled && WatchdogPreferences.isWatchdogLockEnabledDirectBoot(appContext)
+        val expectedRestricted = enabled || keepForWatchdog
 
         try {
-            if (enabled) {
+            if (expectedRestricted) {
                 dpm.addUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
             } else {
                 dpm.clearUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
@@ -1177,27 +1205,29 @@ object SystemPolicyManager {
         }
 
         val verified = getSystemPolicyStatus(appContext)
-        val ownMatches = verified.safeBootOwnRestricted == enabled
-        val effectiveMatches = verified.safeBootRestricted == enabled
+        val ownMatches = verified.safeBootOwnRestricted == expectedRestricted
+        val effectiveMatches = verified.safeBootRestricted == expectedRestricted
         if (ownMatches && effectiveMatches) {
             WatchdogPreferences.setSafeBootLockEnabledDirectBoot(appContext, enabled)
         } else {
             errors.add(
-                "Verification mismatch: expected DISALLOW_SAFE_BOOT=$enabled, " +
+                "Verification mismatch: expected DISALLOW_SAFE_BOOT=$expectedRestricted, " +
                     "own=${verified.safeBootOwnRestricted}, effective=${verified.safeBootRestricted}"
             )
         }
+        val finalStatus = getSystemPolicyStatus(appContext)
 
         val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
         Log.i(
             TAG,
-            "setSafeBootLock(enabled=$enabled): safeBootOwnRestricted=${verified.safeBootOwnRestricted}, " +
-                "safeBootRestricted=${verified.safeBootRestricted}, error=${errorSummary ?: "none"}"
+            "setSafeBootLock(enabled=$enabled, keepForWatchdog=$keepForWatchdog): " +
+                "safeBootOwnRestricted=${finalStatus.safeBootOwnRestricted}, " +
+                "safeBootRestricted=${finalStatus.safeBootRestricted}, error=${errorSummary ?: "none"}"
         )
 
         return SystemPolicyResult(
             success = ownMatches && effectiveMatches && errors.isEmpty(),
-            status = verified,
+            status = finalStatus,
             errorMessage = errorSummary
         )
     }
@@ -2048,9 +2078,18 @@ object SystemPolicyManager {
         val admin = if (isOwner) AppSuspensionManager.getAdminComponent(appContext) else null
 
         val committed = WatchdogPreferences.setWatchdogLockEnabledDirectBoot(appContext, enabled)
+        var safeBootError: String? = null
+        var keepSafeBoot = false
         if (enabled && committed) {
             ensureSettingsGuardSelfHealing(appContext)
             if (isOwner && dpm != null && admin != null) {
+                runCatching {
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
+                    Log.i(TAG, "setWatchdogLock(true): DISALLOW_SAFE_BOOT applied")
+                }.onFailure { err ->
+                    safeBootError = "DISALLOW_SAFE_BOOT: ${err.localizedMessage ?: err.javaClass.simpleName}"
+                    Log.e(TAG, "setWatchdogLock(true): DISALLOW_SAFE_BOOT failed", err)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     runCatching {
                         val granted = dpm.setPermissionGrantState(
@@ -2068,6 +2107,16 @@ object SystemPolicyManager {
             }
         } else if (!enabled && committed) {
             if (isOwner && dpm != null && admin != null) {
+                keepSafeBoot = WatchdogPreferences.isSafeBootLockEnabledDirectBoot(appContext)
+                if (!keepSafeBoot) {
+                    runCatching {
+                        dpm.clearUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
+                        Log.i(TAG, "setWatchdogLock(false): DISALLOW_SAFE_BOOT cleared")
+                    }.onFailure { err ->
+                        safeBootError = "DISALLOW_SAFE_BOOT: ${err.localizedMessage ?: err.javaClass.simpleName}"
+                        Log.e(TAG, "setWatchdogLock(false): DISALLOW_SAFE_BOOT clear failed", err)
+                    }
+                }
                 runCatching {
                     val cleared = dpm.setPermittedAccessibilityServices(admin, null)
                     Log.i(TAG, "setWatchdogLock(false): setPermittedAccessibilityServices(null)=$cleared")
@@ -2077,19 +2126,34 @@ object SystemPolicyManager {
             }
         }
         val verified = getSystemPolicyStatus(appContext)
-        val matches = committed && verified.isWatchdogLockArmed == enabled
-        val errorMsg = if (matches) {
-            null
+        val expectedSafeBoot = enabled || keepSafeBoot
+        val safeBootOk = !isOwner || dpm == null || admin == null ||
+            verified.safeBootOwnRestricted == expectedSafeBoot
+        if (enabled && committed && (!safeBootOk || safeBootError != null)) {
+            WatchdogPreferences.setWatchdogLockEnabledDirectBoot(appContext, false)
+        }
+        val finalStatus = if (enabled && committed && (!safeBootOk || safeBootError != null)) {
+            getSystemPolicyStatus(appContext)
         } else {
-            "Failed to persist Watchdog Time Lock state."
+            verified
+        }
+        val matches = committed && finalStatus.isWatchdogLockArmed == enabled &&
+            safeBootOk && safeBootError == null
+        val errorMsg = when {
+            matches -> null
+            safeBootError != null -> safeBootError
+            !safeBootOk -> "Verification mismatch: expected DISALLOW_SAFE_BOOT=$expectedSafeBoot, actual=${verified.safeBootOwnRestricted}"
+            else -> "Failed to persist Watchdog Time Lock state."
         }
         Log.i(
             TAG,
-            "setWatchdogLock(enabled=$enabled): armed=${verified.isWatchdogLockArmed}, guardEnabled=${verified.settingsGuardAccessibilityEnabled}, error=${errorMsg ?: "none"}"
+            "setWatchdogLock(enabled=$enabled, keepSafeBoot=$keepSafeBoot): armed=${finalStatus.isWatchdogLockArmed}, " +
+                "safeBootOwnRestricted=${finalStatus.safeBootOwnRestricted}, " +
+                "guardEnabled=${finalStatus.settingsGuardAccessibilityEnabled}, error=${errorMsg ?: "none"}"
         )
         return SystemPolicyResult(
             success = matches,
-            status = verified,
+            status = finalStatus,
             errorMessage = errorMsg
         )
     }
@@ -2198,31 +2262,58 @@ object SystemPolicyManager {
             }
         }
 
+        val keepAddUserForProfile = !enabled && (
+            WatchdogPreferences.isProfileBlockEnabledDirectBoot(appContext) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+                    runCatching {
+                        dpm.getUserRestrictions(admin)
+                            ?.getBoolean(UserManager.DISALLOW_ADD_PRIVATE_PROFILE, false) == true
+                    }.getOrDefault(false))
+            )
+        val expectedAddUser = enabled || keepAddUserForProfile
+        runCatching {
+            if (expectedAddUser) {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_ADD_USER)
+            } else {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_USER)
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "setAssistKeyguardLock($enabled): DISALLOW_ADD_USER failed", err)
+            errors.add("DISALLOW_ADD_USER: ${err.localizedMessage ?: err.javaClass.simpleName}")
+        }
+
         val verified = getSystemPolicyStatus(appContext)
         val assistOk = !verified.assistContentSupported || verified.assistContentOwnRestricted == enabled
         val userSwitchOk = !verified.userSwitchSupported || verified.userSwitchOwnRestricted == enabled
         val shortcutsOk = !verified.keyguardShortcutsSupported || verified.keyguardShortcutsDisabled == enabled
-        val allMatched = assistOk && userSwitchOk && shortcutsOk
+        val addUserOk = verified.addUserOwnRestricted == expectedAddUser
+        val allMatched = assistOk && userSwitchOk && shortcutsOk && addUserOk
 
         if (allMatched && errors.isEmpty()) {
             WatchdogPreferences.setAssistKeyguardLockEnabledDirectBoot(appContext, enabled)
         } else if (!allMatched) {
             errors.add(
                 "Verification mismatch (assistOwn=${verified.assistContentOwnRestricted}, " +
-                    "userSwitchOwn=${verified.userSwitchOwnRestricted}, shortcutsDisabled=${verified.keyguardShortcutsDisabled})"
+                    "userSwitchOwn=${verified.userSwitchOwnRestricted}, " +
+                    "addUserOwn=${verified.addUserOwnRestricted}, " +
+                    "shortcutsDisabled=${verified.keyguardShortcutsDisabled})"
             )
         }
+        val finalStatus = getSystemPolicyStatus(appContext)
 
         val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
         Log.i(
             TAG,
-            "setAssistKeyguardLock(enabled=$enabled): assistOwn=${verified.assistContentOwnRestricted}, " +
-                "userSwitchOwn=${verified.userSwitchOwnRestricted}, shortcutsDisabled=${verified.keyguardShortcutsDisabled}, " +
-                "secondaryUsers=${verified.secondaryUserCount}, error=${errorSummary ?: "none"}"
+            "setAssistKeyguardLock(enabled=$enabled, keepAddUserForProfile=$keepAddUserForProfile): " +
+                "assistOwn=${finalStatus.assistContentOwnRestricted}, " +
+                "userSwitchOwn=${finalStatus.userSwitchOwnRestricted}, " +
+                "addUserOwn=${finalStatus.addUserOwnRestricted}, " +
+                "shortcutsDisabled=${finalStatus.keyguardShortcutsDisabled}, " +
+                "secondaryUsers=${finalStatus.secondaryUserCount}, error=${errorSummary ?: "none"}"
         )
         return SystemPolicyResult(
             success = allMatched && errors.isEmpty(),
-            status = verified,
+            status = finalStatus,
             errorMessage = errorSummary
         )
     }

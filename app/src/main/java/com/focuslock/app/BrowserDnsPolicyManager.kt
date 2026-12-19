@@ -184,7 +184,9 @@ object BrowserDnsPolicyManager {
         "chrome://flags",
         "chrome://inspect",
         "chrome://net-internals",
-        "chrome://net-export"
+        "chrome://net-export",
+        "chrome://download-internals",
+        "chrome://chrome-urls"
     )
 
     private val DNS_LABEL_REGEX = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -931,13 +933,43 @@ object BrowserDnsPolicyManager {
             trimmed.substring(hostEnd)
     }
 
+    fun normalizeChromeBlocklistRule(rawToken: String): String? {
+        val normalized = normalizeSingleChromeUrlRule(rawToken) ?: return null
+        val withoutHttp = when {
+            normalized.startsWith("http://") -> normalized.substring("http://".length)
+            normalized.startsWith("https://") -> normalized.substring("https://".length)
+            else -> return normalized
+        }
+        val candidate = if (withoutHttp.endsWith("/") &&
+            withoutHttp.indexOf('/') == withoutHttp.length - 1 &&
+            !withoutHttp.contains('?') &&
+            !withoutHttp.contains('#')
+        ) {
+            withoutHttp.dropLast(1)
+        } else {
+            withoutHttp
+        }
+        if (candidate.isNotEmpty() &&
+            candidate != "*" &&
+            candidate.none { it == '/' || it == '?' || it == '#' }
+        ) {
+            return candidate
+        }
+        return normalized
+    }
+
     fun parseBulkUrlRules(
         rawInput: String,
-        existingRules: List<String> = emptyList()
+        existingRules: List<String> = emptyList(),
+        stripHttpSchemeOnDomains: Boolean = false
     ): BulkRuleParseResult {
         val merged = LinkedHashSet<String>(existingRules.size + 16)
         for (rule in existingRules) {
-            val normalized = normalizeSingleChromeUrlRule(rule)
+            val normalized = if (stripHttpSchemeOnDomains) {
+                normalizeChromeBlocklistRule(rule)
+            } else {
+                normalizeSingleChromeUrlRule(rule)
+            }
             if (normalized != null && merged.size < MAX_CHROME_URL_RULES) {
                 merged.add(normalized)
             }
@@ -951,7 +983,11 @@ object BrowserDnsPolicyManager {
         val rawTokens = rawInput.split('\n', '\r', ',')
         for (token in rawTokens) {
             if (token.isBlank()) continue
-            val normalized = normalizeSingleChromeUrlRule(token)
+            val normalized = if (stripHttpSchemeOnDomains) {
+                normalizeChromeBlocklistRule(token)
+            } else {
+                normalizeSingleChromeUrlRule(token)
+            }
             if (normalized == null) {
                 rejected++
                 continue
@@ -985,8 +1021,14 @@ object BrowserDnsPolicyManager {
         }
         return try {
             val obj = JSONObject(raw)
-            val blocklist = readNormalizedJsonStringArray(obj.optJSONArray(FIELD_URL_BLOCKLIST))
-            val allowlist = readNormalizedJsonStringArray(obj.optJSONArray(FIELD_URL_ALLOWLIST))
+            val blocklist = readNormalizedJsonStringArray(
+                obj.optJSONArray(FIELD_URL_BLOCKLIST),
+                stripHttpSchemeOnDomains = true
+            )
+            val allowlist = readNormalizedJsonStringArray(
+                obj.optJSONArray(FIELD_URL_ALLOWLIST),
+                stripHttpSchemeOnDomains = false
+            )
             ChromePolicyConfig(
                 forceSafeSearch = obj.optBoolean(FIELD_FORCE_SAFE_SEARCH, true),
                 youtubeRestrictMode = obj.optInt(FIELD_YOUTUBE_RESTRICT_MODE, YOUTUBE_RESTRICT_MODERATE)
@@ -1020,12 +1062,20 @@ object BrowserDnsPolicyManager {
         )
     }
 
-    private fun readNormalizedJsonStringArray(arr: JSONArray?): List<String> {
+    private fun readNormalizedJsonStringArray(
+        arr: JSONArray?,
+        stripHttpSchemeOnDomains: Boolean = false
+    ): List<String> {
         if (arr == null || arr.length() == 0) return emptyList()
         val seen = LinkedHashSet<String>(minOf(arr.length(), MAX_CHROME_URL_RULES))
         for (i in 0 until arr.length()) {
             if (seen.size >= MAX_CHROME_URL_RULES) break
-            val normalized = normalizeSingleChromeUrlRule(arr.optString(i, ""))
+            val raw = arr.optString(i, "")
+            val normalized = if (stripHttpSchemeOnDomains) {
+                normalizeChromeBlocklistRule(raw)
+            } else {
+                normalizeSingleChromeUrlRule(raw)
+            }
             if (normalized != null) {
                 seen.add(normalized)
             }
@@ -1034,8 +1084,8 @@ object BrowserDnsPolicyManager {
     }
 
     private fun normalizeConfig(config: ChromePolicyConfig): ChromePolicyConfig {
-        val blocklist = parseBulkUrlRules("", config.urlBlocklist).mergedRules
-        val allowlist = parseBulkUrlRules("", config.urlAllowlist).mergedRules
+        val blocklist = parseBulkUrlRules("", config.urlBlocklist, stripHttpSchemeOnDomains = true).mergedRules
+        val allowlist = parseBulkUrlRules("", config.urlAllowlist, stripHttpSchemeOnDomains = false).mergedRules
         return ChromePolicyConfig(
             forceSafeSearch = config.forceSafeSearch,
             youtubeRestrictMode = config.youtubeRestrictMode
