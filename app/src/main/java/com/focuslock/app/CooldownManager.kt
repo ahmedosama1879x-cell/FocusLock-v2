@@ -1,6 +1,7 @@
 package com.focuslock.app
 
 import android.content.Context
+import com.focuslock.app.domain.CooldownMath
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
@@ -336,7 +337,7 @@ object CooldownManager {
                 resolveLockDurationMs(lockKey, rawArmed),
                 pendingRecord?.durationMs ?: 0L
             )
-            if (effectiveRequested <= existingArmedMs) {
+            if (!CooldownMath.isUpwardRatchet(effectiveRequested, existingArmedMs)) {
                 Log.w(
                     TAG,
                     "Cooldown [$lockKey]: ratchet rejected (${formatDurationShort(effectiveRequested)} <= ${formatDurationShort(existingArmedMs)})"
@@ -707,19 +708,25 @@ object CooldownManager {
         val sameBoot = record.bootCount != WatchdogPreferences.BOOT_COUNT_UNSET &&
             currentBootCount == record.bootCount &&
             record.targetElapsedMs > 0L
-        if (sameBoot) {
-            // Monotonic path: immune to wall-clock / timezone tampering within the same boot.
-            return (record.targetElapsedMs - nowElapsedMs).coerceIn(0L, maxDurationMs)
-        }
-        // Reboot or BOOT_COUNT unavailable: wall-clock fallback, clamped so a backwards clock
-        // can never extend beyond the original duration.
-        val targetWallMs = when {
+        val result = CooldownMath.remainingMs(
+            recordBootCount = record.bootCount,
+            currentBootCount = currentBootCount,
+            bootCountUnset = WatchdogPreferences.BOOT_COUNT_UNSET,
+            targetElapsedMs = record.targetElapsedMs,
+            targetWallMs = record.targetWallMs,
+            startedWallMs = record.startedWallMs,
+            durationMs = record.durationMs,
+            maxDurationMs = maxDurationMs,
+            nowElapsedMs = nowElapsedMs,
+            nowWallMs = nowWallMs
+        )
+        if (sameBoot) return result
+        val wallRemaining = result
+        val rawWallRemaining = when {
             record.targetWallMs > 0L -> record.targetWallMs
             record.startedWallMs > 0L -> record.startedWallMs + record.durationMs
             else -> 0L
-        }
-        val rawWallRemaining = targetWallMs - nowWallMs
-        val wallRemaining = rawWallRemaining.coerceIn(0L, maxDurationMs)
+        } - nowWallMs
         if (loggedRebootFallbacks.add(record.lockKey)) {
             Log.i(
                 TAG,
