@@ -228,8 +228,7 @@ object SystemPolicyManager {
         OemEscapeSpec("com.android.htmlviewer", "HTML Viewer"),
         OemEscapeSpec("com.sec.android.widgetapp.webmanual", "Samsung User Manual"),
         OemEscapeSpec("com.samsung.android.app.assistantmenu", "Assistant Menu", "Test on 30s"),
-        OemEscapeSpec("com.sec.android.app.samsungapps", "Galaxy Store", "Pauses Samsung updates"),
-        OemEscapeSpec("com.google.android.googlequicksearchbox", "Google App / Discover / Lens", "Breaks Gemini app & voice typing")
+        OemEscapeSpec("com.sec.android.app.samsungapps", "Galaxy Store", "Pauses Samsung updates")
     )
 
     private val CURATED_OEM_ESCAPE_PACKAGES: Set<String> =
@@ -241,6 +240,7 @@ object SystemPolicyManager {
         "com.android.settings",
         "com.google.android.gms",
         "com.android.vending",
+        "com.google.android.googlequicksearchbox",
         "com.focuslock.app",
         "com.google.android.webview",
         "com.android.webview",
