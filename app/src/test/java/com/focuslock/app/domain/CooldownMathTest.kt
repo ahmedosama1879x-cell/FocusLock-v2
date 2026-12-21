@@ -56,8 +56,8 @@ class CooldownMathTest {
 
     @Test fun backwardWallClockJumpAfterRebootClampedToDuration() {
         val r = remaining(recBoot = 7, curBoot = 8, targetElapsed = 5_000_000, targetWall = 10_000 + hour,
-            nowElapsed = 100, nowWall = 10_000 - 10 * hour)
-        assertEquals(hour, r)
+            nowElapsed = 100, nowWall = 10_000 - 30 * hour)
+        assertEquals(max, r)
     }
 
     @Test fun unsetBootCountFallsBackToWall() {
