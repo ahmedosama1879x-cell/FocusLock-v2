@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import com.focuslock.app.domain.ResetTimerPreset
+import com.focuslock.app.domain.ResetTimerState
 import com.focuslock.app.domain.ScheduleCodec
 import com.focuslock.app.domain.ScheduleRule
 import org.json.JSONObject
@@ -82,6 +84,7 @@ object WatchdogPreferences {
     private const val DE_KEY_SCHEDULE_RULES_SERIALIZED = "schedule_rules_serialized"
     private const val DE_KEY_SCHEDULE_TARGET_PACKAGES = "schedule_target_packages"
     private const val DE_KEY_SCHEDULE_APPLIED_ACTIVE = "schedule_applied_active"
+    private const val DE_KEY_RESET_TIMER_STATE_JSON = "reset_timer_state_json"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -1514,4 +1517,71 @@ object WatchdogPreferences {
             active,
             "scheduleAppliedActive"
         )
+
+    fun getResetTimerStateDirectBoot(context: Context): ResetTimerState? {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = dePrefs.getString(DE_KEY_RESET_TIMER_STATE_JSON, null)
+            if (raw.isNullOrBlank()) return null
+            return try {
+                val obj = JSONObject(raw)
+                val presetName = obj.optString("preset", "")
+                val preset = ResetTimerPreset.entries.firstOrNull { it.name == presetName }
+                    ?: return null
+                val durationMs = obj.optLong("durationMs", preset.durationMs)
+                if (durationMs <= 0L) return null
+                ResetTimerState(
+                    preset = preset,
+                    durationMs = durationMs,
+                    startedElapsedMs = obj.optLong("startedElapsedMs", 0L),
+                    startedWallMs = obj.optLong("startedWallMs", 0L),
+                    startedBootCount = obj.optInt("startedBootCount", BOOT_COUNT_UNSET),
+                    active = obj.optBoolean("active", false)
+                )
+            } catch (e: Exception) {
+                Log.w(SHIELD_TAG, "Failed to parse resetTimerState from DE storage", e)
+                null
+            }
+        }
+    }
+
+    fun saveResetTimerStateDirectBoot(context: Context, state: ResetTimerState): Boolean {
+        val appContext = context.applicationContext
+        val json = JSONObject().apply {
+            put("preset", state.preset.name)
+            put("durationMs", state.durationMs)
+            put("startedElapsedMs", state.startedElapsedMs)
+            put("startedWallMs", state.startedWallMs)
+            put("startedBootCount", state.startedBootCount)
+            put("active", state.active)
+        }.toString()
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_RESET_TIMER_STATE_JSON, json)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist resetTimerState to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun clearResetTimerStateDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .remove(DE_KEY_RESET_TIMER_STATE_JSON)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to clear resetTimerState from DE storage")
+            }
+            return committed
+        }
+    }
 }

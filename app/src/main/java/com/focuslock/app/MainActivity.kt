@@ -3796,6 +3796,9 @@ private fun WatchdogTab(
             verticalArrangement = Arrangement.spacedBy(6.dp),
             contentPadding = PaddingValues(bottom = 12.dp)
         ) {
+            item(key = "focus_reset_timer") {
+                FocusResetTimerCard(context = LocalContext.current)
+            }
             item(key = "one_ui_persistence_checklist") {
                 OneUiPersistenceChecklistCard(packageName = packageName)
             }
