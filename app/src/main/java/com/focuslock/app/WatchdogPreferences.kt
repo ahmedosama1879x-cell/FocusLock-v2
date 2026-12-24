@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import com.focuslock.app.domain.ScheduleCodec
+import com.focuslock.app.domain.ScheduleRule
 import org.json.JSONObject
 import java.io.IOException
 
@@ -77,6 +79,9 @@ object WatchdogPreferences {
     private const val DE_KEY_RECOVERY_LOCKOUT_BOOT_COUNT = "recovery_lockout_boot_count"
     private const val DE_KEY_RECOVERY_LOCKOUT_TARGET_ELAPSED_MS = "recovery_lockout_target_elapsed_ms"
     private const val DE_KEY_RECOVERY_LOCKOUT_TARGET_WALL_MS = "recovery_lockout_target_wall_ms"
+    private const val DE_KEY_SCHEDULE_RULES_SERIALIZED = "schedule_rules_serialized"
+    private const val DE_KEY_SCHEDULE_TARGET_PACKAGES = "schedule_target_packages"
+    private const val DE_KEY_SCHEDULE_APPLIED_ACTIVE = "schedule_applied_active"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -1460,5 +1465,53 @@ object WatchdogPreferences {
             DE_KEY_OEM_ESCAPE_HIDDEN_PACKAGES,
             emptySet(),
             "oemEscapeHiddenPackages"
+        )
+
+    fun getScheduleRulesDirectBoot(context: Context): List<ScheduleRule> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = dePrefs.getString(DE_KEY_SCHEDULE_RULES_SERIALIZED, "") ?: ""
+            return ScheduleCodec.decode(raw)
+        }
+    }
+
+    fun setScheduleRulesDirectBoot(context: Context, rules: List<ScheduleRule>): Boolean {
+        val appContext = context.applicationContext
+        val encoded = ScheduleCodec.encode(rules)
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_SCHEDULE_RULES_SERIALIZED, encoded)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist scheduleRules to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun getScheduleTargetPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_SCHEDULE_TARGET_PACKAGES)
+
+    fun setScheduleTargetPackagesDirectBoot(context: Context, packages: Set<String>): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_SCHEDULE_TARGET_PACKAGES,
+            packages,
+            "scheduleTargetPackages"
+        )
+
+    fun isScheduleAppliedActiveDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_SCHEDULE_APPLIED_ACTIVE, defaultValue = false)
+
+    fun setScheduleAppliedActiveDirectBoot(context: Context, active: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_SCHEDULE_APPLIED_ACTIVE,
+            active,
+            "scheduleAppliedActive"
         )
 }
