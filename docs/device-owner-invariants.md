@@ -33,7 +33,7 @@ Read this reference before modifying `SystemPolicyManager.kt`, `WebViewPolicySyn
 - **Time & Timezone Tamper Protection:**
   - Combine `dpm.setAutoTimeEnabled(admin, true)` and `dpm.setAutoTimeZoneEnabled(admin, true)` with `UserManager.DISALLOW_CONFIG_DATE_TIME` so cooldown timers cannot be bypassed by clock manipulation.
 - **Profile Creation Bypass (API 35 / One UI 7.0):**
-  - Guard against secondary/private/clone profile escapes using `UserManager.DISALLOW_ADD_PRIVATE_PROFILE` (API 35+), `UserManager.DISALLOW_ADD_CLONE_PROFILE` (API 34+), `UserManager.DISALLOW_ADD_USER`, and `UserManager.DISALLOW_USER_SWITCH`.
+  - Guard against secondary/private profile escapes using `UserManager.DISALLOW_ADD_PRIVATE_PROFILE` (API 35+), `UserManager.DISALLOW_ADD_USER`, and `UserManager.DISALLOW_USER_SWITCH` (`UserManager.DISALLOW_ADD_CLONE_PROFILE` is `@hide` in AOSP, not in the public API 35 SDK, and is automatically enforced by Android for Device Owner).
 - **Private DNS (`dns_lock`):**
   - `setGlobalPrivateDnsModeSpecifiedHost` can fail on port-853 probe; preserve the verified manual Private DNS fallback check (`getGlobalPrivateDnsMode`/`Host` + `Settings.Global`) before locking `DISALLOW_CONFIG_PRIVATE_DNS`, `DISALLOW_CONFIG_VPN`, and `DISALLOW_NETWORK_RESET`.
 - **Teardown Ordering:**
