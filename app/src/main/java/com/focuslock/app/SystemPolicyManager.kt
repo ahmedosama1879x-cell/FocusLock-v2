@@ -46,8 +46,11 @@ data class SystemPolicyStatus(
     val dateTimeOwnRestricted: Boolean = false,
     val addUserRestricted: Boolean = false,
     val addUserOwnRestricted: Boolean = false,
+    val addCloneProfileRestricted: Boolean = false,
+    val cloneProfileOwnRestricted: Boolean = false,
     val addPrivateProfileRestricted: Boolean = false,
     val privateProfileOwnRestricted: Boolean = false,
+    val isApi34OrHigher: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
     val isApi35OrHigher: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM,
     val userControlSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
     val focusLockUserControlDisabled: Boolean = false,
@@ -133,7 +136,10 @@ data class SystemPolicyStatus(
         get() = (assistContentSupported && assistContentOwnRestricted) ||
             (userSwitchSupported && userSwitchOwnRestricted) ||
             (keyguardShortcutsSupported && keyguardShortcutsDisabled) ||
-            (if (profileBlockPrefEnabled || (isApi35OrHigher && privateProfileOwnRestricted)) {
+            (if (profileBlockPrefEnabled ||
+                (isApi34OrHigher && cloneProfileOwnRestricted) ||
+                (isApi35OrHigher && privateProfileOwnRestricted)
+            ) {
                 assistKeyguardPrefEnabled && addUserOwnRestricted
             } else {
                 addUserOwnRestricted
@@ -148,9 +154,11 @@ data class SystemPolicyStatus(
     val isProfileBlockArmed: Boolean
         get() = if (assistKeyguardPrefEnabled) {
             (profileBlockPrefEnabled && (addUserOwnRestricted || addUserRestricted)) ||
+                (isApi34OrHigher && cloneProfileOwnRestricted) ||
                 (isApi35OrHigher && privateProfileOwnRestricted)
         } else {
             addUserOwnRestricted || addUserRestricted ||
+                (isApi34OrHigher && cloneProfileOwnRestricted) ||
                 (isApi35OrHigher && privateProfileOwnRestricted)
         }
 
@@ -293,6 +301,20 @@ object SystemPolicyManager {
 
         val addUserOwnRestricted =
             ownRestrictions?.getBoolean(UserManager.DISALLOW_ADD_USER, false) == true
+
+        val addCloneProfileRestricted = if (isApi34) {
+            runCatching {
+                um?.hasUserRestriction(UserManager.DISALLOW_ADD_CLONE_PROFILE) == true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val cloneProfileOwnRestricted = if (isApi34) {
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_ADD_CLONE_PROFILE, false) == true
+        } else {
+            false
+        }
 
         val addPrivateProfileRestricted = if (isApi35) {
             runCatching {
@@ -496,8 +518,11 @@ object SystemPolicyManager {
             dateTimeOwnRestricted = dateTimeOwnRestricted,
             addUserRestricted = addUserRestricted,
             addUserOwnRestricted = addUserOwnRestricted,
+            addCloneProfileRestricted = addCloneProfileRestricted,
+            cloneProfileOwnRestricted = cloneProfileOwnRestricted,
             addPrivateProfileRestricted = addPrivateProfileRestricted,
             privateProfileOwnRestricted = privateProfileOwnRestricted,
+            isApi34OrHigher = isApi34,
             isApi35OrHigher = isApi35,
             userControlSupported = isApi30,
             focusLockUserControlDisabled = focusLockUserControlDisabled,
@@ -872,6 +897,24 @@ object SystemPolicyManager {
             errors.add("DISALLOW_ADD_USER: ${e.localizedMessage ?: e.javaClass.simpleName}")
         }
 
+        // Apply/clear DISALLOW_ADD_CLONE_PROFILE independently on Android 14 (API 34+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                if (enabled) {
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_ADD_CLONE_PROFILE)
+                } else {
+                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_CLONE_PROFILE)
+                }
+            } catch (e: Exception) {
+                Log.e(
+                    TAG,
+                    "setProfileCreationBlocked($enabled): DISALLOW_ADD_CLONE_PROFILE update failed",
+                    e
+                )
+                errors.add("DISALLOW_ADD_CLONE_PROFILE: ${e.localizedMessage ?: e.javaClass.simpleName}")
+            }
+        }
+
         // Apply/clear DISALLOW_ADD_PRIVATE_PROFILE independently on Android 15 (API 35+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             try {
@@ -892,6 +935,13 @@ object SystemPolicyManager {
 
         val verified = getSystemPolicyStatus(appContext)
         val addUserMatches = verified.addUserRestricted == expectedAddUser
+        val cloneProfileMatches = if (!verified.isApi34OrHigher) {
+            true
+        } else if (enabled) {
+            verified.cloneProfileOwnRestricted && verified.addCloneProfileRestricted
+        } else {
+            !verified.cloneProfileOwnRestricted
+        }
         // On Android 15 Device Owner devices, the OS may keep effective DISALLOW_ADD_PRIVATE_PROFILE true
         // even after FocusLock clears its own restriction; check FocusLock's own admin bundle on clear.
         val privateProfileMatches = if (!verified.isApi35OrHigher) {
@@ -907,6 +957,13 @@ object SystemPolicyManager {
                 "Verification mismatch: expected addUserRestricted=$expectedAddUser, actual=${verified.addUserRestricted}"
             )
         }
+        if (!cloneProfileMatches) {
+            errors.add(
+                "Verification mismatch: expected cloneProfileOwnRestricted=$enabled, " +
+                    "actualOwn=${verified.cloneProfileOwnRestricted}, " +
+                    "actualEffective=${verified.addCloneProfileRestricted}"
+            )
+        }
         if (!privateProfileMatches) {
             errors.add(
                 "Verification mismatch: expected privateProfileOwnRestricted=$enabled, " +
@@ -915,7 +972,7 @@ object SystemPolicyManager {
             )
         }
 
-        if (addUserMatches && privateProfileMatches) {
+        if (addUserMatches && cloneProfileMatches && privateProfileMatches) {
             WatchdogPreferences.setProfileBlockEnabledDirectBoot(appContext, enabled)
         }
         val finalStatus = getSystemPolicyStatus(appContext)
@@ -925,8 +982,11 @@ object SystemPolicyManager {
             TAG,
             "setProfileCreationBlocked(enabled=$enabled, keepAddUserForAssist=$keepAddUserForAssist): " +
                 "addUserRestricted=${finalStatus.addUserRestricted}, " +
+                "cloneProfileOwnRestricted=${finalStatus.cloneProfileOwnRestricted}, " +
+                "addCloneProfileRestricted=${finalStatus.addCloneProfileRestricted}, " +
                 "privateProfileOwnRestricted=${finalStatus.privateProfileOwnRestricted}, " +
                 "addPrivateProfileRestricted=${finalStatus.addPrivateProfileRestricted}, " +
+                "isApi34OrHigher=${finalStatus.isApi34OrHigher}, " +
                 "isApi35OrHigher=${finalStatus.isApi35OrHigher}, error=${errorSummary ?: "none"}"
         )
 
@@ -2264,6 +2324,11 @@ object SystemPolicyManager {
 
         val keepAddUserForProfile = !enabled && (
             WatchdogPreferences.isProfileBlockEnabledDirectBoot(appContext) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    runCatching {
+                        dpm.getUserRestrictions(admin)
+                            ?.getBoolean(UserManager.DISALLOW_ADD_CLONE_PROFILE, false) == true
+                    }.getOrDefault(false)) ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
                     runCatching {
                         dpm.getUserRestrictions(admin)

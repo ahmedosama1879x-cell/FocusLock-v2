@@ -2800,6 +2800,7 @@ internal fun EmergencyRecoveryVaultCard(
         ) {
             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -2807,7 +2808,8 @@ internal fun EmergencyRecoveryVaultCard(
                         text = "Offline Emergency Recovery Vault",
                         color = TextPrimary,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp
+                        fontSize = 14.sp,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     LockSmallTag(
                         text = if (recoveryStatus.isEnabled) "ARMED" else "OPT-IN",
