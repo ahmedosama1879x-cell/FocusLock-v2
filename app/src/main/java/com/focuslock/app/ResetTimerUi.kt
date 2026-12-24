@@ -261,7 +261,7 @@ internal fun FocusResetTimerCard(context: Context) {
                     )
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {
                     Text(
                         text = "HALT CHECK",
                         color = TacticalTokens.TextMuted,
@@ -271,58 +271,65 @@ internal fun FocusResetTimerCard(context: Context) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
                     ) {
-                        HALT_ITEMS.forEach { label ->
-                            val selected = label in haltSelected
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = TacticalTokens.MinTouchTarget)
-                                    .clip(TacticalControlShape)
-                                    .background(
-                                        if (selected) {
-                                            TacticalTokens.AccentReset.copy(alpha = 0.14f)
-                                        } else {
-                                            TacticalTokens.BgElevated
-                                        }
-                                    )
-                                    .border(
-                                        width = TacticalTokens.BorderWidth,
-                                        color = if (selected) {
-                                            TacticalTokens.AccentReset
-                                        } else {
-                                            TacticalTokens.BorderHairline
-                                        },
-                                        shape = TacticalControlShape
-                                    )
-                                    .clickable {
-                                        haltSelectedHolder.value = if (selected) {
-                                            haltSelected - label
-                                        } else {
-                                            haltSelected + label
-                                        }
-                                    }
-                                    .padding(horizontal = 4.dp),
-                                contentAlignment = Alignment.Center
+                        HALT_ITEMS.chunked(2).forEach { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
                             ) {
-                                Text(
-                                    text = label,
-                                    color = if (selected) {
-                                        TacticalTokens.AccentReset
-                                    } else {
-                                        TacticalTokens.TextSecondary
-                                    },
-                                    fontSize = 10.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Center
-                                )
+                                pair.forEach { label ->
+                                    val selected = label in haltSelected
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = TacticalTokens.MinTouchTarget)
+                                            .clip(TacticalControlShape)
+                                            .background(
+                                                if (selected) {
+                                                    TacticalTokens.AccentReset.copy(alpha = 0.14f)
+                                                } else {
+                                                    TacticalTokens.BgElevated
+                                                }
+                                            )
+                                            .border(
+                                                width = TacticalTokens.BorderWidth,
+                                                color = if (selected) {
+                                                    TacticalTokens.AccentReset
+                                                } else {
+                                                    TacticalTokens.BorderHairline
+                                                },
+                                                shape = TacticalControlShape
+                                            )
+                                            .clickable {
+                                                haltSelectedHolder.value = if (selected) {
+                                                    haltSelected - label
+                                                } else {
+                                                    haltSelected + label
+                                                }
+                                            }
+                                            .padding(horizontal = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (selected) {
+                                                TacticalTokens.AccentReset
+                                            } else {
+                                                TacticalTokens.TextSecondary
+                                            },
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

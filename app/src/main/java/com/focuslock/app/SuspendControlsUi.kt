@@ -1,6 +1,8 @@
 package com.focuslock.app
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -43,6 +46,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.focuslock.app.domain.ScheduleMath
 import com.focuslock.app.domain.ScheduleRule
+import com.focuslock.app.ui.components.AnthemInlayStrip
+import com.focuslock.app.ui.components.PixelLockSprite
+import com.focuslock.app.ui.components.PixelShieldSprite
+import com.focuslock.app.ui.components.TacticalCard
+import com.focuslock.app.ui.theme.HudMood
+import com.focuslock.app.ui.theme.TacticalTokens
 import java.time.DayOfWeek
 import java.time.ZonedDateTime
 import java.util.Locale
@@ -50,6 +59,32 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private val SuspendControlShape = RoundedCornerShape(TacticalTokens.CardRadius)
+
+@Composable
+private fun SuspendStatusPill(
+    text: String,
+    textColor: Color,
+    borderColor: Color,
+    bgColor: Color
+) {
+    Text(
+        text = text,
+        color = textColor,
+        fontSize = 9.sp,
+        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.Monospace,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .clip(SuspendControlShape)
+            .background(bgColor)
+            .border(TacticalTokens.BorderWidth, borderColor, SuspendControlShape)
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    )
+}
 
 @Composable
 internal fun SuspendAppsTab(
@@ -177,6 +212,15 @@ internal fun SuspendAppsTab(
             )
         }
 
+        OvernightScheduleCard(
+            apps = apps,
+            isBusy = controlsDisabled,
+            isBrowserLockArmed = isBrowserLockArmed,
+            managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
+            armedDurations = armedDurations,
+            onScheduleReconciled = onScheduleReconciled
+        )
+
         UniversalAppDialerCard(
             expanded = dialerExpandedState.value,
             defaultAppLockDurationMs = defaultAppLockDurationMs,
@@ -227,15 +271,6 @@ internal fun SuspendAppsTab(
             }
         )
 
-        OvernightScheduleCard(
-            apps = apps,
-            isBusy = controlsDisabled,
-            isBrowserLockArmed = isBrowserLockArmed,
-            managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
-            armedDurations = armedDurations,
-            onScheduleReconciled = onScheduleReconciled
-        )
-
         OutlinedTextField(
             value = searchQuery,
             onValueChange = onSearchQueryChange,
@@ -274,7 +309,7 @@ internal fun SuspendAppsTab(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
-                color = if (hiddenPackages.isNotEmpty()) AccentAmber else TextSecondary,
+                color = if (hiddenPackages.isNotEmpty()) TacticalTokens.AccentReset else TacticalTokens.TextSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false)
@@ -285,8 +320,9 @@ internal fun SuspendAppsTab(
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
-                    color = AccentAmber,
-                    maxLines = 1
+                    color = TacticalTokens.AccentShield,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -295,7 +331,11 @@ internal fun SuspendAppsTab(
             OutlinedButton(
                 onClick = onStartCooldownForAllLocked,
                 enabled = isDeviceOwner && !controlsDisabled && eligibleCooldownQueueCount > 0,
-                modifier = Modifier.fillMaxWidth()
+                shape = SuspendControlShape,
+                border = BorderStroke(TacticalTokens.BorderWidth, TacticalTokens.BorderStrong),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = TacticalTokens.MinTouchTarget)
             ) {
                 Text(
                     text = if (eligibleCooldownQueueCount > 0) {
@@ -466,52 +506,67 @@ private fun UniversalAppDialerCard(
         actionable
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(BgSurface),
-        verticalArrangement = Arrangement.spacedBy(0.dp)
+    val dialerMood = if (batchSelectMode || selectedPackages.isNotEmpty()) HudMood.FOCUS else HudMood.READY
+    val dialerAccent = if (dialerMood == HudMood.FOCUS) TacticalTokens.AccentShield else TacticalTokens.TextSecondary
+
+    TacticalCard(
+        mood = dialerMood,
+        containerColor = TacticalTokens.BgSurface,
+        borderColor = TacticalTokens.BorderHairline,
+        contentPadding = PaddingValues(0.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = TacticalTokens.MinTouchTarget)
                 .clickable(onClick = onToggleExpanded)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = TacticalTokens.CardPadding, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            PixelShieldSprite(
+                tint = dialerAccent,
+                modifier = Modifier.size(16.dp)
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = "UNIVERSAL APP DIALER",
-                        color = TextPrimary,
-                        fontSize = 13.sp,
+                        color = TacticalTokens.TextPrimary,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
-                    LockSmallTag(
+                    SuspendStatusPill(
                         text = "DEFAULT: $defaultLabel",
-                        textColor = AccentAmber,
-                        bgColor = BgSurfaceAlt
+                        textColor = TacticalTokens.AccentShield,
+                        borderColor = TacticalTokens.AccentShield.copy(alpha = 0.45f),
+                        bgColor = TacticalTokens.AccentShield.copy(alpha = 0.14f)
                     )
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "Set default app timer or batch lock / ratchet selected apps upward.",
-                    color = TextSecondary,
-                    fontSize = 11.sp
+                    color = TacticalTokens.TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Text(
                 text = if (expanded) "[HIDE]" else "[EXPAND]",
-                color = AccentAmber,
+                color = TacticalTokens.AccentShield,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
             )
         }
 
@@ -519,14 +574,15 @@ private fun UniversalAppDialerCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(start = TacticalTokens.CardPadding, end = TacticalTokens.CardPadding, bottom = TacticalTokens.CardPadding),
+                verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgSurfaceAlt)
+                        .clip(SuspendControlShape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, SuspendControlShape)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -537,16 +593,21 @@ private fun UniversalAppDialerCard(
                     ) {
                         Text(
                             text = "Dialer Duration",
-                            color = TextPrimary,
+                            color = TacticalTokens.TextPrimary,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         Text(
                             text = dialerLabel,
-                            color = AccentAmber,
+                            color = TacticalTokens.AccentShield,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                     CooldownPresetGrid(
@@ -560,7 +621,11 @@ private fun UniversalAppDialerCard(
                 OutlinedButton(
                     onClick = onApplyDefaultTimer,
                     enabled = !isBusy,
-                    modifier = Modifier.fillMaxWidth()
+                    shape = SuspendControlShape,
+                    border = BorderStroke(TacticalTokens.BorderWidth, TacticalTokens.BorderStrong),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = TacticalTokens.MinTouchTarget)
                 ) {
                     Text(
                         text = "Apply as Default Timer ($dialerLabel)",
@@ -597,40 +662,52 @@ private fun UniversalAppDialerCard(
                     OutlinedButton(
                         onClick = onSelectAllSuspended,
                         enabled = !isBusy,
-                        modifier = Modifier.weight(1f),
+                        shape = SuspendControlShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = TacticalTokens.MinTouchTarget),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                     ) {
-                        Text("Select Suspended", fontSize = 10.sp, maxLines = 1)
+                        Text("Select Suspended", fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = onSelectAllFrozen,
                         enabled = !isBusy,
-                        modifier = Modifier.weight(1f),
+                        shape = SuspendControlShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = TacticalTokens.MinTouchTarget),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                     ) {
-                        Text("Select Frozen", fontSize = 10.sp, maxLines = 1)
+                        Text("Select Frozen", fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = onClearSelection,
                         enabled = !isBusy && selectedPackages.isNotEmpty(),
-                        modifier = Modifier.weight(0.6f),
+                        shape = SuspendControlShape,
+                        modifier = Modifier
+                            .weight(0.6f)
+                            .heightIn(min = TacticalTokens.MinTouchTarget),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                     ) {
-                        Text("Clear", fontSize = 10.sp, maxLines = 1)
+                        Text("Clear", fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
                 if (batchSelectMode || selectedPackages.isNotEmpty()) {
                     Text(
                         text = "Selected: ${selectedPackages.size} · Ready to lock or extend upward to $dialerLabel: $batchPlanCount",
-                        color = TextMuted,
+                        color = TacticalTokens.TextMuted,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace
                     )
                     Button(
                         onClick = onBatchLockOrRatchet,
                         enabled = isDeviceOwner && !isBusy && batchPlanCount > 0,
-                        modifier = Modifier.fillMaxWidth(),
+                        shape = SuspendControlShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = TacticalTokens.MinTouchTarget),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
                     ) {
                         Text(
@@ -714,340 +791,397 @@ private fun VaultAppControlRow(
         !(!item.isSuspended && isChromeBlockedByBrowserLock)
 
     val isHighlighted = item.isHidden || item.isSuspended || suspendPending != null || freezePending != null
+    val rowMood: HudMood? = when {
+        isHighlighted -> HudMood.LOCKED
+        isChromeBlockedByBrowserLock -> HudMood.FOCUS
+        else -> null
+    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(if (isHighlighted) Color(0xFF26171C) else BgSurface)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+    TacticalCard(
+        mood = rowMood,
+        containerColor = TacticalTokens.BgSurface,
+        borderColor = TacticalTokens.BorderHairline,
+        contentPadding = PaddingValues(horizontal = TacticalTokens.CardPadding, vertical = 10.dp)
     ) {
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
         ) {
-            if (batchSelectMode) {
-                Checkbox(
-                    checked = isBatchSelected,
-                    onCheckedChange = { onToggleBatchSelect() },
-                    enabled = enabled
-                )
-            }
-
-            Column(
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp)
+                    .fillMaxWidth()
+                    .heightIn(min = TacticalTokens.MinTouchTarget),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                if (batchSelectMode) {
+                    Checkbox(
+                        checked = isBatchSelected,
+                        onCheckedChange = { onToggleBatchSelect() },
+                        enabled = enabled
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isHighlighted) {
+                            PixelLockSprite(
+                                tint = TacticalTokens.AccentLocked,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else if (isChromeBlockedByBrowserLock) {
+                            PixelShieldSprite(
+                                tint = TacticalTokens.AccentShield,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Text(
+                            text = item.label,
+                            color = if (isHighlighted) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (item.isHidden) {
+                            SuspendStatusPill(
+                                text = "FROZEN",
+                                textColor = TacticalTokens.AccentLocked,
+                                borderColor = TacticalTokens.AccentLocked.copy(alpha = 0.45f),
+                                bgColor = TacticalTokens.AccentLocked.copy(alpha = 0.14f)
+                            )
+                        }
+                        if (showSystemBadge) {
+                            SuspendStatusPill(
+                                text = "SYS",
+                                textColor = TacticalTokens.AccentReset,
+                                borderColor = TacticalTokens.AccentReset.copy(alpha = 0.45f),
+                                bgColor = TacticalTokens.AccentReset.copy(alpha = 0.14f)
+                            )
+                        }
+                        if (item.isProtectedFromFreeze && !item.isHidden) {
+                            SuspendStatusPill(
+                                text = "Protected",
+                                textColor = TacticalTokens.TextSecondary,
+                                borderColor = TacticalTokens.BorderHairline,
+                                bgColor = TacticalTokens.BgElevated
+                            )
+                        }
+                    }
+                    Text(
+                        text = item.packageName,
+                        color = TacticalTokens.TextMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = item.label,
-                        color = if (isHighlighted) AccentRed else TextPrimary,
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (item.isHidden) {
-                        LockSmallTag(
-                            text = "FROZEN",
-                            textColor = AccentRed,
-                            bgColor = Color(0xFF3A1A20)
-                        )
-                    }
-                    if (showSystemBadge) {
-                        LockSmallTag(
-                            text = "SYS",
-                            textColor = AccentAmber,
-                            bgColor = Color(0xFF2B2418)
-                        )
-                    }
-                    if (item.isProtectedFromFreeze && !item.isHidden) {
-                        LockSmallTag(
-                            text = "Protected",
-                            textColor = TextSecondary,
-                            bgColor = BgSurfaceAlt
-                        )
-                    }
-                }
-                Text(
-                    text = item.packageName,
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(
-                            when {
-                                item.isHidden && freezePending == null -> Color(0xFF2E7D32)
-                                canTriggerFreeze -> Color(0xFF283044)
-                                else -> BgSurfaceAlt
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(SuspendControlShape)
+                            .background(
+                                when {
+                                    item.isHidden && freezePending == null -> TacticalTokens.AccentReady.copy(alpha = 0.18f)
+                                    canTriggerFreeze -> TacticalTokens.BgElevated
+                                    else -> TacticalTokens.BgElevated
+                                }
+                            )
+                            .border(
+                                width = TacticalTokens.BorderWidth,
+                                color = when {
+                                    item.isHidden && freezePending == null -> TacticalTokens.AccentReady.copy(alpha = 0.5f)
+                                    canTriggerFreeze -> TacticalTokens.BorderStrong
+                                    else -> TacticalTokens.BorderHairline
+                                },
+                                shape = SuspendControlShape
+                            )
+                            .clickable(enabled = canTriggerFreeze) {
+                                onToggleFreeze(!item.isHidden)
                             }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = freezeLabel,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = when {
+                                item.isHidden && canTriggerFreeze -> TacticalTokens.AccentReady
+                                canTriggerFreeze -> TacticalTokens.AccentReset
+                                else -> TacticalTokens.TextMuted
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        .clickable(enabled = canTriggerFreeze) {
-                            onToggleFreeze(!item.isHidden)
-                        }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = freezeLabel,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = when {
-                            item.isHidden && canTriggerFreeze -> TextPrimary
-                            canTriggerFreeze -> AccentAmber
-                            else -> TextMuted
-                        },
-                        maxLines = 1,
-                        softWrap = false
+                    }
+
+                    Switch(
+                        checked = item.isSuspended,
+                        onCheckedChange = onToggleSuspend,
+                        enabled = suspendSwitchEnabled
                     )
                 }
-
-                Switch(
-                    checked = item.isSuspended,
-                    onCheckedChange = onToggleSuspend,
-                    enabled = suspendSwitchEnabled
-                )
             }
-        }
 
-        if (isBrowserLockManaged) {
-            Text(
-                text = if (hasIndependentSuspendSnapshot) {
-                    "Locked by Chrome-Only Browser Lock (+ independent SUSPEND timer: ${CooldownManager.formatDurationShort(effectiveSuspendMs)})"
-                } else {
-                    "Locked by Chrome-Only Browser Lock"
-                },
-                color = AccentAmber,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
-            )
-        } else if (isChromeBlockedByBrowserLock) {
-            Text(
-                text = "Approved browser under Chrome-Only Browser Lock",
-                color = AccentGreen,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-
-        // Compact Timer Dialer Pill Row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val suspendPillText = when {
-                suspendPending != null ->
-                    "Suspend: ${CooldownManager.formatRemainingTime(suspendRemainingMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
-                isSuspendLocked ->
-                    "Locked: ${CooldownManager.formatDurationShort(effectiveSuspendMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
-                isBrowserLockManaged ->
-                    "Add App Timer ${if (expandedDialerTarget == "browser_timer") "▴" else "▾"}"
-                else ->
-                    "Timer: ${CooldownManager.formatDurationShort(preferredSuspendMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
-            }
-            val suspendPillTarget = if (isBrowserLockManaged && !isSuspendLocked) "browser_timer" else "suspend"
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (isSuspendLocked) Color(0xFF332615) else BgSurfaceAlt)
-                    .clickable(enabled = enabled) {
-                        onToggleDialerTarget(suspendPillTarget)
-                    }
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
-            ) {
+            if (isBrowserLockManaged) {
                 Text(
-                    text = suspendPillText,
-                    color = if (isSuspendLocked) AccentAmber else AccentGreen,
+                    text = if (hasIndependentSuspendSnapshot) {
+                        "Locked by Chrome-Only Browser Lock (+ independent SUSPEND timer: ${CooldownManager.formatDurationShort(effectiveSuspendMs)})"
+                    } else {
+                        "Locked by Chrome-Only Browser Lock"
+                    },
+                    color = TacticalTokens.AccentReset,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1
+                    fontFamily = FontFamily.Monospace
+                )
+            } else if (isChromeBlockedByBrowserLock) {
+                Text(
+                    text = "Approved browser under Chrome-Only Browser Lock",
+                    color = TacticalTokens.AccentShield,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
                 )
             }
 
-            if (isFreezeLocked) {
-                val freezePillText = if (freezePending != null) {
-                    "Freeze: ${CooldownManager.formatRemainingTime(freezeRemainingMs)} ${if (expandedDialerTarget == "freeze") "▴" else "▾"}"
-                } else {
-                    "Freeze: ${CooldownManager.formatDurationShort(effectiveFreezeMs)} ${if (expandedDialerTarget == "freeze") "▴" else "▾"}"
+            // Compact Timer Dialer Pill Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val suspendPillText = when {
+                    suspendPending != null ->
+                        "Suspend: ${CooldownManager.formatRemainingTime(suspendRemainingMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
+                    isSuspendLocked ->
+                        "Locked: ${CooldownManager.formatDurationShort(effectiveSuspendMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
+                    isBrowserLockManaged ->
+                        "Add App Timer ${if (expandedDialerTarget == "browser_timer") "▴" else "▾"}"
+                    else ->
+                        "Timer: ${CooldownManager.formatDurationShort(preferredSuspendMs)} ${if (expandedDialerTarget == "suspend") "▴" else "▾"}"
                 }
+                val suspendPillTarget = if (isBrowserLockManaged && !isSuspendLocked) "browser_timer" else "suspend"
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xFF332615))
+                        .clip(SuspendControlShape)
+                        .background(
+                            if (isSuspendLocked) TacticalTokens.AccentReset.copy(alpha = 0.14f) else TacticalTokens.BgElevated
+                        )
+                        .border(
+                            width = TacticalTokens.BorderWidth,
+                            color = if (isSuspendLocked) TacticalTokens.AccentReset.copy(alpha = 0.45f) else TacticalTokens.BorderHairline,
+                            shape = SuspendControlShape
+                        )
                         .clickable(enabled = enabled) {
-                            onToggleDialerTarget("freeze")
+                            onToggleDialerTarget(suspendPillTarget)
                         }
                         .padding(horizontal = 8.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        text = freezePillText,
-                        color = AccentAmber,
+                        text = suspendPillText,
+                        color = if (isSuspendLocked) TacticalTokens.AccentReset else TacticalTokens.AccentShield,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-            }
-        }
 
-        // Expandable inline 3x3 dialer grid (only rendered when tapped!)
-        when (expandedDialerTarget) {
-            "suspend" -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgSurfaceAlt)
-                        .padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (isSuspendLocked) {
-                        Text(
-                            text = "Suspend Timer locked at ${CooldownManager.formatDurationShort(effectiveSuspendMs)} — tap longer slot to extend upward:",
-                            color = AccentAmber,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        CooldownPresetGrid(
-                            presets = CooldownManager.STANDARD_PRESETS,
-                            selectedDurationMs = effectiveSuspendMs,
-                            enabled = enabled,
-                            lockedFloorDurationMs = effectiveSuspendMs,
-                            onSelectDuration = { nextMs -> onRatchetUp(nextMs, false) }
-                        )
+                if (isFreezeLocked) {
+                    val freezePillText = if (freezePending != null) {
+                        "Freeze: ${CooldownManager.formatRemainingTime(freezeRemainingMs)} ${if (expandedDialerTarget == "freeze") "▴" else "▾"}"
                     } else {
-                        Text(
-                            text = "Select Suspend / Freeze timer for ${item.label}:",
-                            color = TextSecondary,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        CooldownPresetGrid(
-                            presets = CooldownManager.STANDARD_PRESETS,
-                            selectedDurationMs = preferredSuspendMs,
-                            enabled = enabled,
-                            onSelectDuration = onSelectUnlockedDuration
-                        )
+                        "Freeze: ${CooldownManager.formatDurationShort(effectiveFreezeMs)} ${if (expandedDialerTarget == "freeze") "▴" else "▾"}"
                     }
-                }
-            }
-
-            "freeze" -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgSurfaceAlt)
-                        .padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Freeze Timer locked at ${CooldownManager.formatDurationShort(effectiveFreezeMs)} — tap longer slot to extend upward:",
-                        color = AccentAmber,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    CooldownPresetGrid(
-                        presets = CooldownManager.STANDARD_PRESETS,
-                        selectedDurationMs = effectiveFreezeMs,
-                        enabled = enabled,
-                        lockedFloorDurationMs = effectiveFreezeMs,
-                        onSelectDuration = { nextMs -> onRatchetUp(nextMs, true) }
-                    )
-                }
-            }
-
-            "browser_timer" -> {
-                val selectedBrowserTimerMsState = remember(item.packageName, defaultAppDurationMs) {
-                    mutableLongStateOf(preferredSuspendMs)
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgSurfaceAlt)
-                        .padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Attach independent SUSPEND timer (persists even after Chrome-Only Browser Lock unlocks):",
-                        color = TextSecondary,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    CooldownPresetGrid(
-                        presets = CooldownManager.STANDARD_PRESETS,
-                        selectedDurationMs = selectedBrowserTimerMsState.longValue,
-                        enabled = enabled,
-                        onSelectDuration = { selectedBrowserTimerMsState.longValue = it }
-                    )
-                    Button(
-                        onClick = {
-                            onLockBrowserWithAppTimer(selectedBrowserTimerMsState.longValue)
-                            onToggleDialerTarget("browser_timer")
-                        },
-                        enabled = enabled,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF283044))
+                    Box(
+                        modifier = Modifier
+                            .clip(SuspendControlShape)
+                            .background(TacticalTokens.AccentReset.copy(alpha = 0.14f))
+                            .border(
+                                width = TacticalTokens.BorderWidth,
+                                color = TacticalTokens.AccentReset.copy(alpha = 0.45f),
+                                shape = SuspendControlShape
+                            )
+                            .clickable(enabled = enabled) {
+                                onToggleDialerTarget("freeze")
+                            }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = "Lock App Timer (${CooldownManager.formatDurationShort(selectedBrowserTimerMsState.longValue)})",
-                            fontSize = 11.sp
+                            text = freezePillText,
+                            color = TacticalTokens.AccentReset,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
-        }
 
-        if (suspendPending != null) {
-            AppInlineCooldownPanel(
-                labelPrefix = "UNSUSPEND",
-                remainingMs = suspendRemainingMs,
-                canConfirm = enabled && !isBrowserLockManaged,
-                canCancel = enabled,
-                blockedReason = if (isBrowserLockManaged) {
-                    "Blocked while Chrome-Only Browser Lock is armed"
-                } else {
-                    null
-                },
-                onConfirm = onConfirmSuspendUnlock,
-                onCancel = onCancelSuspendCooldown
-            )
-        }
+            // Expandable inline 3x3 dialer grid (only rendered when tapped!)
+            when (expandedDialerTarget) {
+                "suspend" -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(SuspendControlShape)
+                            .background(TacticalTokens.BgElevated)
+                            .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, SuspendControlShape)
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isSuspendLocked) {
+                            Text(
+                                text = "Suspend Timer locked at ${CooldownManager.formatDurationShort(effectiveSuspendMs)} — tap longer slot to extend upward:",
+                                color = TacticalTokens.AccentReset,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            CooldownPresetGrid(
+                                presets = CooldownManager.STANDARD_PRESETS,
+                                selectedDurationMs = effectiveSuspendMs,
+                                enabled = enabled,
+                                lockedFloorDurationMs = effectiveSuspendMs,
+                                onSelectDuration = { nextMs -> onRatchetUp(nextMs, false) }
+                            )
+                        } else {
+                            Text(
+                                text = "Select Suspend / Freeze timer for ${item.label}:",
+                                color = TacticalTokens.TextSecondary,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            CooldownPresetGrid(
+                                presets = CooldownManager.STANDARD_PRESETS,
+                                selectedDurationMs = preferredSuspendMs,
+                                enabled = enabled,
+                                onSelectDuration = onSelectUnlockedDuration
+                            )
+                        }
+                    }
+                }
 
-        if (freezePending != null) {
-            AppInlineCooldownPanel(
-                labelPrefix = "UNFREEZE",
-                remainingMs = freezeRemainingMs,
-                canConfirm = enabled,
-                canCancel = enabled,
-                blockedReason = null,
-                onConfirm = onConfirmFreezeUnlock,
-                onCancel = onCancelFreezeCooldown
-            )
+                "freeze" -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(SuspendControlShape)
+                            .background(TacticalTokens.BgElevated)
+                            .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, SuspendControlShape)
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Freeze Timer locked at ${CooldownManager.formatDurationShort(effectiveFreezeMs)} — tap longer slot to extend upward:",
+                            color = TacticalTokens.AccentReset,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        CooldownPresetGrid(
+                            presets = CooldownManager.STANDARD_PRESETS,
+                            selectedDurationMs = effectiveFreezeMs,
+                            enabled = enabled,
+                            lockedFloorDurationMs = effectiveFreezeMs,
+                            onSelectDuration = { nextMs -> onRatchetUp(nextMs, true) }
+                        )
+                    }
+                }
+
+                "browser_timer" -> {
+                    val selectedBrowserTimerMsState = remember(item.packageName, defaultAppDurationMs) {
+                        mutableLongStateOf(preferredSuspendMs)
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(SuspendControlShape)
+                            .background(TacticalTokens.BgElevated)
+                            .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, SuspendControlShape)
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Attach independent SUSPEND timer (persists even after Chrome-Only Browser Lock unlocks):",
+                            color = TacticalTokens.TextSecondary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        CooldownPresetGrid(
+                            presets = CooldownManager.STANDARD_PRESETS,
+                            selectedDurationMs = selectedBrowserTimerMsState.longValue,
+                            enabled = enabled,
+                            onSelectDuration = { selectedBrowserTimerMsState.longValue = it }
+                        )
+                        Button(
+                            onClick = {
+                                onLockBrowserWithAppTimer(selectedBrowserTimerMsState.longValue)
+                                onToggleDialerTarget("browser_timer")
+                            },
+                            enabled = enabled,
+                            shape = SuspendControlShape,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = TacticalTokens.MinTouchTarget),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF283044))
+                        ) {
+                            Text(
+                                text = "Lock App Timer (${CooldownManager.formatDurationShort(selectedBrowserTimerMsState.longValue)})",
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (suspendPending != null) {
+                AppInlineCooldownPanel(
+                    labelPrefix = "UNSUSPEND",
+                    remainingMs = suspendRemainingMs,
+                    canConfirm = enabled && !isBrowserLockManaged,
+                    canCancel = enabled,
+                    blockedReason = if (isBrowserLockManaged) {
+                        "Blocked while Chrome-Only Browser Lock is armed"
+                    } else {
+                        null
+                    },
+                    onConfirm = onConfirmSuspendUnlock,
+                    onCancel = onCancelSuspendCooldown
+                )
+            }
+
+            if (freezePending != null) {
+                AppInlineCooldownPanel(
+                    labelPrefix = "UNFREEZE",
+                    remainingMs = freezeRemainingMs,
+                    canConfirm = enabled,
+                    canCancel = enabled,
+                    blockedReason = null,
+                    onConfirm = onConfirmFreezeUnlock,
+                    onCancel = onCancelFreezeCooldown
+                )
+            }
         }
     }
 }
@@ -1066,8 +1200,13 @@ private fun AppInlineCooldownPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFF191115))
+            .clip(SuspendControlShape)
+            .background(TacticalTokens.BgElevated)
+            .border(
+                width = TacticalTokens.BorderWidth,
+                color = if (isReady) TacticalTokens.AccentReady.copy(alpha = 0.45f) else TacticalTokens.AccentLocked.copy(alpha = 0.45f),
+                shape = SuspendControlShape
+            )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -1077,15 +1216,17 @@ private fun AppInlineCooldownPanel(
             } else {
                 "$labelPrefix COOLDOWN: ${CooldownManager.formatRemainingTime(remainingMs)}"
             },
-            color = if (isReady) AccentGreen else AccentAmber,
+            color = if (isReady) TacticalTokens.AccentReady else TacticalTokens.AccentReset,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
         if (!blockedReason.isNullOrBlank()) {
             Text(
                 text = blockedReason,
-                color = AccentRed,
+                color = TacticalTokens.AccentLocked,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace
             )
@@ -1097,19 +1238,25 @@ private fun AppInlineCooldownPanel(
             Button(
                 onClick = onConfirm,
                 enabled = canConfirm && isReady,
-                modifier = Modifier.weight(1f),
+                shape = SuspendControlShape,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = TacticalTokens.MinTouchTarget),
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
             ) {
-                Text("Confirm Unlock Now", fontSize = 11.sp, maxLines = 1)
+                Text("Confirm Unlock Now", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             OutlinedButton(
                 onClick = onCancel,
                 enabled = canCancel,
-                modifier = Modifier.weight(1f),
+                shape = SuspendControlShape,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = TacticalTokens.MinTouchTarget),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
             ) {
-                Text("Cancel (Keep Locked)", fontSize = 11.sp, maxLines = 1)
+                Text("Cancel (Keep Locked)", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -1220,15 +1367,30 @@ private fun OvernightScheduleCard(
         formatMinuteOfDay(primaryRule.endMinuteOfDay)
     }
 
+    val scheduleMood = when {
+        isActive -> HudMood.LOCKED
+        primaryRule.enabled -> HudMood.FOCUS
+        else -> HudMood.READY
+    }
     val statusTag = when {
-        isActive -> "ACTIVE"
+        isActive -> "LOCKED"
         primaryRule.enabled -> "ARMED"
         else -> "OFF"
     }
-    val statusColor = when {
-        isActive -> AccentRed
-        primaryRule.enabled -> AccentAmber
-        else -> TextMuted
+    val statusTextColor = when {
+        isActive -> TacticalTokens.AccentLocked
+        primaryRule.enabled -> TacticalTokens.AccentShield
+        else -> TacticalTokens.TextSecondary
+    }
+    val statusBorderColor = when {
+        isActive -> TacticalTokens.AccentLocked.copy(alpha = 0.45f)
+        primaryRule.enabled -> TacticalTokens.AccentShield.copy(alpha = 0.45f)
+        else -> TacticalTokens.BorderHairline
+    }
+    val statusBgColor = when {
+        isActive -> TacticalTokens.AccentLocked.copy(alpha = 0.14f)
+        primaryRule.enabled -> TacticalTokens.AccentShield.copy(alpha = 0.14f)
+        else -> TacticalTokens.BgElevated
     }
     val subtitleText = when {
         isActive -> "Unlocks at $unlockTimeText"
@@ -1341,21 +1503,32 @@ private fun OvernightScheduleCard(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(if (isActive) Color(0xFF26171C) else BgSurface),
-        verticalArrangement = Arrangement.spacedBy(0.dp)
+    TacticalCard(
+        mood = scheduleMood,
+        containerColor = TacticalTokens.BgSurface,
+        borderColor = TacticalTokens.BorderHairline,
+        contentPadding = PaddingValues(0.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = TacticalTokens.MinTouchTarget)
                 .clickable { expandedState.value = !expandedState.value }
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = TacticalTokens.CardPadding, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (isActive) {
+                PixelLockSprite(
+                    tint = TacticalTokens.AccentLocked,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else {
+                PixelShieldSprite(
+                    tint = if (primaryRule.enabled) TacticalTokens.AccentShield else TacticalTokens.TextMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1363,23 +1536,24 @@ private fun OvernightScheduleCard(
                 ) {
                     Text(
                         text = "Overnight Focus Schedule",
-                        color = if (isActive) AccentRed else TextPrimary,
+                        color = if (isActive) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    LockSmallTag(
+                    SuspendStatusPill(
                         text = statusTag,
-                        textColor = statusColor,
-                        bgColor = BgSurfaceAlt
+                        textColor = statusTextColor,
+                        borderColor = statusBorderColor,
+                        bgColor = statusBgColor
                     )
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = subtitleText,
-                    color = if (isActive) AccentAmber else TextSecondary,
+                    color = if (isActive) TacticalTokens.AccentReset else TacticalTokens.TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -1387,7 +1561,7 @@ private fun OvernightScheduleCard(
             }
             Text(
                 text = if (expandedState.value) "▲" else "▼",
-                color = AccentAmber,
+                color = if (isActive) TacticalTokens.AccentLocked else TacticalTokens.TextSecondary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
@@ -1395,24 +1569,42 @@ private fun OvernightScheduleCard(
             )
         }
 
+        AnthemInlayStrip(
+            mood = scheduleMood,
+            modifier = Modifier.padding(
+                start = TacticalTokens.CardPadding,
+                end = TacticalTokens.CardPadding,
+                bottom = TacticalTokens.CardPadding
+            )
+        )
+
         if (expandedState.value) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(
+                        start = TacticalTokens.CardPadding,
+                        end = TacticalTokens.CardPadding,
+                        bottom = TacticalTokens.CardPadding
+                    ),
+                verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
             ) {
                 if (isActive) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF331B20))
+                            .clip(SuspendControlShape)
+                            .background(TacticalTokens.AccentLocked.copy(alpha = 0.14f))
+                            .border(
+                                width = TacticalTokens.BorderWidth,
+                                color = TacticalTokens.AccentLocked.copy(alpha = 0.45f),
+                                shape = SuspendControlShape
+                            )
                             .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = "Schedule active — edits locked until $unlockTimeText",
-                            color = AccentRed,
+                            color = TacticalTokens.AccentLocked,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -1422,8 +1614,10 @@ private fun OvernightScheduleCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgSurfaceAlt)
+                        .heightIn(min = TacticalTokens.MinTouchTarget)
+                        .clip(SuspendControlShape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, SuspendControlShape)
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1431,7 +1625,7 @@ private fun OvernightScheduleCard(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Enable Schedule",
-                            color = TextPrimary,
+                            color = TacticalTokens.TextPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -1439,7 +1633,7 @@ private fun OvernightScheduleCard(
                         )
                         Text(
                             text = "${formatMinuteOfDay(primaryRule.startMinuteOfDay)} – ${formatMinuteOfDay(primaryRule.endMinuteOfDay)}",
-                            color = TextSecondary,
+                            color = TacticalTokens.TextSecondary,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             maxLines = 1,
@@ -1465,13 +1659,19 @@ private fun OvernightScheduleCard(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(6.dp))
+                                .heightIn(min = 38.dp)
+                                .clip(SuspendControlShape)
                                 .background(
                                     when {
-                                        selected && editsEnabled -> Color(0xFF283554)
-                                        selected -> Color(0xFF22283A)
-                                        else -> BgSurfaceAlt
+                                        selected && editsEnabled -> TacticalTokens.AccentShield.copy(alpha = 0.14f)
+                                        selected -> TacticalTokens.BgElevated
+                                        else -> TacticalTokens.BgElevated
                                     }
+                                )
+                                .border(
+                                    width = TacticalTokens.BorderWidth,
+                                    color = if (selected) TacticalTokens.AccentShield.copy(alpha = 0.5f) else TacticalTokens.BorderHairline,
+                                    shape = SuspendControlShape
                                 )
                                 .clickable(enabled = editsEnabled) {
                                     persistRuleUpdate {
@@ -1487,15 +1687,16 @@ private fun OvernightScheduleCard(
                             Text(
                                 text = label,
                                 color = when {
-                                    !editsEnabled -> TextMuted
-                                    selected -> AccentAmber
-                                    else -> TextSecondary
+                                    !editsEnabled -> TacticalTokens.TextMuted
+                                    selected -> TacticalTokens.AccentShield
+                                    else -> TacticalTokens.TextSecondary
                                 },
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -1504,8 +1705,9 @@ private fun OvernightScheduleCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgSurfaceAlt)
+                        .clip(SuspendControlShape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, SuspendControlShape)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -1553,13 +1755,19 @@ private fun OvernightScheduleCard(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(6.dp))
+                                .heightIn(min = 38.dp)
+                                .clip(SuspendControlShape)
                                 .background(
                                     when {
-                                        selected && editsEnabled -> Color(0xFF283554)
-                                        selected -> Color(0xFF22283A)
-                                        else -> BgSurfaceAlt
+                                        selected && editsEnabled -> TacticalTokens.AccentShield.copy(alpha = 0.14f)
+                                        selected -> TacticalTokens.BgElevated
+                                        else -> TacticalTokens.BgElevated
                                     }
+                                )
+                                .border(
+                                    width = TacticalTokens.BorderWidth,
+                                    color = if (selected) TacticalTokens.AccentShield.copy(alpha = 0.5f) else TacticalTokens.BorderHairline,
+                                    shape = SuspendControlShape
                                 )
                                 .clickable(enabled = editsEnabled) {
                                     persistRuleUpdate { rule ->
@@ -1572,10 +1780,10 @@ private fun OvernightScheduleCard(
                             Text(
                                 text = shortLabel,
                                 color = when {
-                                    !editsEnabled && selected -> AccentAmber.copy(alpha = 0.6f)
-                                    !editsEnabled -> TextMuted
-                                    selected -> AccentAmber
-                                    else -> TextSecondary
+                                    !editsEnabled && selected -> TacticalTokens.AccentShield.copy(alpha = 0.6f)
+                                    !editsEnabled -> TacticalTokens.TextMuted
+                                    selected -> TacticalTokens.AccentShield
+                                    else -> TacticalTokens.TextSecondary
                                 },
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -1590,8 +1798,9 @@ private fun OvernightScheduleCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgSurfaceAlt)
+                        .clip(SuspendControlShape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, SuspendControlShape)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -1602,7 +1811,7 @@ private fun OvernightScheduleCard(
                     ) {
                         Text(
                             text = "Target apps (${targetPackagesState.value.size})",
-                            color = TextPrimary,
+                            color = TacticalTokens.TextPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -1616,13 +1825,16 @@ private fun OvernightScheduleCard(
                                 }
                             },
                             enabled = addTargetsEnabled && copyableSuspendedPackages.isNotEmpty(),
+                            shape = SuspendControlShape,
+                            modifier = Modifier.heightIn(min = TacticalTokens.MinTouchTarget),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                         ) {
                             Text(
                                 text = "Copy current suspended",
                                 fontSize = 10.sp,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -1630,7 +1842,7 @@ private fun OvernightScheduleCard(
                     if (sortedAppsForSchedule.isEmpty()) {
                         Text(
                             text = "No eligible apps loaded yet.",
-                            color = TextMuted,
+                            color = TacticalTokens.TextMuted,
                             fontSize = 11.sp
                         )
                     } else {
@@ -1647,7 +1859,7 @@ private fun OvernightScheduleCard(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(SuspendControlShape)
                                         .clickable(enabled = canToggleRow) {
                                             if (isSelected) {
                                                 persistTargetPackagesUpdate(
@@ -1670,17 +1882,18 @@ private fun OvernightScheduleCard(
                                     )
                                     Text(
                                         text = app.label,
-                                        color = if (isSelected) TextPrimary else TextSecondary,
+                                        color = if (isSelected) TacticalTokens.TextPrimary else TacticalTokens.TextSecondary,
                                         fontSize = 12.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (isSelected && isActive) {
-                                        LockSmallTag(
+                                        SuspendStatusPill(
                                             text = "LOCKED",
-                                            textColor = AccentRed,
-                                            bgColor = BgSurface
+                                            textColor = TacticalTokens.AccentLocked,
+                                            borderColor = TacticalTokens.AccentLocked.copy(alpha = 0.45f),
+                                            bgColor = TacticalTokens.AccentLocked.copy(alpha = 0.14f)
                                         )
                                     }
                                 }
@@ -1707,16 +1920,19 @@ private fun ScheduleTimeStepperRow(
     ) {
         Text(
             text = label,
-            color = TextSecondary,
+            color = TacticalTokens.TextSecondary,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false)
         )
         Spacer(modifier = Modifier.weight(1f))
         OutlinedButton(
             onClick = { onStep(-30) },
             enabled = enabled,
+            shape = SuspendControlShape,
+            modifier = Modifier.heightIn(min = TacticalTokens.MinTouchTarget),
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
         ) {
             Text(
@@ -1729,7 +1945,7 @@ private fun ScheduleTimeStepperRow(
         }
         Text(
             text = formatMinuteOfDay(minuteOfDay),
-            color = if (enabled) TextPrimary else TextMuted,
+            color = if (enabled) TacticalTokens.TextPrimary else TacticalTokens.TextMuted,
             fontSize = 13.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
@@ -1739,6 +1955,8 @@ private fun ScheduleTimeStepperRow(
         OutlinedButton(
             onClick = { onStep(30) },
             enabled = enabled,
+            shape = SuspendControlShape,
+            modifier = Modifier.heightIn(min = TacticalTokens.MinTouchTarget),
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
         ) {
             Text(
