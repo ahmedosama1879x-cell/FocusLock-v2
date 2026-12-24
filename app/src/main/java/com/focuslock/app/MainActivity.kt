@@ -22,6 +22,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,8 +33,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -75,12 +79,20 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import com.focuslock.app.ui.components.PixelCrownSprite
+import com.focuslock.app.ui.components.PixelLockSprite
+import com.focuslock.app.ui.components.PixelShieldSprite
+import com.focuslock.app.ui.components.ShieldIntegrityBar
+import com.focuslock.app.ui.components.clampShieldSegments
+import com.focuslock.app.ui.theme.HudMood
+import com.focuslock.app.ui.theme.TacticalTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 @Immutable
 data class InstalledAccessibilityItem(
@@ -95,7 +107,7 @@ private class AsyncJobHolder {
     var policyRequestId: Long = 0L
 }
 
-internal val BgCanvas = Color(0xFF0E0F14)
+internal val BgCanvas = TacticalTokens.BgCanvas
 internal val BgSurface = Color(0xFF171923)
 internal val BgSurfaceAlt = Color(0xFF1B1E2B)
 internal val AccentGreen = Color(0xFF66BB6A)
@@ -191,7 +203,12 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    background = TacticalTokens.BgCanvas,
+                    surface = TacticalTokens.BgSurface
+                )
+            ) {
                 FocusLockApp(
                     isLockTaskActive = isLockTaskActive,
                     isLockTaskBootShield = isLockTaskBootShield,
@@ -1820,63 +1837,68 @@ private fun FocusLockApp(
         }
     }
 
+    val coreHealthyCount = listOf(
+        isDeviceOwner,
+        hasSecureSettings,
+        isWatchdogRunning,
+        systemPolicyStatus.settingsGuardAccessibilityEnabled
+    ).count { it }
+    val supportedLockCount = lockSpecs.count { it.isSupported }
+    val armedLockCount = lockSpecs.count { it.isSupported && it.isArmed }
+    val shieldHeaderMood = when {
+        isLockTaskActive -> HudMood.LOCKED
+        hasLoadedPolicyOnce && supportedLockCount > 0 && armedLockCount > 0 -> HudMood.FOCUS
+        coreHealthyCount == 4 -> HudMood.READY
+        else -> HudMood.RESET
+    }
+    val shieldHeaderSegments = if (hasLoadedPolicyOnce && supportedLockCount > 0 && armedLockCount > 0) {
+        clampShieldSegments(
+            ((armedLockCount * 10f) / supportedLockCount.toFloat()).roundToInt().coerceAtLeast(1),
+            10
+        )
+    } else {
+        clampShieldSegments((coreHealthyCount * 10) / 4, 10)
+    }
+    val shieldHeaderBadge = when {
+        isLockTaskActive -> "LOCK TASK"
+        hasLoadedPolicyOnce && supportedLockCount > 0 && armedLockCount > 0 -> "$armedLockCount/$supportedLockCount ARMED"
+        coreHealthyCount == 4 -> "SHIELD READY"
+        else -> "$coreHealthyCount/4 CORE"
+    }
+    val shieldHeaderMode = if (isDeviceOwner) {
+        "DO ACTIVE · API ${Build.VERSION.SDK_INT}"
+    } else {
+        "STANDARD · API ${Build.VERSION.SDK_INT}"
+    }
+
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
             .imePadding(),
-        containerColor = BgCanvas
+        containerColor = TacticalTokens.BgCanvas,
+        bottomBar = {
+            TacticalBottomNavBar(
+                selectedTab = selectedTab,
+                onSelectTab = { tabIndex ->
+                    errorMessage = null
+                    selectedTab = tabIndex
+                }
+            )
+        }
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "FOCUSLOCK // VAULT v1",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = TextPrimary
+            TacticalShieldHeader(
+                modeLabel = shieldHeaderMode,
+                badgeText = shieldHeaderBadge,
+                activeSegments = shieldHeaderSegments,
+                mood = shieldHeaderMood
             )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RowShape)
-                    .background(BgSurface)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                TabButton(
-                    label = "WATCHDOG",
-                    selected = selectedTab == 0,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        errorMessage = null
-                        selectedTab = 0
-                    }
-                )
-                TabButton(
-                    label = "SUSPEND",
-                    selected = selectedTab == 1,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        errorMessage = null
-                        selectedTab = 1
-                    }
-                )
-                TabButton(
-                    label = "LOCKS",
-                    selected = selectedTab == 2,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        errorMessage = null
-                        selectedTab = 2
-                    }
-                )
-            }
 
             errorMessage?.let { msg ->
                 InfoBanner(
@@ -3663,28 +3685,219 @@ private fun FocusLockApp(
 }
 
 @Composable
-private fun TabButton(
+private fun TacticalShieldHeader(
+    modeLabel: String,
+    badgeText: String,
+    activeSegments: Int,
+    mood: HudMood,
+    modifier: Modifier = Modifier
+) {
+    val accent = TacticalTokens.accentFor(mood)
+    val shape = RoundedCornerShape(TacticalTokens.CardRadius)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(TacticalTokens.BgSurface)
+            .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(shape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(TacticalTokens.BorderWidth, TacticalTokens.BorderStrong, shape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    PixelShieldSprite(
+                        tint = accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "FOCUSLOCK // VAULT v1",
+                        color = TacticalTokens.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = modeLabel,
+                        color = TacticalTokens.TextMuted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Text(
+                text = badgeText,
+                color = accent,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .padding(start = 6.dp)
+                    .clip(shape)
+                    .background(accent.copy(alpha = 0.14f))
+                    .border(TacticalTokens.BorderWidth, accent.copy(alpha = 0.45f), shape)
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "SHIELD",
+                color = TacticalTokens.TextMuted,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
+            )
+            ShieldIntegrityBar(
+                activeSegments = activeSegments,
+                totalSegments = 10,
+                mood = mood,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TacticalBottomNavBar(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(TacticalTokens.BgSurface)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(TacticalTokens.BorderWidth)
+                .background(TacticalTokens.BorderHairline)
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TacticalBottomNavItem(
+                label = "WATCHDOG",
+                selected = selectedTab == 0,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectTab(0) },
+                icon = { tint ->
+                    PixelCrownSprite(
+                        tint = tint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            )
+            TacticalBottomNavItem(
+                label = "SUSPEND",
+                selected = selectedTab == 1,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectTab(1) },
+                icon = { tint ->
+                    PixelShieldSprite(
+                        tint = tint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            )
+            TacticalBottomNavItem(
+                label = "LOCKS",
+                selected = selectedTab == 2,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectTab(2) },
+                icon = { tint ->
+                    PixelLockSprite(
+                        tint = tint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TacticalBottomNavItem(
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    icon: @Composable (Color) -> Unit
 ) {
-    Box(
+    val shape = RoundedCornerShape(TacticalTokens.CardRadius)
+    val contentTint = if (selected) TacticalTokens.AccentShield else TacticalTokens.TextMuted
+
+    Column(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) Color(0xFF283044) else Color.Transparent)
+            .heightIn(min = TacticalTokens.MinTouchTarget)
+            .clip(shape)
+            .background(
+                if (selected) TacticalTokens.AccentShield.copy(alpha = 0.12f) else Color.Transparent
+            )
+            .border(
+                width = TacticalTokens.BorderWidth,
+                color = if (selected) {
+                    TacticalTokens.AccentShield.copy(alpha = 0.45f)
+                } else {
+                    Color.Transparent
+                },
+                shape = shape
+            )
             .clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
-        contentAlignment = Alignment.Center
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
+        icon(contentTint)
+        Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = label,
-            color = if (selected) TextPrimary else TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
+            color = contentTint,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             fontFamily = FontFamily.Monospace,
             maxLines = 1,
-            softWrap = false
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -3720,118 +3933,125 @@ private fun WatchdogTab(
         guardedServices.mapNotNull { ComponentName.unflattenFromString(it.trim()) }.toSet()
     }
 
-    Column(
+    LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(bottom = 12.dp)
     ) {
         if (watchdogLocked) {
-            val durationLabel = CooldownManager.formatDurationShort(watchdogArmedDurationMs)
-            val bodyText = if (watchdogPendingCooldown != null) {
-                "Unlock cooldown active: ${CooldownManager.formatRemainingTime(watchdogCooldownRemainingMs)} remaining (complete unlock in LOCKS tab). Adding new guarded services remains allowed."
-            } else {
-                "Stopping Watchdog or removing guarded services is blocked. Adding new guarded services remains allowed."
-            }
-            InfoBanner(
-                title = "WATCHDOG TIME-LOCKED ($durationLabel) — Unlock in LOCKS tab",
-                body = bodyText,
-                accentColor = AccentAmber
-            )
-        }
-
-        StatusRow(label = "Device Owner", active = isDeviceOwner)
-        StatusRow(label = "WRITE_SECURE_SETTINGS", active = hasSecureSettings)
-        StatusRow(label = "Watchdog Service", active = isWatchdogRunning)
-        StatusRow(label = "FocusLock Guard (Accessibility)", active = isSettingsGuardEnabled)
-
-        if (!isSettingsGuardEnabled) {
-            OutlinedButton(
-                onClick = onOpenAccessibilitySettings,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Open Accessibility Settings")
-            }
-        }
-
-        if (!hasSecureSettings) {
-            InfoBanner(
-                title = "ADB Command Required",
-                body = "adb shell pm grant $packageName android.permission.WRITE_SECURE_SETTINGS",
-                accentColor = AccentAmber
-            )
-        }
-
-        if (!hasNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            OutlinedButton(
-                onClick = onRequestNotifications,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Grant Notification Permission")
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Button(
-                onClick = onStartWatchdog,
-                enabled = hasSecureSettings && !isWatchdogRunning && guardedServices.isNotEmpty(),
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
-            ) {
-                Text("Start Watchdog")
-            }
-
-            OutlinedButton(
-                onClick = onStopWatchdog,
-                enabled = isWatchdogRunning && !watchdogLocked,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(if (watchdogLocked) "Stop [Locked]" else "Stop")
-            }
-        }
-
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            contentPadding = PaddingValues(bottom = 12.dp)
-        ) {
-            item(key = "focus_reset_timer") {
-                FocusResetTimerCard(context = LocalContext.current)
-            }
-            item(key = "one_ui_persistence_checklist") {
-                OneUiPersistenceChecklistCard(packageName = packageName)
-            }
-            item(key = "guarded_services_header") {
-                Text(
-                    text = "GUARDED ACCESSIBILITY SERVICES (${guardedServices.size})",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(top = 4.dp)
+            item(key = "watchdog_lock_banner") {
+                val durationLabel = CooldownManager.formatDurationShort(watchdogArmedDurationMs)
+                val bodyText = if (watchdogPendingCooldown != null) {
+                    "Unlock cooldown active: ${CooldownManager.formatRemainingTime(watchdogCooldownRemainingMs)} remaining (complete unlock in LOCKS tab). Adding new guarded services remains allowed."
+                } else {
+                    "Stopping Watchdog or removing guarded services is blocked. Adding new guarded services remains allowed."
+                }
+                InfoBanner(
+                    title = "WATCHDOG TIME-LOCKED ($durationLabel) — Unlock in LOCKS tab",
+                    body = bodyText,
+                    accentColor = AccentAmber
                 )
             }
-            items(
-                items = installedServices,
-                key = { it.componentString },
-                contentType = { "accessibility_row" }
-            ) { item ->
-                val itemComponent = ComponentName.unflattenFromString(item.componentString.trim())
-                val isChecked = guardedServices.contains(item.componentString) ||
-                    (itemComponent != null && canonicalGuardedComponents.contains(itemComponent))
-                val isGuardService = item.componentString == guardComponentString ||
-                    (guardComponent != null && itemComponent == guardComponent)
-                val isRowLocked = isChecked && (
-                    watchdogLocked || (isOverlayGuardLockArmed && isGuardService)
+        }
+
+        item(key = "focus_reset_timer") {
+            FocusResetTimerCard(context = LocalContext.current)
+        }
+
+        item(key = "watchdog_diagnostics") {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusRow(label = "Device Owner", active = isDeviceOwner)
+                StatusRow(label = "WRITE_SECURE_SETTINGS", active = hasSecureSettings)
+                StatusRow(label = "Watchdog Service", active = isWatchdogRunning)
+                StatusRow(label = "FocusLock Guard (Accessibility)", active = isSettingsGuardEnabled)
+
+                if (!isSettingsGuardEnabled) {
+                    OutlinedButton(
+                        onClick = onOpenAccessibilitySettings,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Open Accessibility Settings")
+                    }
+                }
+
+                if (!hasSecureSettings) {
+                    InfoBanner(
+                        title = "ADB Command Required",
+                        body = "adb shell pm grant $packageName android.permission.WRITE_SECURE_SETTINGS",
+                        accentColor = AccentAmber
                     )
-                AccessibilityServiceRow(
-                    item = item,
-                    checked = isChecked,
-                    lockedOn = isRowLocked,
-                    onToggle = { onToggleService(item.componentString) }
-                )
+                }
+
+                if (!hasNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    OutlinedButton(
+                        onClick = onRequestNotifications,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Grant Notification Permission")
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onStartWatchdog,
+                        enabled = hasSecureSettings && !isWatchdogRunning && guardedServices.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+                    ) {
+                        Text("Start Watchdog")
+                    }
+
+                    OutlinedButton(
+                        onClick = onStopWatchdog,
+                        enabled = isWatchdogRunning && !watchdogLocked,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (watchdogLocked) "Stop [Locked]" else "Stop")
+                    }
+                }
             }
+        }
+
+        item(key = "one_ui_persistence_checklist") {
+            OneUiPersistenceChecklistCard(packageName = packageName)
+        }
+
+        item(key = "guarded_services_header") {
+            Text(
+                text = "GUARDED ACCESSIBILITY SERVICES (${guardedServices.size})",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = TextSecondary,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        items(
+            items = installedServices,
+            key = { it.componentString },
+            contentType = { "accessibility_row" }
+        ) { item ->
+            val itemComponent = ComponentName.unflattenFromString(item.componentString.trim())
+            val isChecked = guardedServices.contains(item.componentString) ||
+                (itemComponent != null && canonicalGuardedComponents.contains(itemComponent))
+            val isGuardService = item.componentString == guardComponentString ||
+                (guardComponent != null && itemComponent == guardComponent)
+            val isRowLocked = isChecked && (
+                watchdogLocked || (isOverlayGuardLockArmed && isGuardService)
+                )
+            AccessibilityServiceRow(
+                item = item,
+                checked = isChecked,
+                lockedOn = isRowLocked,
+                onToggle = { onToggleService(item.componentString) }
+            )
         }
     }
 }

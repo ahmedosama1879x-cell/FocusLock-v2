@@ -2,6 +2,7 @@ package com.focuslock.app
 
 import android.content.Context
 import android.os.SystemClock
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,12 +12,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,14 +39,19 @@ import androidx.compose.ui.unit.sp
 import com.focuslock.app.domain.ResetTimerMath
 import com.focuslock.app.domain.ResetTimerPreset
 import com.focuslock.app.domain.ResetTimerState
+import com.focuslock.app.ui.components.AnthemInlayStrip
+import com.focuslock.app.ui.components.PixelBoltSprite
+import com.focuslock.app.ui.components.PixelCrownSprite
+import com.focuslock.app.ui.components.ShieldIntegrityBar
+import com.focuslock.app.ui.components.TacticalCard
+import com.focuslock.app.ui.components.clampShieldSegments
+import com.focuslock.app.ui.theme.HudMood
+import com.focuslock.app.ui.theme.TacticalTokens
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 private val HALT_ITEMS = listOf("Hungry", "Angry", "Lonely", "Tired")
-private val AccentBreakBlue = Color(0xFF64B5F6)
-private val BgBreakBlue = Color(0xFF182433)
-private val BgActiveAmber = Color(0xFF2B2418)
-private val BgActiveGreen = Color(0xFF1A2B22)
-private val ChipShape = RoundedCornerShape(6.dp)
+private val TacticalControlShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 @Composable
 internal fun FocusResetTimerCard(context: Context) {
@@ -58,7 +64,7 @@ internal fun FocusResetTimerCard(context: Context) {
     }
     val nowElapsedMsHolder = remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     val nowWallMsHolder = remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val expandedHolder = rememberSaveable { mutableStateOf(timerStateHolder.value?.active == true) }
+    val expandedHolder = rememberSaveable { mutableStateOf(true) }
     val haltSelectedHolder = remember { mutableStateOf(emptySet<String>()) }
 
     val timerState = timerStateHolder.value
@@ -110,12 +116,19 @@ internal fun FocusResetTimerCard(context: Context) {
         null
     }
 
-    val (tagText, tagColor, tagBg) = when {
-        !isActive || state == null -> Triple("READY", TextSecondary, BgSurfaceAlt)
-        isFinished -> Triple("DONE", AccentGreen, BgActiveGreen)
-        state.preset == ResetTimerPreset.URGE_RESET_10M -> Triple("RESET", AccentAmber, BgActiveAmber)
-        state.preset == ResetTimerPreset.FOCUS_50M -> Triple("FOCUS", AccentGreen, BgActiveGreen)
-        else -> Triple("BREAK", AccentBreakBlue, BgBreakBlue)
+    val mood = when {
+        !isActive || state == null || isFinished -> HudMood.READY
+        state.preset == ResetTimerPreset.URGE_RESET_10M -> HudMood.RESET
+        else -> HudMood.FOCUS
+    }
+    val moodAccent = TacticalTokens.accentFor(mood)
+
+    val tagText = when {
+        !isActive || state == null -> "READY"
+        isFinished -> "DONE"
+        state.preset == ResetTimerPreset.URGE_RESET_10M -> "RESET"
+        state.preset == ResetTimerPreset.FOCUS_50M -> "FOCUS"
+        else -> "BREAK"
     }
 
     val startPreset: (ResetTimerPreset) -> Unit = { preset ->
@@ -142,299 +155,417 @@ internal fun FocusResetTimerCard(context: Context) {
         timerStateHolder.value = null
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(BgSurface)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+    TacticalCard(
+        mood = mood,
+        containerColor = TacticalTokens.BgSurface,
+        borderColor = TacticalTokens.BorderHairline,
+        contentPadding = PaddingValues(TacticalTokens.CardPadding)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expandedHolder.value = !expanded },
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
         ) {
             Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = TacticalTokens.MinTouchTarget)
+                    .clickable { expandedHolder.value = !expanded },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
+                ) {
+                    if (mood == HudMood.RESET) {
+                        PixelBoltSprite(
+                            tint = moodAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    } else {
+                        PixelCrownSprite(
+                            tint = moodAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Text(
+                        text = "FOCUS & URGE RESET",
+                        color = TacticalTokens.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    TacticalStatusPill(
+                        text = tagText,
+                        accent = moodAccent
+                    )
+                }
                 Text(
-                    text = "Focus & Urge Reset",
-                    color = TextPrimary,
-                    fontSize = 12.sp,
+                    text = if (expanded) "▴" else "▾",
+                    color = TacticalTokens.TextSecondary,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                LockSmallTag(
-                    text = tagText,
-                    textColor = tagColor,
-                    bgColor = tagBg
+                    softWrap = false,
+                    modifier = Modifier.padding(start = TacticalTokens.CompactGap)
                 )
             }
-            Text(
-                text = if (expanded) "▴" else "▾",
-                color = TextSecondary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.padding(start = 8.dp)
-            )
-        }
 
-        if (!expanded) {
-            val subtitle = when {
-                isFinished && state?.preset == ResetTimerPreset.FOCUS_50M ->
-                    "50m block done — take a 10m break."
-                isFinished ->
-                    "Reset complete."
-                isActive && breathingCue != null ->
-                    "${ResetTimerMath.formatMmSs(remainingMs)} • ${breathingCue.phase.label}"
-                isActive && state != null ->
-                    "${ResetTimerMath.formatMmSs(remainingMs)} • ${state.preset.label}"
-                else ->
-                    "10m urge reset • 50/10 focus blocks"
-            }
-            Text(
-                text = subtitle,
-                color = if (isActive) TextPrimary else TextSecondary,
-                fontSize = 11.sp,
-                fontFamily = if (isActive && !isFinished) FontFamily.Monospace else FontFamily.Default,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        } else if (!isActive || state == null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Button(
-                    onClick = { startPreset(ResetTimerPreset.URGE_RESET_10M) },
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BgActiveAmber,
-                        contentColor = AccentAmber
-                    )
-                ) {
-                    Text(
-                        text = ResetTimerPreset.URGE_RESET_10M.label,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+            if (!expanded) {
+                val subtitle = when {
+                    isFinished && state?.preset == ResetTimerPreset.FOCUS_50M ->
+                        "50m block done — take a 10m break."
+                    isFinished ->
+                        "Reset complete."
+                    isActive && breathingCue != null ->
+                        "${ResetTimerMath.formatMmSs(remainingMs)} • ${breathingCue.phase.label}"
+                    isActive && state != null ->
+                        "${ResetTimerMath.formatMmSs(remainingMs)} • ${state.preset.label}"
+                    else ->
+                        "10m urge reset • 50/10 focus blocks"
                 }
-                Button(
-                    onClick = { startPreset(ResetTimerPreset.FOCUS_50M) },
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BgActiveGreen,
-                        contentColor = AccentGreen
-                    )
-                ) {
-                    Text(
-                        text = ResetTimerPreset.FOCUS_50M.label,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-                Button(
-                    onClick = { startPreset(ResetTimerPreset.BREAK_10M) },
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BgBreakBlue,
-                        contentColor = AccentBreakBlue
-                    )
-                ) {
-                    Text(
-                        text = ResetTimerPreset.BREAK_10M.label,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "HALT check",
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
+                    text = subtitle,
+                    color = if (isActive) TacticalTokens.TextPrimary else TacticalTokens.TextSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = if (isActive && !isFinished) FontFamily.Monospace else FontFamily.Default,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+            } else if (!isActive || state == null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    HALT_ITEMS.forEach { label ->
-                        val selected = label in haltSelected
-                        Box(
+                    TacticalPresetButton(
+                        label = ResetTimerPreset.URGE_RESET_10M.label,
+                        accent = TacticalTokens.AccentReset,
+                        modifier = Modifier.weight(1f),
+                        onClick = { startPreset(ResetTimerPreset.URGE_RESET_10M) }
+                    )
+                    TacticalPresetButton(
+                        label = ResetTimerPreset.FOCUS_50M.label,
+                        accent = TacticalTokens.AccentShield,
+                        modifier = Modifier.weight(1f),
+                        onClick = { startPreset(ResetTimerPreset.FOCUS_50M) }
+                    )
+                    TacticalPresetButton(
+                        label = ResetTimerPreset.BREAK_10M.label,
+                        accent = TacticalTokens.AccentReady,
+                        modifier = Modifier.weight(1f),
+                        onClick = { startPreset(ResetTimerPreset.BREAK_10M) }
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "HALT CHECK",
+                        color = TacticalTokens.TextMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        HALT_ITEMS.forEach { label ->
+                            val selected = label in haltSelected
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = TacticalTokens.MinTouchTarget)
+                                    .clip(TacticalControlShape)
+                                    .background(
+                                        if (selected) {
+                                            TacticalTokens.AccentReset.copy(alpha = 0.14f)
+                                        } else {
+                                            TacticalTokens.BgElevated
+                                        }
+                                    )
+                                    .border(
+                                        width = TacticalTokens.BorderWidth,
+                                        color = if (selected) {
+                                            TacticalTokens.AccentReset
+                                        } else {
+                                            TacticalTokens.BorderHairline
+                                        },
+                                        shape = TacticalControlShape
+                                    )
+                                    .clickable {
+                                        haltSelectedHolder.value = if (selected) {
+                                            haltSelected - label
+                                        } else {
+                                            haltSelected + label
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) {
+                                        TacticalTokens.AccentReset
+                                    } else {
+                                        TacticalTokens.TextSecondary
+                                    },
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                }
+
+                AnthemInlayStrip(mood = mood)
+            } else if (isFinished) {
+                val completionText = if (state.preset == ResetTimerPreset.FOCUS_50M) {
+                    "50m block done — take a 10m break."
+                } else {
+                    "Reset complete."
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(TacticalControlShape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(
+                            width = TacticalTokens.BorderWidth,
+                            color = TacticalTokens.BorderHairline,
+                            shape = TacticalControlShape
+                        )
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
+                ) {
+                    Text(
+                        text = ResetTimerMath.formatMmSs(0L),
+                        color = TacticalTokens.TextPrimary,
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    ShieldIntegrityBar(
+                        activeSegments = clampShieldSegments(10, 10),
+                        totalSegments = 10,
+                        mood = mood
+                    )
+                    Text(
+                        text = completionText,
+                        color = TacticalTokens.AccentReady,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
+                ) {
+                    OutlinedButton(
+                        onClick = clearTimer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = TacticalTokens.MinTouchTarget),
+                        shape = TacticalControlShape,
+                        border = BorderStroke(TacticalTokens.BorderWidth, TacticalTokens.BorderStrong),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Dismiss",
+                            color = TacticalTokens.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (state.preset == ResetTimerPreset.FOCUS_50M) {
+                        Button(
+                            onClick = { startPreset(ResetTimerPreset.BREAK_10M) },
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(ChipShape)
-                                .background(if (selected) BgActiveAmber else BgSurfaceAlt)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (selected) AccentAmber else Color(0xFF282C3D),
-                                    shape = ChipShape
-                                )
-                                .clickable {
-                                    haltSelectedHolder.value = if (selected) {
-                                        haltSelected - label
-                                    } else {
-                                        haltSelected + label
-                                    }
-                                }
-                                .padding(vertical = 5.dp, horizontal = 2.dp),
-                            contentAlignment = Alignment.Center
+                                .heightIn(min = TacticalTokens.MinTouchTarget),
+                            shape = TacticalControlShape,
+                            border = BorderStroke(
+                                TacticalTokens.BorderWidth,
+                                TacticalTokens.AccentShield.copy(alpha = 0.55f)
+                            ),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = TacticalTokens.BgElevated,
+                                contentColor = TacticalTokens.AccentShield
+                            )
                         ) {
                             Text(
-                                text = label,
-                                color = if (selected) AccentAmber else TextSecondary,
-                                fontSize = 10.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                text = "Start 10m Break",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
                                 maxLines = 1,
                                 softWrap = false,
-                                textAlign = TextAlign.Center
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 }
-            }
-        } else if (isFinished) {
-            val completionText = if (state.preset == ResetTimerPreset.FOCUS_50M) {
-                "50m block done — take a 10m break."
+
+                AnthemInlayStrip(mood = mood)
             } else {
-                "Reset complete."
-            }
-            Text(
-                text = completionText,
-                color = AccentGreen,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = clearTimer,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                val activeSegments = clampShieldSegments((progress * 10f).roundToInt(), 10)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(TacticalControlShape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(
+                            width = TacticalTokens.BorderWidth,
+                            color = TacticalTokens.BorderHairline,
+                            shape = TacticalControlShape
+                        )
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)
                 ) {
                     Text(
-                        text = "Dismiss",
-                        fontSize = 11.sp,
+                        text = ResetTimerMath.formatMmSs(remainingMs),
+                        color = TacticalTokens.TextPrimary,
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         softWrap = false
                     )
-                }
-                if (state.preset == ResetTimerPreset.FOCUS_50M) {
-                    Button(
-                        onClick = { startPreset(ResetTimerPreset.BREAK_10M) },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = BgBreakBlue,
-                            contentColor = AccentBreakBlue
+                    ShieldIntegrityBar(
+                        activeSegments = activeSegments,
+                        totalSegments = 10,
+                        mood = mood
+                    )
+                    if (breathingCue != null) {
+                        Text(
+                            text = "${breathingCue.phase.label}  •  ${breathingCue.secondInPhase} / ${breathingCue.phaseDurationSec}",
+                            color = TacticalTokens.AccentReset,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
+                    } else {
+                        Text(
+                            text = state.preset.label,
+                            color = TacticalTokens.TextSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    OutlinedButton(
+                        onClick = clearTimer,
+                        modifier = Modifier.heightIn(min = TacticalTokens.MinTouchTarget),
+                        shape = TacticalControlShape,
+                        border = BorderStroke(
+                            TacticalTokens.BorderWidth,
+                            TacticalTokens.AccentLocked.copy(alpha = 0.6f)
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
                     ) {
                         Text(
-                            text = "Start 10m Break",
+                            text = "Stop",
+                            color = TacticalTokens.AccentLocked,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
                             maxLines = 1,
                             softWrap = false
                         )
                     }
                 }
-            }
-        } else {
-            val accentColor = when (state.preset) {
-                ResetTimerPreset.URGE_RESET_10M -> AccentAmber
-                ResetTimerPreset.FOCUS_50M -> AccentGreen
-                ResetTimerPreset.BREAK_10M -> AccentBreakBlue
-            }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(BgSurfaceAlt)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = ResetTimerMath.formatMmSs(remainingMs),
-                    color = TextPrimary,
-                    fontSize = 30.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    softWrap = false
-                )
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = accentColor,
-                    trackColor = BgSurface
-                )
-                if (breathingCue != null) {
-                    Text(
-                        text = "${breathingCue.phase.label}  •  ${breathingCue.secondInPhase} / ${breathingCue.phaseDurationSec}",
-                        color = AccentAmber,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                } else {
-                    Text(
-                        text = state.preset.label,
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                OutlinedButton(
-                    onClick = clearTimer,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = "Stop",
-                        color = AccentRed,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
+                AnthemInlayStrip(mood = mood)
             }
         }
+    }
+}
+
+@Composable
+private fun TacticalStatusPill(
+    text: String,
+    accent: Color
+) {
+    Text(
+        text = text,
+        color = accent,
+        fontSize = 9.sp,
+        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.Monospace,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .clip(TacticalControlShape)
+            .background(accent.copy(alpha = 0.14f))
+            .border(
+                width = TacticalTokens.BorderWidth,
+                color = accent.copy(alpha = 0.45f),
+                shape = TacticalControlShape
+            )
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    )
+}
+
+@Composable
+private fun TacticalPresetButton(
+    label: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = TacticalTokens.MinTouchTarget),
+        shape = TacticalControlShape,
+        border = BorderStroke(TacticalTokens.BorderWidth, accent.copy(alpha = 0.5f)),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = TacticalTokens.BgElevated,
+            contentColor = accent
+        )
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
