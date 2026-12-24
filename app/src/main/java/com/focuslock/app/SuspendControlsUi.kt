@@ -10,10 +10,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -22,19 +25,31 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.focuslock.app.domain.ScheduleMath
+import com.focuslock.app.domain.ScheduleRule
+import java.time.DayOfWeek
+import java.time.ZonedDateTime
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun SuspendAppsTab(
@@ -69,6 +84,7 @@ internal fun SuspendAppsTab(
     onToggleFreeze: (InstalledAppItem, Boolean) -> Unit,
     onConfirmAppCooldownUnlock: (InstalledAppItem, Boolean) -> Unit,
     onCancelAppCooldown: (String, Boolean) -> Unit,
+    onScheduleReconciled: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val dialerExpandedState = rememberSaveable { mutableStateOf(false) }
@@ -209,6 +225,15 @@ internal fun SuspendAppsTab(
                     )
                 }
             }
+        )
+
+        OvernightScheduleCard(
+            apps = apps,
+            isBusy = controlsDisabled,
+            isBrowserLockArmed = isBrowserLockArmed,
+            managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
+            armedDurations = armedDurations,
+            onScheduleReconciled = onScheduleReconciled
         )
 
         OutlinedTextField(
@@ -1086,6 +1111,643 @@ private fun AppInlineCooldownPanel(
             ) {
                 Text("Cancel (Keep Locked)", fontSize = 11.sp, maxLines = 1)
             }
+        }
+    }
+}
+
+private const val SCHEDULE_PRIMARY_ID = "overnight_primary"
+private const val SCHEDULE_GOOGLE_SEARCH_PACKAGE = "com.google.android.googlequicksearchbox"
+
+private val DEFAULT_OVERNIGHT_RULE = ScheduleRule(
+    id = SCHEDULE_PRIMARY_ID,
+    enabled = false,
+    startMinuteOfDay = 23 * 60,
+    endMinuteOfDay = 6 * 60,
+    daysOfWeekMask = ScheduleMath.ALL_DAYS_MASK
+)
+
+private val SCHEDULE_PRESETS = listOf(
+    Triple("23:00–06:00", 23 * 60, 6 * 60),
+    Triple("22:00–07:00", 22 * 60, 7 * 60),
+    Triple("00:00–06:00", 0, 6 * 60)
+)
+
+private val SCHEDULE_DAY_PILLS = listOf(
+    DayOfWeek.MONDAY to "M",
+    DayOfWeek.TUESDAY to "T",
+    DayOfWeek.WEDNESDAY to "W",
+    DayOfWeek.THURSDAY to "T",
+    DayOfWeek.FRIDAY to "F",
+    DayOfWeek.SATURDAY to "S",
+    DayOfWeek.SUNDAY to "S"
+)
+
+private fun formatMinuteOfDay(minuteOfDay: Int): String {
+    val normalized = ((minuteOfDay % 1440) + 1440) % 1440
+    return String.format(Locale.US, "%02d:%02d", normalized / 60, normalized % 60)
+}
+
+private fun formatZonedTime(dateTime: ZonedDateTime): String =
+    String.format(Locale.US, "%02d:%02d", dateTime.hour, dateTime.minute)
+
+private fun stepMinuteOfDay(current: Int, deltaMinutes: Int, avoidEqualTo: Int): Int {
+    var next = ((current + deltaMinutes) % 1440 + 1440) % 1440
+    if (next == avoidEqualTo) {
+        next = ((next + deltaMinutes) % 1440 + 1440) % 1440
+    }
+    return next
+}
+
+private fun resolvePrimaryScheduleRule(rules: List<ScheduleRule>): ScheduleRule =
+    rules.firstOrNull { it.id == SCHEDULE_PRIMARY_ID }
+        ?: rules.firstOrNull()
+        ?: DEFAULT_OVERNIGHT_RULE
+
+private fun replacePrimaryScheduleRule(
+    existing: List<ScheduleRule>,
+    updated: ScheduleRule
+): List<ScheduleRule> {
+    val targetId = existing.firstOrNull { it.id == SCHEDULE_PRIMARY_ID }?.id
+        ?: existing.firstOrNull()?.id
+        ?: updated.id
+    val normalized = updated.copy(id = targetId)
+    return if (existing.any { it.id == targetId }) {
+        existing.map { if (it.id == targetId) normalized else it }
+    } else {
+        listOf(normalized) + existing
+    }
+}
+
+@Composable
+private fun OvernightScheduleCard(
+    apps: List<InstalledAppItem>,
+    isBusy: Boolean,
+    isBrowserLockArmed: Boolean,
+    managedSecondaryBrowserPackages: Set<String>,
+    armedDurations: Map<String, Long>,
+    onScheduleReconciled: () -> Unit
+) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+
+    val expandedState = rememberSaveable { mutableStateOf(false) }
+    val rulesState = remember { mutableStateOf<List<ScheduleRule>>(emptyList()) }
+    val targetPackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
+    val nowState = remember { mutableStateOf(ZonedDateTime.now()) }
+    val isReconcilingState = remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val (loadedRules, loadedTargets) = withContext(Dispatchers.IO) {
+            WatchdogPreferences.getScheduleRulesDirectBoot(context) to
+                WatchdogPreferences.getScheduleTargetPackagesDirectBoot(context)
+        }
+        rulesState.value = loadedRules
+        targetPackagesState.value = loadedTargets
+        nowState.value = ZonedDateTime.now()
+
+        while (true) {
+            delay(15_000L)
+            nowState.value = ZonedDateTime.now()
+        }
+    }
+
+    val primaryRule = resolvePrimaryScheduleRule(rulesState.value)
+    val isActive = ScheduleMath.isAnyRuleActiveAt(rulesState.value, nowState.value)
+    val nextTransition = ScheduleMath.nextTransitionAfter(rulesState.value, nowState.value)
+    val unlockTimeText = if (isActive && nextTransition != null && !nextTransition.targetActive) {
+        formatZonedTime(nextTransition.instant)
+    } else {
+        formatMinuteOfDay(primaryRule.endMinuteOfDay)
+    }
+
+    val statusTag = when {
+        isActive -> "ACTIVE"
+        primaryRule.enabled -> "ARMED"
+        else -> "OFF"
+    }
+    val statusColor = when {
+        isActive -> AccentRed
+        primaryRule.enabled -> AccentAmber
+        else -> TextMuted
+    }
+    val subtitleText = when {
+        isActive -> "Unlocks at $unlockTimeText"
+        primaryRule.enabled && nextTransition != null ->
+            "Next lock: ${formatZonedTime(nextTransition.instant)}"
+        primaryRule.enabled -> "Select at least one active day"
+        else -> "Suspends selected apps on a daily window"
+    }
+
+    val editsEnabled = !isActive && !isReconcilingState.value && !isBusy
+    val addTargetsEnabled = !isReconcilingState.value && !isBusy
+
+    val copyableSuspendedPackages = remember(
+        apps,
+        targetPackagesState.value,
+        isBrowserLockArmed,
+        managedSecondaryBrowserPackages,
+        armedDurations
+    ) {
+        apps.filter { app ->
+            if (!app.isSuspended) return@filter false
+            if (app.packageName == SCHEDULE_GOOGLE_SEARCH_PACKAGE) return@filter false
+            if (isBrowserLockArmed && app.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE) {
+                return@filter false
+            }
+            val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+            val isBrowserOnly = isBrowserLockArmed &&
+                managedSecondaryBrowserPackages.contains(app.packageName) &&
+                !armedDurations.containsKey(suspendKey)
+            !isBrowserOnly
+        }.map { it.packageName }.toSet() - targetPackagesState.value
+    }
+
+    val sortedAppsForSchedule = remember(apps, targetPackagesState.value, isBrowserLockArmed) {
+        val selected = targetPackagesState.value
+        apps.filter { app ->
+            app.packageName != SCHEDULE_GOOGLE_SEARCH_PACKAGE &&
+                !(isBrowserLockArmed && app.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE)
+        }.sortedWith(
+            compareByDescending<InstalledAppItem> { selected.contains(it.packageName) }
+                .thenBy { it.label.lowercase(Locale.US) }
+        )
+    }
+
+    fun persistRuleUpdate(transform: (ScheduleRule) -> ScheduleRule) {
+        if (isReconcilingState.value || isBusy) return
+        val liveNow = ZonedDateTime.now()
+        if (ScheduleMath.isAnyRuleActiveAt(rulesState.value, liveNow)) {
+            nowState.value = liveNow
+            return
+        }
+        isReconcilingState.value = true
+        scope.launch {
+            try {
+                val (savedRules, savedTargets) = withContext(Dispatchers.IO) {
+                    val currentRules = WatchdogPreferences.getScheduleRulesDirectBoot(context)
+                    if (!ScheduleMath.isAnyRuleActiveAt(currentRules, ZonedDateTime.now())) {
+                        val updatedPrimary = transform(resolvePrimaryScheduleRule(currentRules))
+                        val nextRules = replacePrimaryScheduleRule(currentRules, updatedPrimary)
+                        WatchdogPreferences.setScheduleRulesDirectBoot(context, nextRules)
+                        ScheduleManager.reconcileAndScheduleNext(context, "ui_update")
+                    }
+                    WatchdogPreferences.getScheduleRulesDirectBoot(context) to
+                        WatchdogPreferences.getScheduleTargetPackagesDirectBoot(context)
+                }
+                rulesState.value = savedRules
+                targetPackagesState.value = savedTargets
+                nowState.value = ZonedDateTime.now()
+                onScheduleReconciled()
+            } finally {
+                isReconcilingState.value = false
+            }
+        }
+    }
+
+    fun persistTargetPackagesUpdate(
+        addPackages: Set<String> = emptySet(),
+        removePackages: Set<String> = emptySet()
+    ) {
+        if (isReconcilingState.value || isBusy) return
+        val liveNow = ZonedDateTime.now()
+        val liveActive = ScheduleMath.isAnyRuleActiveAt(rulesState.value, liveNow)
+        if (liveActive && removePackages.isNotEmpty()) {
+            nowState.value = liveNow
+            return
+        }
+        isReconcilingState.value = true
+        scope.launch {
+            try {
+                val (savedRules, savedTargets) = withContext(Dispatchers.IO) {
+                    val currentRules = WatchdogPreferences.getScheduleRulesDirectBoot(context)
+                    val currentTargets = WatchdogPreferences.getScheduleTargetPackagesDirectBoot(context)
+                    val activeNow = ScheduleMath.isAnyRuleActiveAt(currentRules, ZonedDateTime.now())
+                    val allowedRemovals = if (activeNow) emptySet() else removePackages
+                    val nextTargets = (currentTargets - allowedRemovals) + addPackages
+                    if (nextTargets != currentTargets) {
+                        WatchdogPreferences.setScheduleTargetPackagesDirectBoot(context, nextTargets)
+                        ScheduleManager.reconcileAndScheduleNext(context, "ui_update")
+                    }
+                    WatchdogPreferences.getScheduleRulesDirectBoot(context) to
+                        WatchdogPreferences.getScheduleTargetPackagesDirectBoot(context)
+                }
+                rulesState.value = savedRules
+                targetPackagesState.value = savedTargets
+                nowState.value = ZonedDateTime.now()
+                onScheduleReconciled()
+            } finally {
+                isReconcilingState.value = false
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RowShape)
+            .background(if (isActive) Color(0xFF26171C) else BgSurface),
+        verticalArrangement = Arrangement.spacedBy(0.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expandedState.value = !expandedState.value }
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Overnight Focus Schedule",
+                        color = if (isActive) AccentRed else TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    LockSmallTag(
+                        text = statusTag,
+                        textColor = statusColor,
+                        bgColor = BgSurfaceAlt
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitleText,
+                    color = if (isActive) AccentAmber else TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = if (expandedState.value) "▲" else "▼",
+                color = AccentAmber,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        if (expandedState.value) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isActive) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF331B20))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = "Schedule active — edits locked until $unlockTimeText",
+                            color = AccentRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurfaceAlt)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Enable Schedule",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${formatMinuteOfDay(primaryRule.startMinuteOfDay)} – ${formatMinuteOfDay(primaryRule.endMinuteOfDay)}",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Switch(
+                        checked = primaryRule.enabled,
+                        onCheckedChange = { checked ->
+                            persistRuleUpdate { it.copy(enabled = checked) }
+                        },
+                        enabled = editsEnabled
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for ((label, presetStart, presetEnd) in SCHEDULE_PRESETS) {
+                        val selected = primaryRule.startMinuteOfDay == presetStart &&
+                            primaryRule.endMinuteOfDay == presetEnd
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    when {
+                                        selected && editsEnabled -> Color(0xFF283554)
+                                        selected -> Color(0xFF22283A)
+                                        else -> BgSurfaceAlt
+                                    }
+                                )
+                                .clickable(enabled = editsEnabled) {
+                                    persistRuleUpdate {
+                                        it.copy(
+                                            startMinuteOfDay = presetStart,
+                                            endMinuteOfDay = presetEnd
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 4.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = when {
+                                    !editsEnabled -> TextMuted
+                                    selected -> AccentAmber
+                                    else -> TextSecondary
+                                },
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurfaceAlt)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ScheduleTimeStepperRow(
+                        label = "Start",
+                        minuteOfDay = primaryRule.startMinuteOfDay,
+                        enabled = editsEnabled,
+                        onStep = { delta ->
+                            persistRuleUpdate { rule ->
+                                rule.copy(
+                                    startMinuteOfDay = stepMinuteOfDay(
+                                        current = rule.startMinuteOfDay,
+                                        deltaMinutes = delta,
+                                        avoidEqualTo = rule.endMinuteOfDay
+                                    )
+                                )
+                            }
+                        }
+                    )
+                    ScheduleTimeStepperRow(
+                        label = "End",
+                        minuteOfDay = primaryRule.endMinuteOfDay,
+                        enabled = editsEnabled,
+                        onStep = { delta ->
+                            persistRuleUpdate { rule ->
+                                rule.copy(
+                                    endMinuteOfDay = stepMinuteOfDay(
+                                        current = rule.endMinuteOfDay,
+                                        deltaMinutes = delta,
+                                        avoidEqualTo = rule.startMinuteOfDay
+                                    )
+                                )
+                            }
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    for ((day, shortLabel) in SCHEDULE_DAY_PILLS) {
+                        val bit = ScheduleMath.dayBit(day)
+                        val selected = (primaryRule.daysOfWeekMask and bit) != 0
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    when {
+                                        selected && editsEnabled -> Color(0xFF283554)
+                                        selected -> Color(0xFF22283A)
+                                        else -> BgSurfaceAlt
+                                    }
+                                )
+                                .clickable(enabled = editsEnabled) {
+                                    persistRuleUpdate { rule ->
+                                        rule.copy(daysOfWeekMask = rule.daysOfWeekMask xor bit)
+                                    }
+                                }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = shortLabel,
+                                color = when {
+                                    !editsEnabled && selected -> AccentAmber.copy(alpha = 0.6f)
+                                    !editsEnabled -> TextMuted
+                                    selected -> AccentAmber
+                                    else -> TextSecondary
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurfaceAlt)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Target apps (${targetPackagesState.value.size})",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                if (copyableSuspendedPackages.isNotEmpty()) {
+                                    persistTargetPackagesUpdate(addPackages = copyableSuspendedPackages)
+                                }
+                            },
+                            enabled = addTargetsEnabled && copyableSuspendedPackages.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "Copy current suspended",
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    if (sortedAppsForSchedule.isEmpty()) {
+                        Text(
+                            text = "No eligible apps loaded yet.",
+                            color = TextMuted,
+                            fontSize = 11.sp
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 160.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            for (app in sortedAppsForSchedule) {
+                                val isSelected = targetPackagesState.value.contains(app.packageName)
+                                val canToggleRow = addTargetsEnabled && (!isActive || !isSelected)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable(enabled = canToggleRow) {
+                                            if (isSelected) {
+                                                persistTargetPackagesUpdate(
+                                                    removePackages = setOf(app.packageName)
+                                                )
+                                            } else {
+                                                persistTargetPackagesUpdate(
+                                                    addPackages = setOf(app.packageName)
+                                                )
+                                            }
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = isSelected,
+                                        onCheckedChange = null,
+                                        enabled = canToggleRow
+                                    )
+                                    Text(
+                                        text = app.label,
+                                        color = if (isSelected) TextPrimary else TextSecondary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (isSelected && isActive) {
+                                        LockSmallTag(
+                                            text = "LOCKED",
+                                            textColor = AccentRed,
+                                            bgColor = BgSurface
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScheduleTimeStepperRow(
+    label: String,
+    minuteOfDay: Int,
+    enabled: Boolean,
+    onStep: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = TextSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        Spacer(modifier = Modifier.weight(1f))
+        OutlinedButton(
+            onClick = { onStep(-30) },
+            enabled = enabled,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = "-30m",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+        Text(
+            text = formatMinuteOfDay(minuteOfDay),
+            color = if (enabled) TextPrimary else TextMuted,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false
+        )
+        OutlinedButton(
+            onClick = { onStep(30) },
+            enabled = enabled,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = "+30m",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }

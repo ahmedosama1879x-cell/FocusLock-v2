@@ -2659,6 +2659,7 @@ private fun FocusLockApp(
                             }
                         }
                     },
+                    onScheduleReconciled = { triggerAppsRefresh(showSystemApps) },
                     modifier = Modifier.weight(1f)
                 )
 
