@@ -28,6 +28,11 @@ data class ResetTimerState(
     val active: Boolean
 )
 
+enum class CoreTimerToggleDecision {
+    ALLOW,
+    REJECT_CORE_TIMER_LOCKED
+}
+
 /** Pure JVM reset timer and 4-4-4-4 box-breathing math (no android.* dependencies). */
 object ResetTimerMath {
 
@@ -67,6 +72,36 @@ object ResetTimerMath {
     ): Boolean {
         if (!state.active) return false
         return remainingMs(state, nowElapsedMs, nowWallMs, currentBootCount) == 0L
+    }
+
+    fun isCoreTimerArmed(
+        state: ResetTimerState?,
+        nowElapsedMs: Long,
+        nowWallMs: Long,
+        currentBootCount: Int
+    ): Boolean = state != null &&
+        state.active &&
+        remainingMs(state, nowElapsedMs, nowWallMs, currentBootCount) > 0L
+
+    /**
+     * Enforces upward-only Core-Timer lock gating for toggles (History Accountability, Zen, Grayscale):
+     * - Emergency recovery teardown always allows turn-off.
+     * - When Core Timer is disarmed, turning ON or OFF is freely allowed.
+     * - When Core Timer is armed, turning ON is allowed (tighten), while turning OFF an already-ON
+     *   toggle is rejected until the Core Timer expires.
+     */
+    fun evaluateCoreTimerLockedToggle(
+        currentlyEnabled: Boolean,
+        requestedEnabled: Boolean,
+        coreTimerArmed: Boolean,
+        forceEmergencyClear: Boolean = false
+    ): CoreTimerToggleDecision {
+        if (forceEmergencyClear) return CoreTimerToggleDecision.ALLOW
+        if (!coreTimerArmed) return CoreTimerToggleDecision.ALLOW
+        if (currentlyEnabled && !requestedEnabled) {
+            return CoreTimerToggleDecision.REJECT_CORE_TIMER_LOCKED
+        }
+        return CoreTimerToggleDecision.ALLOW
     }
 
     fun progressFraction(

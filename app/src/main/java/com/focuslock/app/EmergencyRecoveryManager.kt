@@ -736,6 +736,15 @@ object EmergencyRecoveryManager {
             }
         }
         runCatching {
+            BrowserDnsPolicyManager.setHistoryAccountabilityLock(appContext, enabled = false, forceEmergencyClear = true)
+        }
+        runCatching {
+            ZenRuleManager.setGrayscaleEnabled(appContext, enabled = false, forceEmergencyClear = true)
+        }
+        runCatching {
+            ZenRuleManager.clearManagedRule(appContext, forceEmergencyClear = true)
+        }
+        runCatching {
             SystemPolicyManager.reconcileUserControlDisabledPackagesFromCurrentState(appContext)
         }
         return released to failed

@@ -4419,7 +4419,7 @@ private fun LocksTab(
             val dnsActive = systemPolicyStatus.isDnsLockArmed ||
                 PrivateDnsManager.readObservedState(appContext).mode == PrivateDnsMode.STRICT_HOST
             val historyActive = BrowserDnsPolicyManager.isHistoryAccountabilityLockActive(appContext)
-            val zenActive = ZenRuleManager.getManagedRuleId(appContext) != null
+            val zenActive = ZenRuleManager.isZenActive(appContext) || ZenRuleManager.isGrayscaleObservedOn(appContext)
             listOf(dnsActive, historyActive, zenActive).count { it }
         }
     }

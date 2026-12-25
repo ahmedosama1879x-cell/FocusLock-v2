@@ -24,8 +24,11 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.focuslock.app.domain.FastPathAction
 import com.focuslock.app.domain.GoogleAppGuardAction
 import com.focuslock.app.domain.GoogleAppGuardMath
+import com.focuslock.app.domain.ResetTimerMath
+import com.focuslock.app.domain.ResetTimerState
 import java.util.ArrayDeque
 import java.util.Locale
 
@@ -54,12 +57,20 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         )
 
         const val GOOGLE_APP_PACKAGE = GoogleAppGuardMath.GOOGLE_APP_PACKAGE
+        const val GMS_PACKAGE = GoogleAppGuardMath.GMS_PACKAGE
+        const val CHROME_PACKAGE = GoogleAppGuardMath.CHROME_PACKAGE
 
         val GUARDED_SETTINGS_PACKAGES: Set<String> =
             ACCESSIBILITY_SETTINGS_PACKAGES + DEVICE_CARE_PACKAGE
 
+        val HISTORY_GUARDED_PACKAGES: Set<String> = setOf(
+            GOOGLE_APP_PACKAGE,
+            GMS_PACKAGE,
+            CHROME_PACKAGE
+        )
+
         val MONITORED_PACKAGES: Set<String> =
-            GUARDED_SETTINGS_PACKAGES + GOOGLE_APP_PACKAGE
+            GUARDED_SETTINGS_PACKAGES + HISTORY_GUARDED_PACKAGES
 
         private const val MAX_NODES = 120
         private const val MAX_DEPTH = 10
@@ -77,7 +88,9 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             WatchdogPreferences.DE_KEY_OVERLAY_GUARD_LOCK_ENABLED,
             WatchdogPreferences.DE_KEY_OVERLAY_GUARD_BLOCK_ENTIRE_SCREEN,
             WatchdogPreferences.DE_KEY_PROTECTED_COMPANION_PACKAGES,
-            WatchdogPreferences.DE_KEY_HISTORY_ACCOUNTABILITY_LOCK_ENABLED
+            WatchdogPreferences.DE_KEY_HISTORY_ACCOUNTABILITY_LOCK_ENABLED,
+            WatchdogPreferences.DE_KEY_GRAYSCALE_ENABLED,
+            WatchdogPreferences.DE_KEY_RESET_TIMER_STATE_JSON
         )
 
         private val ACCESSIBILITY_CLASS_SUBSTRINGS: List<String> = listOf(
@@ -243,6 +256,17 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     @Volatile
     private var historyAccountabilityLockArmed: Boolean = false
 
+    @Volatile
+    private var grayscaleDesiredEnabled: Boolean = false
+
+    @Volatile
+    private var cachedCoreTimerState: ResetTimerState? = null
+
+    @Volatile
+    private var cachedBootCount: Int = WatchdogPreferences.BOOT_COUNT_UNSET
+
+    private var lastAppliedPackageNames: Set<String> = emptySet()
+
     // Strong reference prevents SharedPreferences' WeakHashMap from collecting the listener
     private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var registeredPrefs: SharedPreferences? = null
@@ -266,14 +290,30 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     private var lastSettingsActivityClass: String = ""
     private var lastSettingsClassUpdatedElapsedMs: Long = 0L
     private var lastBounceElapsedMs: Long = 0L
-    private var lastGoogleActivityClass: String = ""
-    private var lastGoogleClassUpdatedElapsedMs: Long = 0L
-    private var lastGoogleBounceElapsedMs: Long = 0L
+    private val lastHistoryAppClass = HashMap<String, String>(4)
+    private val lastHistoryAppClassUpdatedMs = HashMap<String, Long>(4)
+    private var lastHistoryAppBounceElapsedMs: Long = 0L
     private var lastLogElapsedMs: Long = 0L
     private var lastLoggedKey: String? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        cachedBootCount = WatchdogPreferences.getCurrentBootCount(applicationContext)
+        val dePrefs = WatchdogPreferences.getDirectBootSharedPreferences(applicationContext)
+        refreshCachedPolicyState(dePrefs, forceUpdateServiceInfo = true)
+        registerPrefsListener(dePrefs)
+        Log.i(
+            TAG,
+            "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, historyGuard=$historyAccountabilityLockArmed, grayscaleDesired=$grayscaleDesiredEnabled, blockEntire=$overlayBlockEntireScreen, pkgs=${lastAppliedPackageNames.size})"
+        )
+    }
+
+    private fun applyDynamicServiceInfo(force: Boolean = false) {
+        val desired = LinkedHashSet<String>(GUARDED_SETTINGS_PACKAGES)
+        if (historyAccountabilityLockArmed) {
+            desired.addAll(HISTORY_GUARDED_PACKAGES)
+        }
+        if (!force && desired == lastAppliedPackageNames) return
         runCatching {
             val info = serviceInfo
             if (info != null) {
@@ -286,19 +326,23 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 info.flags = info.flags or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
-                info.packageNames = MONITORED_PACKAGES.toTypedArray()
+                info.packageNames = desired.toTypedArray()
                 serviceInfo = info
+                lastAppliedPackageNames = desired.toSet()
             }
         }.onFailure { err ->
             Log.w(TAG, "SettingsGuardAccessibilityService: runtime serviceInfo update failed", err)
         }
+    }
 
-        val dePrefs = WatchdogPreferences.getDirectBootSharedPreferences(applicationContext)
-        refreshCachedPolicyState(dePrefs)
-        registerPrefsListener(dePrefs)
-        Log.i(
-            TAG,
-            "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, historyGuard=$historyAccountabilityLockArmed, blockEntire=$overlayBlockEntireScreen)"
+    private fun isGrayscaleCoreLockedNow(): Boolean {
+        if (!grayscaleDesiredEnabled) return false
+        val timer = cachedCoreTimerState ?: return false
+        return ResetTimerMath.isCoreTimerArmed(
+            state = timer,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            nowWallMs = System.currentTimeMillis(),
+            currentBootCount = cachedBootCount
         )
     }
 
@@ -325,7 +369,10 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         registeredPrefs = null
     }
 
-    private fun refreshCachedPolicyState(dePrefs: SharedPreferences) {
+    private fun refreshCachedPolicyState(
+        dePrefs: SharedPreferences,
+        forceUpdateServiceInfo: Boolean = false
+    ) {
         val watchdog = dePrefs.getBoolean(WatchdogPreferences.DE_KEY_WATCHDOG_LOCK_ENABLED, false)
         val overlay = dePrefs.getBoolean(WatchdogPreferences.DE_KEY_OVERLAY_GUARD_LOCK_ENABLED, false)
         val blockEntire = dePrefs.getBoolean(
@@ -336,6 +383,10 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         val historyArmed = historyPref || runCatching {
             BrowserDnsPolicyManager.isHistoryAccountabilityLockActive(applicationContext)
         }.getOrDefault(false)
+        val grayscaleDesired = dePrefs.getBoolean(WatchdogPreferences.DE_KEY_GRAYSCALE_ENABLED, false)
+        val coreTimer = WatchdogPreferences.parseResetTimerStateJson(
+            dePrefs.getString(WatchdogPreferences.DE_KEY_RESET_TIMER_STATE_JSON, null)
+        )
         val selfPkg = applicationContext.packageName.lowercase(Locale.US)
         val tokens = LinkedHashSet<String>()
         tokens.add("focuslock")
@@ -370,9 +421,13 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         overlayBlockEntireScreen = blockEntire
         protectedOverlayTokens = tokens.toSet()
         historyAccountabilityLockArmed = historyArmed
+        grayscaleDesiredEnabled = grayscaleDesired
+        cachedCoreTimerState = coreTimer
 
-        if (!watchdog && !overlay) {
-            dismissShieldOverlayImmediate("both_locks_disarmed")
+        applyDynamicServiceInfo(force = forceUpdateServiceInfo)
+
+        if (!watchdog && !overlay && !historyArmed && !isGrayscaleCoreLockedNow()) {
+            dismissShieldOverlayImmediate("all_locks_disarmed")
         }
     }
 
@@ -381,7 +436,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         val watchArmed = watchdogLockArmed
         val overlayArmed = overlayGuardLockArmed
         val historyArmed = historyAccountabilityLockArmed
-        if (!watchArmed && !overlayArmed && !historyArmed) {
+        val grayscaleLocked = isGrayscaleCoreLockedNow()
+        if (!watchArmed && !overlayArmed && !historyArmed && !grayscaleLocked) {
             if (shieldAttached) {
                 dismissShieldOverlayImmediate("locks_inactive_event")
             }
@@ -404,7 +460,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         if (!isWindowEvent && !isClickEvent) return
 
-        if (eventPkg == GOOGLE_APP_PACKAGE) {
+        if (eventPkg != null && HISTORY_GUARDED_PACKAGES.contains(eventPkg)) {
             if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 lastSettingsPackage = null
                 lastSettingsActivityClass = ""
@@ -414,22 +470,19 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 }
             }
             if (historyArmed && isWindowEvent) {
-                handleGoogleAppEvent(event, eventType)
+                handleHistoryGuardedAppEvent(event, eventPkg, eventType)
             }
             return
         }
 
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPkg != null) {
-            lastGoogleActivityClass = ""
-            lastGoogleClassUpdatedElapsedMs = 0L
+            lastHistoryAppClass.clear()
+            lastHistoryAppClassUpdatedMs.clear()
         }
 
-        if (!watchArmed && !overlayArmed) {
+        if (!watchArmed && !overlayArmed && !historyArmed && !grayscaleLocked) {
             if (shieldAttached) {
                 dismissShieldOverlayImmediate("settings_locks_inactive_event")
-            }
-            if (historyArmed && eventPkg == null && isWindowEvent) {
-                handleGoogleAppEvent(event, eventType)
             }
             return
         }
@@ -453,6 +506,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 selfPkg = selfPkg,
                 watchArmed = watchArmed,
                 overlayArmed = overlayArmed,
+                grayscaleLocked = grayscaleLocked,
                 blockEntireOverlay = overlayBlockEntireScreen,
                 protectedTokens = protectedOverlayTokens
             )
@@ -502,6 +556,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                     scan = scan,
                     watchArmed = watchArmed,
                     overlayArmed = overlayArmed,
+                    historyArmed = historyArmed,
+                    grayscaleLocked = grayscaleLocked,
                     blockEntireOverlay = overlayBlockEntireScreen,
                     protectedTokens = protectedOverlayTokens
                 )
@@ -529,6 +585,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         selfPkg: String,
         watchArmed: Boolean,
         overlayArmed: Boolean,
+        grayscaleLocked: Boolean,
         blockEntireOverlay: Boolean,
         protectedTokens: Set<String>
     ): MatchDecision? {
@@ -550,6 +607,17 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             }
         }
         if (clickedTexts.isEmpty()) return null
+
+        // Pre-emptive Colour Correction click intercept while Grayscale is ON and Core-Timer-locked
+        if (grayscaleLocked && ACCESSIBILITY_SETTINGS_PACKAGES.contains(eventPkg)) {
+            if (GoogleAppGuardMath.isColorCorrectionSettingsScreen(null, clickedTexts)) {
+                return MatchDecision(
+                    surfaceKey = "grayscale_color_correction_click:$eventPkg",
+                    isOverlayGuard = false,
+                    reason = "click_color_correction"
+                )
+            }
+        }
 
         // Pre-emptive Appear-on-Top row click intercept (never blocks normal App Info actions)
         if (overlayArmed && ACCESSIBILITY_SETTINGS_PACKAGES.contains(eventPkg)) {
@@ -805,28 +873,71 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private fun handleGoogleAppEvent(event: AccessibilityEvent, eventType: Int) {
+    private fun handleHistoryGuardedAppEvent(
+        event: AccessibilityEvent,
+        targetPkg: String,
+        eventType: Int
+    ) {
         val nowElapsed = SystemClock.elapsedRealtime()
+        var effectiveClass = ""
+
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val rawClass = event.className?.toString()?.trim().orEmpty()
-            if (rawClass.isNotEmpty() &&
-                !rawClass.startsWith("android.widget.") &&
-                !rawClass.startsWith("android.view.")
-            ) {
-                lastGoogleActivityClass = rawClass
-                lastGoogleClassUpdatedElapsedMs = nowElapsed
+            // Zero-latency fast-path check on (packageName, className) BEFORE any node-tree traversal
+            val fast = GoogleAppGuardMath.evaluateFastPath(targetPkg, rawClass)
+            when (fast.action) {
+                FastPathAction.ALLOW -> {
+                    if (rawClass.isNotEmpty() &&
+                        !rawClass.startsWith("android.widget.") &&
+                        !rawClass.startsWith("android.view.")
+                    ) {
+                        lastHistoryAppClass[targetPkg] = rawClass
+                        lastHistoryAppClassUpdatedMs[targetPkg] = nowElapsed
+                    }
+                    return
+                }
+
+                FastPathAction.BLOCK -> {
+                    bounceHistoryGuardedApp(targetPkg, fast.reason, nowElapsed)
+                    return
+                }
+
+                FastPathAction.INSPECT_TREE -> {
+                    if (rawClass.isNotEmpty() &&
+                        !rawClass.startsWith("android.widget.") &&
+                        !rawClass.startsWith("android.view.")
+                    ) {
+                        lastHistoryAppClass[targetPkg] = rawClass
+                        lastHistoryAppClassUpdatedMs[targetPkg] = nowElapsed
+                        effectiveClass = rawClass
+                    } else {
+                        // Dialog/popup/bottom-sheet over Chrome or GMS: inspect without letting a stale
+                        // ChromeTabbedActivity fast-allow suppress the dialog text check.
+                        effectiveClass = rawClass
+                    }
+                }
+            }
+        } else {
+            val updatedMs = lastHistoryAppClassUpdatedMs[targetPkg] ?: 0L
+            effectiveClass = if (updatedMs > 0L && (nowElapsed - updatedMs) <= CLASS_FRESHNESS_MS) {
+                lastHistoryAppClass[targetPkg].orEmpty()
+            } else {
+                ""
+            }
+            if (effectiveClass.isNotEmpty()) {
+                val cachedFast = GoogleAppGuardMath.evaluateFastPath(targetPkg, effectiveClass)
+                when (cachedFast.action) {
+                    FastPathAction.ALLOW -> return
+                    FastPathAction.BLOCK -> {
+                        bounceHistoryGuardedApp(targetPkg, cachedFast.reason, nowElapsed)
+                        return
+                    }
+                    FastPathAction.INSPECT_TREE -> Unit
+                }
             }
         }
-        val activityClass = if (
-            lastGoogleClassUpdatedElapsedMs > 0L &&
-            (nowElapsed - lastGoogleClassUpdatedElapsedMs) <= CLASS_FRESHNESS_MS
-        ) {
-            lastGoogleActivityClass
-        } else {
-            ""
-        }
 
-        val roots = collectGoogleAppRoots()
+        val roots = collectRootsForPackage(targetPkg)
         if (roots.isEmpty()) return
 
         var blockReason: String? = null
@@ -834,8 +945,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             for (root in roots) {
                 val scan = scanWindowBounded(root)
                 val decision = GoogleAppGuardMath.evaluate(
-                    packageName = GOOGLE_APP_PACKAGE,
-                    activityClassName = activityClass,
+                    packageName = targetPkg,
+                    activityClassName = effectiveClass,
                     nodeTexts = scan.textsLower
                 )
                 if (decision.action == GoogleAppGuardAction.ALLOW && decision.reason.startsWith("gemini_")) {
@@ -852,23 +963,27 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         }
 
         val reason = blockReason ?: return
-        if (!GoogleAppGuardMath.shouldBounce(nowElapsed, lastGoogleBounceElapsedMs)) {
+        bounceHistoryGuardedApp(targetPkg, reason, nowElapsed)
+    }
+
+    private fun bounceHistoryGuardedApp(targetPkg: String, reason: String, nowElapsed: Long) {
+        if (!GoogleAppGuardMath.shouldBounce(nowElapsed, lastHistoryAppBounceElapsedMs)) {
             return
         }
         performGlobalAction(GLOBAL_ACTION_HOME)
-        lastGoogleActivityClass = ""
-        lastGoogleClassUpdatedElapsedMs = 0L
-        lastGoogleBounceElapsedMs = nowElapsed
+        lastHistoryAppClass.remove(targetPkg)
+        lastHistoryAppClassUpdatedMs.remove(targetPkg)
+        lastHistoryAppBounceElapsedMs = nowElapsed
 
-        val logKey = "google_guard:$reason"
+        val logKey = "history_guard:$targetPkg:$reason"
         if (lastLoggedKey != logKey || (nowElapsed - lastLogElapsedMs) >= LOG_RATE_LIMIT_MS) {
             lastLoggedKey = logKey
             lastLogElapsedMs = nowElapsed
-            Log.i(TAG, "Google App guard bounced to HOME (reason=$reason)")
+            Log.i(TAG, "History guard ($targetPkg) bounced to HOME (reason=$reason)")
         }
     }
 
-    private fun collectGoogleAppRoots(): List<AccessibilityNodeInfo> {
+    private fun collectRootsForPackage(targetPkg: String): List<AccessibilityNodeInfo> {
         val result = ArrayList<AccessibilityNodeInfo>(2)
         val interactiveWindows = runCatching { windows }.getOrNull()
         if (!interactiveWindows.isNullOrEmpty()) {
@@ -880,7 +995,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                     continue
                 }
                 val root = runCatching { win.root }.getOrNull() ?: continue
-                if (root.packageName?.toString() == GOOGLE_APP_PACKAGE) {
+                if (root.packageName?.toString() == targetPkg) {
                     result.add(root)
                 } else {
                     recycleQuietly(root)
@@ -890,7 +1005,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         if (result.isEmpty()) {
             val fallback = runCatching { rootInActiveWindow }.getOrNull()
             if (fallback != null) {
-                if (fallback.packageName?.toString() == GOOGLE_APP_PACKAGE) {
+                if (fallback.packageName?.toString() == targetPkg) {
                     result.add(fallback)
                 } else {
                     recycleQuietly(fallback)
@@ -965,6 +1080,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         scan: WindowScanResult,
         watchArmed: Boolean,
         overlayArmed: Boolean,
+        historyArmed: Boolean,
+        grayscaleLocked: Boolean,
         blockEntireOverlay: Boolean,
         protectedTokens: Set<String>
     ): MatchDecision? {
@@ -1080,12 +1197,43 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             }
         }
 
+        // Surface D: Settings -> Google activity/history deletion guard (History Accountability Lock)
+        if (historyArmed && ACCESSIBILITY_SETTINGS_PACKAGES.contains(windowPkg)) {
+            val historyDecision = GoogleAppGuardMath.evaluate(
+                packageName = windowPkg,
+                activityClassName = activityClassLower,
+                nodeTexts = texts
+            )
+            if (historyDecision.action == GoogleAppGuardAction.BLOCK) {
+                return MatchDecision(
+                    surfaceKey = "history_settings:$windowPkg",
+                    isOverlayGuard = false,
+                    reason = historyDecision.reason
+                )
+            }
+        }
+
+        // Surface E: Colour/Color correction guard while Grayscale is ON and Core-Timer-locked
+        if (grayscaleLocked && ACCESSIBILITY_SETTINGS_PACKAGES.contains(windowPkg)) {
+            if (GoogleAppGuardMath.isColorCorrectionSettingsScreen(activityClassLower, texts)) {
+                return MatchDecision(
+                    surfaceKey = "grayscale_color_correction:$windowPkg",
+                    isOverlayGuard = false,
+                    reason = "color_correction_settings"
+                )
+            }
+        }
+
         return null
     }
 
     private fun triggerGuardBounce(decision: MatchDecision) {
         // Attach the opaque touch-eating shield immediately — even during the 120ms action throttle
         showShieldOverlayImmediate(decision.surfaceKey)
+
+        if (decision.surfaceKey.startsWith("grayscale_color_correction")) {
+            runCatching { ZenRuleManager.reconcileGrayscaleIfLocked(applicationContext) }
+        }
 
         val now = SystemClock.elapsedRealtime()
         val elapsedSinceLast = now - lastBounceElapsedMs
@@ -1103,17 +1251,32 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         if (lastLoggedKey != logKey || (now - lastLogElapsedMs) >= LOG_RATE_LIMIT_MS) {
             lastLoggedKey = logKey
             lastLogElapsedMs = now
-            if (decision.isOverlayGuard) {
-                val modeLabel = if (overlayBlockEntireScreen) "entire_screen" else "protected_only"
-                Log.i(
-                    TAG,
-                    "Overlay guard blocked Appear-on-top Settings (mode=$modeLabel, action=HOME+SHIELD, reason=${decision.reason})"
-                )
-            } else {
-                Log.i(
-                    TAG,
-                    "Watchdog self-defense blocked Accessibility Settings (action=HOME+SHIELD, reason=${decision.reason})"
-                )
+            when {
+                decision.isOverlayGuard -> {
+                    val modeLabel = if (overlayBlockEntireScreen) "entire_screen" else "protected_only"
+                    Log.i(
+                        TAG,
+                        "Overlay guard blocked Appear-on-top Settings (mode=$modeLabel, action=HOME+SHIELD, reason=${decision.reason})"
+                    )
+                }
+                decision.surfaceKey.startsWith("grayscale_color_correction") -> {
+                    Log.i(
+                        TAG,
+                        "Grayscale guard blocked Colour correction Settings & re-asserted daltonizer (reason=${decision.reason})"
+                    )
+                }
+                decision.surfaceKey.startsWith("history_settings") -> {
+                    Log.i(
+                        TAG,
+                        "History guard blocked Settings Google Activity screen (reason=${decision.reason})"
+                    )
+                }
+                else -> {
+                    Log.i(
+                        TAG,
+                        "Watchdog self-defense blocked Accessibility Settings (action=HOME+SHIELD, reason=${decision.reason})"
+                    )
+                }
             }
         }
     }

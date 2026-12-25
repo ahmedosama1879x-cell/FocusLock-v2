@@ -3,6 +3,7 @@ package com.focuslock.app
 import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import android.os.UserManager
 import android.provider.Settings
 import android.util.Log
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import com.focuslock.app.domain.ResetTimerMath
 import com.focuslock.app.domain.ResetTimerPreset
 import com.focuslock.app.domain.ResetTimerState
 import com.focuslock.app.domain.ScheduleCodec
@@ -91,7 +93,9 @@ object WatchdogPreferences {
     private const val DE_KEY_SCHEDULE_RULES_SERIALIZED = "schedule_rules_serialized"
     private const val DE_KEY_SCHEDULE_TARGET_PACKAGES = "schedule_target_packages"
     private const val DE_KEY_SCHEDULE_APPLIED_ACTIVE = "schedule_applied_active"
-    private const val DE_KEY_RESET_TIMER_STATE_JSON = "reset_timer_state_json"
+    internal const val DE_KEY_RESET_TIMER_STATE_JSON = "reset_timer_state_json"
+    internal const val DE_KEY_GRAYSCALE_ENABLED = "grayscale_shield_enabled"
+    internal const val DE_KEY_ZEN_SHIELD_ENABLED = "zen_shield_enabled"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -1536,32 +1540,90 @@ object WatchdogPreferences {
             "scheduleAppliedActive"
         )
 
+    fun parseResetTimerStateJson(raw: String?): ResetTimerState? {
+        if (raw.isNullOrBlank()) return null
+        return try {
+            val obj = JSONObject(raw)
+            val presetName = obj.optString("preset", "")
+            val preset = ResetTimerPreset.entries.firstOrNull { it.name == presetName }
+                ?: return null
+            val durationMs = obj.optLong("durationMs", preset.durationMs)
+            if (durationMs <= 0L) return null
+            ResetTimerState(
+                preset = preset,
+                durationMs = durationMs,
+                startedElapsedMs = obj.optLong("startedElapsedMs", 0L),
+                startedWallMs = obj.optLong("startedWallMs", 0L),
+                startedBootCount = obj.optInt("startedBootCount", BOOT_COUNT_UNSET),
+                active = obj.optBoolean("active", false)
+            )
+        } catch (e: Exception) {
+            Log.w(SHIELD_TAG, "Failed to parse resetTimerState from DE storage", e)
+            null
+        }
+    }
+
     fun getResetTimerStateDirectBoot(context: Context): ResetTimerState? {
         val appContext = context.applicationContext
         synchronized(prefsLock) {
             val dePrefs = getDeviceProtectedContext(appContext)
                 .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
-            val raw = dePrefs.getString(DE_KEY_RESET_TIMER_STATE_JSON, null)
-            if (raw.isNullOrBlank()) return null
-            return try {
-                val obj = JSONObject(raw)
-                val presetName = obj.optString("preset", "")
-                val preset = ResetTimerPreset.entries.firstOrNull { it.name == presetName }
-                    ?: return null
-                val durationMs = obj.optLong("durationMs", preset.durationMs)
-                if (durationMs <= 0L) return null
-                ResetTimerState(
-                    preset = preset,
-                    durationMs = durationMs,
-                    startedElapsedMs = obj.optLong("startedElapsedMs", 0L),
-                    startedWallMs = obj.optLong("startedWallMs", 0L),
-                    startedBootCount = obj.optInt("startedBootCount", BOOT_COUNT_UNSET),
-                    active = obj.optBoolean("active", false)
-                )
-            } catch (e: Exception) {
-                Log.w(SHIELD_TAG, "Failed to parse resetTimerState from DE storage", e)
-                null
-            }
+            return parseResetTimerStateJson(dePrefs.getString(DE_KEY_RESET_TIMER_STATE_JSON, null))
+        }
+    }
+
+    fun getCoreTimerRemainingMsDirectBoot(context: Context): Long {
+        val appContext = context.applicationContext
+        val state = getResetTimerStateDirectBoot(appContext) ?: return 0L
+        return ResetTimerMath.remainingMs(
+            state = state,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            nowWallMs = System.currentTimeMillis(),
+            currentBootCount = getCurrentBootCount(appContext)
+        )
+    }
+
+    fun isCoreTimerArmedDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val state = getResetTimerStateDirectBoot(appContext)
+        return ResetTimerMath.isCoreTimerArmed(
+            state = state,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            nowWallMs = System.currentTimeMillis(),
+            currentBootCount = getCurrentBootCount(appContext)
+        )
+    }
+
+    fun isGrayscaleEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_GRAYSCALE_ENABLED, defaultValue = false)
+
+    fun setGrayscaleEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_GRAYSCALE_ENABLED, enabled, "grayscaleEnabled")
+
+    fun isZenShieldEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_ZEN_SHIELD_ENABLED, defaultValue = false)
+
+    fun setZenShieldEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_ZEN_SHIELD_ENABLED, enabled, "zenShieldEnabled")
+
+    fun clearLegacyHistoryLockTimerDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val hasStale = dePrefs.contains(DE_KEY_HISTORY_LOCK_BOOT_COUNT) ||
+                dePrefs.contains(DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS) ||
+                dePrefs.contains(DE_KEY_HISTORY_LOCK_TARGET_WALL_MS) ||
+                dePrefs.contains(DE_KEY_HISTORY_LOCK_STARTED_WALL_MS) ||
+                dePrefs.contains(DE_KEY_HISTORY_LOCK_DURATION_MS)
+            if (!hasStale) return true
+            return dePrefs.edit()
+                .remove(DE_KEY_HISTORY_LOCK_BOOT_COUNT)
+                .remove(DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS)
+                .remove(DE_KEY_HISTORY_LOCK_TARGET_WALL_MS)
+                .remove(DE_KEY_HISTORY_LOCK_STARTED_WALL_MS)
+                .remove(DE_KEY_HISTORY_LOCK_DURATION_MS)
+                .commit()
         }
     }
 

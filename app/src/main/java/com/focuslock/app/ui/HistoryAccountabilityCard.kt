@@ -1,7 +1,6 @@
 package com.focuslock.app.ui
 
 import android.content.Context
-import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -11,10 +10,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -26,9 +26,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.focuslock.app.BrowserDnsPolicyManager
 import com.focuslock.app.HistoryAccountabilityLockState
-import com.focuslock.app.domain.CooldownMath
+import com.focuslock.app.WatchdogPreferences
 import com.focuslock.app.ui.components.TacticalCard
 import com.focuslock.app.ui.theme.HudMood
 import com.focuslock.app.ui.theme.LocalTacticalPalette
@@ -38,207 +41,161 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val HISTORY_LOCK_CHIPS = listOf(
-    "1h" to 3_600_000L,
-    "24h" to 86_400_000L,
-    "3d" to 259_200_000L,
-    "7d" to 604_800_000L
-)
 private val HistoryCardShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Bounded History Accountability Lock card: enforces Chrome history retention + activity-page
- * blocks + Gemini-safe Google App guard with a Direct-Boot monotonic + wall-clock timer
- * (max 30d, zero FOREVER locks, upward-only extend, no early cancel while locked).
+ * Standard Core-Timer-locked History Accountability toggle card:
+ * - Free to toggle ON or OFF when the Monotonic Core Timer is disarmed.
+ * - Upward-only tighten when the Monotonic Core Timer is armed (can turn ON, cannot turn OFF
+ *   until the Core Timer expires, showing the standard LOCKED ON badge).
  */
 @Composable
 internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boolean) {
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val lockState = remember { mutableStateOf(HistoryAccountabilityLockState()) }
-    val snapshotElapsedState = remember { mutableLongStateOf(0L) }
-    val liveRemainingState = remember { mutableLongStateOf(0L) }
-    val selectedDurationState = remember { mutableLongStateOf(clampHistoryDuration(3_600_000L)) }
     val busyState = remember { mutableStateOf(false) }
     val feedbackState = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     LaunchedEffect(appContext, isDeviceOwner) {
-        val loaded = withContext(Dispatchers.IO) { BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext) }
-        lockState.value = loaded
-        snapshotElapsedState.longValue = SystemClock.elapsedRealtime()
-        liveRemainingState.longValue = loaded.remainingMs
+        lockState.value = withContext(Dispatchers.IO) {
+            BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
+        }
     }
 
-    val snapshotRemaining = lockState.value.remainingMs
-    val snapshotElapsed = snapshotElapsedState.longValue
-    LaunchedEffect(lockState.value.isPolicyArmed, snapshotRemaining, snapshotElapsed) {
-        if (!lockState.value.isPolicyArmed || snapshotRemaining <= 0L) {
-            liveRemainingState.longValue = 0L
-            return@LaunchedEffect
+    DisposableEffect(lifecycleOwner, appContext) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch(Dispatchers.IO) {
+                    val refreshed = BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
+                    withContext(Dispatchers.Main) { lockState.value = refreshed }
+                }
+            }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(lockState.value.isCoreTimerArmed) {
+        if (!lockState.value.isCoreTimerArmed) return@LaunchedEffect
         while (true) {
-            val elapsed = (SystemClock.elapsedRealtime() - snapshotElapsed).coerceAtLeast(0L)
-            val left = (snapshotRemaining - elapsed).coerceAtLeast(0L)
-            liveRemainingState.longValue = left
-            if (left <= 0L) {
-                val refreshed = withContext(Dispatchers.IO) { BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext) }
+            delay(1_000L)
+            val stillArmed = withContext(Dispatchers.IO) {
+                WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
+            }
+            if (!stillArmed) {
+                val refreshed = withContext(Dispatchers.IO) {
+                    BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
+                }
                 lockState.value = refreshed
-                snapshotElapsedState.longValue = SystemClock.elapsedRealtime()
-                liveRemainingState.longValue = refreshed.remainingMs
                 break
             }
-            delay(1_000L)
         }
     }
 
     val isPolicyArmed = isDeviceOwner && lockState.value.isPolicyArmed
-    val liveRemainingMs = if (isPolicyArmed) liveRemainingState.longValue else 0L
-    val isLockedBounded = isPolicyArmed && liveRemainingMs > 0L
-    val selectedDur = clampHistoryDuration(selectedDurationState.longValue)
-    val canExtendUpward = isLockedBounded && CooldownMath.isUpwardRatchet(selectedDur, liveRemainingMs)
+    val isCoreTimerArmed = lockState.value.isCoreTimerArmed
+    val isLockedOn = isPolicyArmed && isCoreTimerArmed
+    val switchEnabled = isDeviceOwner && !busyState.value && !isLockedOn
+
     val mood = when {
         !isDeviceOwner -> HudMood.RESET
-        isLockedBounded -> HudMood.LOCKED
+        isLockedOn -> HudMood.LOCKED
         isPolicyArmed -> HudMood.FOCUS
         else -> HudMood.READY
     }
     val accent = LocalTacticalPalette.current.accentFor(mood)
     val badge = when {
         !isDeviceOwner -> "NOT DEVICE OWNER"
-        isLockedBounded -> "LOCKED · BOUNDED"
-        isPolicyArmed -> "ARMED · EXPIRED"
-        else -> "UNLOCKED"
+        isLockedOn -> "LOCKED ON"
+        isPolicyArmed -> "ARMED"
+        else -> "OFF"
     }
+    val badgeColor = if (isLockedOn) TacticalTokens.AccentLocked else accent
 
     TacticalCard(
         mood = mood,
         containerColor = TacticalTokens.BgSurface,
-        borderColor = if (isLockedBounded) accent.copy(alpha = 0.55f) else TacticalTokens.BorderHairline,
+        borderColor = if (isLockedOn) TacticalTokens.AccentLocked.copy(alpha = 0.55f) else TacticalTokens.BorderHairline,
         contentPadding = PaddingValues(TacticalTokens.CardPadding)
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {
-            ShieldCardHeader("HISTORY ACCOUNTABILITY", badge, accent, lockedIcon = isLockedBounded || isPolicyArmed)
-            Column(
-                Modifier
+            ShieldCardHeader(
+                title = "HISTORY ACCOUNTABILITY",
+                badge = badge,
+                accent = accent,
+                lockedIcon = isLockedOn || isPolicyArmed,
+                badgeColor = badgeColor
+            )
+            Row(
+                modifier = Modifier
                     .fillMaxWidth()
                     .clip(HistoryCardShape)
                     .background(TacticalTokens.BgElevated)
                     .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, HistoryCardShape)
                     .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
                         text = when {
                             !isDeviceOwner -> "Device Owner inactive"
-                            isLockedBounded -> "HISTORY & GOOGLE GUARD ACTIVE"
-                            isPolicyArmed -> "Policy active · timer expired"
-                            else -> "Bounded history + Gemini-safe guard"
+                            isLockedOn -> "LOCKED ON · Core Timer active"
+                            isPolicyArmed -> "Chrome, Google App & GMS guarded"
+                            isCoreTimerArmed -> "Core Timer active · toggle ON to lock"
+                            else -> "History + Gemini-safe guard"
                         },
-                        color = TacticalTokens.TextPrimary,
+                        color = if (isLockedOn) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        overflow = TextOverflow.Ellipsis
                     )
-                    if (isLockedBounded) {
-                        Text(
-                            text = formatBoundedRemaining(liveRemainingMs),
-                            color = TacticalTokens.AccentLocked,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(start = 8.dp)
-                        )
-                    }
+                    Text(
+                        text = if (isLockedOn) {
+                            "Cannot disable until Monotonic Core Timer expires."
+                        } else {
+                            "Chrome Incognito/Guest/Delete OFF · Blocks myactivity, Chrome History & Google App (Gemini safe)."
+                        },
+                        color = TacticalTokens.TextSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 3
+                    )
                 }
-                Text(
-                    text = if (isLockedBounded) {
-                        "Bounded lock active (max 30d). Upward-only extend; no early cancel."
-                    } else {
-                        "Chrome Save ON · Delete/Incognito/Guest OFF · Blocks myactivity & Google App history (Gemini safe)."
-                    },
-                    color = TacticalTokens.TextSecondary,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 3
-                )
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                HISTORY_LOCK_CHIPS.forEach { (label, ms) ->
-                    val clamped = clampHistoryDuration(ms)
-                    val chipEnabled = !busyState.value && (!isLockedBounded || CooldownMath.isUpwardRatchet(clamped, liveRemainingMs))
-                    ShieldChip(
-                        label = label,
-                        selected = selectedDur == clamped && chipEnabled,
-                        accent = accent,
-                        enabled = chipEnabled,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        selectedDurationState.longValue = clamped
-                        feedbackState.value = null
-                    }
-                }
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val primaryLabel = when {
-                    busyState.value -> "APPLYING..."
-                    isLockedBounded && canExtendUpward -> "EXTEND LOCK"
-                    isLockedBounded -> "RE-VERIFY LOCK"
-                    isPolicyArmed -> "LOCK WITH TIMER"
-                    else -> "APPLY HISTORY LOCK"
-                }
-                ShieldActionButton(primaryLabel, accent, !busyState.value && isDeviceOwner, Modifier.weight(1f)) {
-                    val dur = clampHistoryDuration(selectedDurationState.longValue)
-                    busyState.value = true
-                    feedbackState.value = null
-                    scope.launch(Dispatchers.IO) {
-                        val outcome = runCatching {
-                            val res = BrowserDnsPolicyManager.applyHistoryAccountabilityLock(appContext, dur)
-                            res to BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
-                        }
-                        withContext(Dispatchers.Main) {
-                            busyState.value = false
-                            outcome.onSuccess { (res, refreshed) ->
-                                lockState.value = refreshed
-                                snapshotElapsedState.longValue = SystemClock.elapsedRealtime()
-                                liveRemainingState.longValue = refreshed.remainingMs
-                                feedbackState.value = (res.errorMessage ?: res.noticeMessage ?: "Updated.") to !res.success
-                            }.onFailure { err ->
-                                feedbackState.value = (err.localizedMessage ?: "History lock update failed.") to true
-                            }
-                        }
-                    }
-                }
-                if (isPolicyArmed && !isLockedBounded) {
-                    ShieldActionButton("CLEAR", TacticalTokens.TextSecondary, !busyState.value && isDeviceOwner, Modifier.weight(0.55f)) {
+                Switch(
+                    checked = isPolicyArmed,
+                    enabled = switchEnabled,
+                    onCheckedChange = { nextEnabled ->
                         busyState.value = true
                         feedbackState.value = null
                         scope.launch(Dispatchers.IO) {
                             val outcome = runCatching {
-                                val res = BrowserDnsPolicyManager.setHistoryAccountabilityLock(appContext, enabled = false)
+                                val res = BrowserDnsPolicyManager.setHistoryAccountabilityLock(
+                                    context = appContext,
+                                    enabled = nextEnabled
+                                )
                                 res to BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
                             }
                             withContext(Dispatchers.Main) {
                                 busyState.value = false
                                 outcome.onSuccess { (res, refreshed) ->
                                     lockState.value = refreshed
-                                    snapshotElapsedState.longValue = SystemClock.elapsedRealtime()
-                                    liveRemainingState.longValue = refreshed.remainingMs
-                                    feedbackState.value = (res.errorMessage ?: res.noticeMessage ?: "Cleared.") to !res.success
+                                    feedbackState.value = (res.errorMessage ?: res.noticeMessage ?: "Updated.") to !res.success
                                 }.onFailure { err ->
-                                    feedbackState.value = (err.localizedMessage ?: "Failed to clear history lock.") to true
+                                    feedbackState.value = (err.localizedMessage ?: "History lock update failed.") to true
                                 }
                             }
                         }
                     }
-                }
+                )
             }
             ShieldFeedbackLine(feedbackState.value)
         }
     }
 }
-
-private fun clampHistoryDuration(durationMs: Long): Long =
-    durationMs.coerceIn(1L, BrowserDnsPolicyManager.HISTORY_LOCK_MAX_DURATION_MS)

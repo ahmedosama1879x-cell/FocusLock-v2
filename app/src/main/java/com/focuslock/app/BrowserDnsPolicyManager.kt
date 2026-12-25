@@ -11,7 +11,6 @@ import android.content.pm.ResolveInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.os.UserManager
 import android.provider.Settings
 import android.provider.Telephony
@@ -20,7 +19,8 @@ import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import androidx.compose.runtime.Immutable
-import com.focuslock.app.domain.CooldownMath
+import com.focuslock.app.domain.CoreTimerToggleDecision
+import com.focuslock.app.domain.ResetTimerMath
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -28,12 +28,10 @@ import java.util.Locale
 @Immutable
 data class HistoryAccountabilityLockState(
     val isPolicyArmed: Boolean = false,
-    val remainingMs: Long = 0L,
-    val targetWallMs: Long = 0L,
-    val durationMs: Long = 0L
+    val isCoreTimerArmed: Boolean = false,
+    val coreTimerRemainingMs: Long = 0L
 ) {
-    val isTimerActive: Boolean get() = remainingMs > 0L
-    val isLockedBounded: Boolean get() = isPolicyArmed && remainingMs > 0L
+    val isLockedOn: Boolean get() = isPolicyArmed && isCoreTimerArmed
 }
 
 @Immutable
@@ -210,7 +208,14 @@ object BrowserDnsPolicyManager {
         "myactivity.google.com",
         "activitycontrols.google.com",
         "myaccount.google.com/activitycontrols",
-        "myaccount.google.com/data-and-privacy"
+        "myaccount.google.com/data-and-privacy",
+        "chrome://history",
+        "chrome://settings/clearBrowserData"
+    )
+
+    private val HISTORY_ACCOUNTABILITY_CORE_URLS: List<String> = listOf(
+        "myactivity.google.com",
+        "activitycontrols.google.com"
     )
 
     private val HISTORY_ACCOUNTABILITY_PROTECTED_URLS: Set<String> = setOf(
@@ -1996,7 +2001,10 @@ object BrowserDnsPolicyManager {
             ?: emptyList()
     }
 
-    private fun isHistoryAccountabilityBundleActive(bundle: Bundle?): Boolean {
+    private fun isHistoryAccountabilityBundleActive(
+        bundle: Bundle?,
+        requireAllUrls: Boolean = false
+    ): Boolean {
         if (bundle == null || bundle.isEmpty) return false
         val historySaved = bundle.containsKey(CHROME_PREF_SAVING_HISTORY_DISABLED) &&
             !bundle.getBoolean(CHROME_PREF_SAVING_HISTORY_DISABLED, true)
@@ -2007,81 +2015,39 @@ object BrowserDnsPolicyManager {
             !bundle.getBoolean(CHROME_PREF_GUEST_MODE_ENABLED, true)
         if (!historySaved || !deleteBlocked || !incognitoBlocked || !guestBlocked) return false
         val currentRules = readBundleBlocklist(bundle).mapTo(HashSet()) { it.lowercase(Locale.US) }
-        return HISTORY_ACCOUNTABILITY_URL_BLOCKLIST.all { it.lowercase(Locale.US) in currentRules }
+        val expected = if (requireAllUrls) {
+            HISTORY_ACCOUNTABILITY_URL_BLOCKLIST
+        } else {
+            HISTORY_ACCOUNTABILITY_CORE_URLS
+        }
+        return expected.all { it.lowercase(Locale.US) in currentRules }
     }
-
-    const val HISTORY_LOCK_DEFAULT_DURATION_MS: Long = 3_600_000L
-    const val HISTORY_LOCK_MAX_DURATION_MS: Long = 30L * 24L * 60L * 60L * 1_000L
 
     fun getHistoryAccountabilityLockState(context: Context): HistoryAccountabilityLockState {
         val appContext = context.applicationContext
+        // Gracefully clean up any stale M17C standalone History timer timestamps on upgrade
+        WatchdogPreferences.clearLegacyHistoryLockTimerDirectBoot(appContext)
         val armed = isHistoryAccountabilityLockActive(appContext)
-        val dePrefs = WatchdogPreferences.getDirectBootSharedPreferences(appContext)
-        val remaining = readHistoryLockRemainingMsFromPrefs(appContext, dePrefs)
-        val targetWall = dePrefs.getLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_WALL_MS, 0L)
-        val duration = dePrefs.getLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_DURATION_MS, 0L)
+        val coreRemainingMs = WatchdogPreferences.getCoreTimerRemainingMsDirectBoot(appContext)
         return HistoryAccountabilityLockState(
             isPolicyArmed = armed,
-            remainingMs = if (armed) remaining else 0L,
-            targetWallMs = if (armed && remaining > 0L) targetWall else 0L,
-            durationMs = if (armed && remaining > 0L) duration else 0L
-        )
-    }
-
-    private fun readHistoryLockRemainingMsFromPrefs(
-        appContext: Context,
-        dePrefs: android.content.SharedPreferences
-    ): Long {
-        val storedBootCount = dePrefs.getInt(
-            WatchdogPreferences.DE_KEY_HISTORY_LOCK_BOOT_COUNT,
-            WatchdogPreferences.BOOT_COUNT_UNSET
-        )
-        val targetElapsed = dePrefs.getLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS, 0L)
-        val targetWall = dePrefs.getLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_WALL_MS, 0L)
-        val startedWall = dePrefs.getLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_STARTED_WALL_MS, 0L)
-        val duration = dePrefs.getLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_DURATION_MS, 0L)
-        if (targetElapsed <= 0L && targetWall <= 0L && startedWall <= 0L) return 0L
-        return CooldownMath.remainingMs(
-            recordBootCount = storedBootCount,
-            currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext),
-            bootCountUnset = WatchdogPreferences.BOOT_COUNT_UNSET,
-            targetElapsedMs = targetElapsed,
-            targetWallMs = targetWall,
-            startedWallMs = startedWall,
-            durationMs = duration.coerceIn(0L, HISTORY_LOCK_MAX_DURATION_MS),
-            maxDurationMs = HISTORY_LOCK_MAX_DURATION_MS,
-            nowElapsedMs = SystemClock.elapsedRealtime(),
-            nowWallMs = System.currentTimeMillis()
+            isCoreTimerArmed = coreRemainingMs > 0L,
+            coreTimerRemainingMs = coreRemainingMs
         )
     }
 
     private fun persistHistoryLockDirectBoot(
         appContext: Context,
-        enabled: Boolean,
-        durationMs: Long?,
-        updateTimer: Boolean
+        enabled: Boolean
     ) {
-        val editor = WatchdogPreferences.getDirectBootSharedPreferences(appContext).edit()
+        WatchdogPreferences.getDirectBootSharedPreferences(appContext).edit()
             .putBoolean(WatchdogPreferences.DE_KEY_HISTORY_ACCOUNTABILITY_LOCK_ENABLED, enabled)
-        if (!enabled) {
-            editor
-                .putInt(WatchdogPreferences.DE_KEY_HISTORY_LOCK_BOOT_COUNT, WatchdogPreferences.BOOT_COUNT_UNSET)
-                .putLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS, 0L)
-                .putLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_WALL_MS, 0L)
-                .putLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_STARTED_WALL_MS, 0L)
-                .putLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_DURATION_MS, 0L)
-        } else if (updateTimer && durationMs != null && durationMs in 1L..HISTORY_LOCK_MAX_DURATION_MS) {
-            val nowElapsed = SystemClock.elapsedRealtime()
-            val nowWall = System.currentTimeMillis()
-            val bootCount = WatchdogPreferences.getCurrentBootCount(appContext)
-            editor
-                .putInt(WatchdogPreferences.DE_KEY_HISTORY_LOCK_BOOT_COUNT, bootCount)
-                .putLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS, nowElapsed + durationMs)
-                .putLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_WALL_MS, nowWall + durationMs)
-                .putLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_STARTED_WALL_MS, nowWall)
-                .putLong(WatchdogPreferences.DE_KEY_HISTORY_LOCK_DURATION_MS, durationMs)
-        }
-        editor.commit()
+            .remove(WatchdogPreferences.DE_KEY_HISTORY_LOCK_BOOT_COUNT)
+            .remove(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS)
+            .remove(WatchdogPreferences.DE_KEY_HISTORY_LOCK_TARGET_WALL_MS)
+            .remove(WatchdogPreferences.DE_KEY_HISTORY_LOCK_STARTED_WALL_MS)
+            .remove(WatchdogPreferences.DE_KEY_HISTORY_LOCK_DURATION_MS)
+            .commit()
     }
 
     fun isHistoryAccountabilityLockActive(context: Context): Boolean {
@@ -2093,19 +2059,15 @@ object BrowserDnsPolicyManager {
         val bundle = runCatching {
             dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
         }.getOrNull()
-        return isHistoryAccountabilityBundleActive(bundle)
+        return isHistoryAccountabilityBundleActive(bundle, requireAllUrls = false)
     }
 
-    fun applyHistoryAccountabilityLock(
-        context: Context,
-        durationMs: Long = HISTORY_LOCK_DEFAULT_DURATION_MS
-    ): BrowserDnsMutationResult =
-        setHistoryAccountabilityLock(context, enabled = true, durationMs = durationMs)
+    fun applyHistoryAccountabilityLock(context: Context): BrowserDnsMutationResult =
+        setHistoryAccountabilityLock(context, enabled = true)
 
     fun setHistoryAccountabilityLock(
         context: Context,
         enabled: Boolean,
-        durationMs: Long = HISTORY_LOCK_DEFAULT_DURATION_MS,
         forceEmergencyClear: Boolean = false
     ): BrowserDnsMutationResult {
         val appContext = context.applicationContext
@@ -2129,28 +2091,27 @@ object BrowserDnsPolicyManager {
                 errorMessage = "Google Chrome (com.android.chrome) is not installed."
             )
         }
-        if (enabled && durationMs !in 1L..HISTORY_LOCK_MAX_DURATION_MS) {
-            return BrowserDnsMutationResult(
-                success = false,
-                isArmed = isHistoryAccountabilityLockActive(appContext),
-                errorMessage = "Bounded duration must be between 1 ms and 30 days."
-            )
-        }
         val admin = AppSuspensionManager.getAdminComponent(appContext)
 
         synchronized(chromePolicyLock) {
-            val dePrefs = WatchdogPreferences.getDirectBootSharedPreferences(appContext)
-            val existingRemainingMs = readHistoryLockRemainingMsFromPrefs(appContext, dePrefs)
+            WatchdogPreferences.clearLegacyHistoryLockTimerDirectBoot(appContext)
             val previousBundle = runCatching {
                 dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
             }.getOrNull() ?: Bundle()
-            val wasArmed = isHistoryAccountabilityBundleActive(previousBundle)
+            val wasArmed = isHistoryAccountabilityBundleActive(previousBundle, requireAllUrls = false)
+            val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
 
-            if (!enabled && !forceEmergencyClear && wasArmed && existingRemainingMs > 0L) {
+            val toggleDecision = ResetTimerMath.evaluateCoreTimerLockedToggle(
+                currentlyEnabled = wasArmed,
+                requestedEnabled = enabled,
+                coreTimerArmed = coreTimerArmed,
+                forceEmergencyClear = forceEmergencyClear
+            )
+            if (toggleDecision == CoreTimerToggleDecision.REJECT_CORE_TIMER_LOCKED) {
                 return BrowserDnsMutationResult(
                     success = false,
                     isArmed = true,
-                    errorMessage = "Bounded History Lock is active. Cannot clear early (use Emergency Recovery)."
+                    errorMessage = "History Accountability is LOCKED ON until the Monotonic Core Timer expires."
                 )
             }
 
@@ -2190,7 +2151,7 @@ object BrowserDnsPolicyManager {
                 val applied = runCatching {
                     dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
                 }.getOrNull()
-                val activeNow = isHistoryAccountabilityBundleActive(applied)
+                val activeNow = isHistoryAccountabilityBundleActive(applied, requireAllUrls = enabled)
                 if (activeNow != enabled) {
                     runCatching {
                         dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, previousBundle)
@@ -2205,27 +2166,19 @@ object BrowserDnsPolicyManager {
                         }
                     )
                 } else {
-                    val shouldUpdateTimer = enabled && (
-                        !wasArmed || existingRemainingMs <= 0L || CooldownMath.isUpwardRatchet(durationMs, existingRemainingMs)
-                    )
-                    persistHistoryLockDirectBoot(
-                        appContext = appContext,
-                        enabled = enabled,
-                        durationMs = durationMs,
-                        updateTimer = shouldUpdateTimer
-                    )
-                    Log.i(TAG, "setHistoryAccountabilityLock($enabled, updateTimer=$shouldUpdateTimer): applied & verified")
+                    persistHistoryLockDirectBoot(appContext = appContext, enabled = enabled)
+                    Log.i(TAG, "setHistoryAccountabilityLock($enabled): applied & verified")
                     BrowserDnsMutationResult(
                         success = true,
                         isArmed = enabled,
-                        noticeMessage = when {
-                            !enabled -> "History Accountability Lock cleared."
-                            wasArmed && existingRemainingMs > 0L && !shouldUpdateTimer ->
-                                "History Lock verified — active timer preserved (upward-only extend)."
-                            wasArmed && existingRemainingMs > 0L ->
-                                "History Accountability Lock extended."
-                            else ->
-                                "History Accountability Lock active — bounded timer armed."
+                        noticeMessage = if (enabled) {
+                            if (coreTimerArmed) {
+                                "History Accountability ON (LOCKED ON until Core Timer expires)."
+                            } else {
+                                "History Accountability ON (Chrome, Google App & GMS guarded)."
+                            }
+                        } else {
+                            "History Accountability OFF."
                         }
                     )
                 }

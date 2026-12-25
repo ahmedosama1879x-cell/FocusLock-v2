@@ -1,8 +1,6 @@
 package com.focuslock.app.ui
 
 import android.content.Context
-import android.content.Intent
-import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,7 +17,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,21 +33,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.focuslock.app.BrowserDnsPolicyManager
 import com.focuslock.app.ObservedPrivateDnsState
 import com.focuslock.app.PrivateDnsManager
 import com.focuslock.app.PrivateDnsPolicyState
-import com.focuslock.app.ZenRuleManager
-import com.focuslock.app.ZenRuleStatus
 import com.focuslock.app.domain.PrivateDnsMode
 import com.focuslock.app.domain.PrivateDnsPolicyMath
-import com.focuslock.app.domain.ZenEffectSpec
-import com.focuslock.app.domain.ZenEvaluationResult
-import com.focuslock.app.domain.ZenInterruptionTier
-import com.focuslock.app.domain.ZenRulePolicyMath
 import com.focuslock.app.ui.components.PixelBoltSprite
 import com.focuslock.app.ui.components.PixelLockSprite
 import com.focuslock.app.ui.components.PixelShieldSprite
@@ -172,78 +160,6 @@ private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean, onPri
                                 feedbackState.value = (if (r.tamperDetected) "TAMPER DRIFT REAPPLIED: ${r.message}" else r.message) to (!r.success || r.tamperDetected)
                                 if (r.success) (p.desiredHost ?: o.host)?.takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
                             }.onFailure { err -> feedbackState.value = (err.localizedMessage ?: "Private DNS reconcile failed.") to true }
-                        }
-                    }
-                }
-            }
-            ShieldFeedbackLine(feedbackState.value)
-        }
-    }
-}
-
-@Composable
-private fun ZenGrayscaleCard(appContext: Context) {
-    val scope = rememberCoroutineScope()
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val apiSupported = remember { ZenRuleManager.isApiSupported() }
-    val hasPermState = remember { mutableStateOf(ZenRuleManager.hasNotificationPolicyAccess(appContext)) }
-    val activeState = remember { mutableStateOf(false) }
-    val grayscaleState = remember { mutableStateOf(true) }
-    val dimWallState = remember { mutableStateOf(true) }
-    val nightState = remember { mutableStateOf(false) }
-    val busyState = remember { mutableStateOf(false) }
-    val feedbackState = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-
-    LaunchedEffect(appContext) {
-        val (perm, id) = withContext(Dispatchers.IO) { ZenRuleManager.hasNotificationPolicyAccess(appContext) to ZenRuleManager.getManagedRuleId(appContext) }
-        hasPermState.value = perm; activeState.value = id != null
-    }
-    DisposableEffect(lifecycleOwner, appContext) {
-        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) hasPermState.value = ZenRuleManager.hasNotificationPolicyAccess(appContext) }
-        lifecycleOwner.lifecycle.addObserver(obs)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
-    }
-
-    val hasPerm = hasPermState.value
-    val mood = when { !apiSupported || !hasPerm -> HudMood.RESET; activeState.value -> HudMood.LOCKED; else -> HudMood.READY }
-    val accent = TacticalTokens.accentFor(mood)
-
-    TacticalCard(mood = mood, containerColor = TacticalTokens.BgSurface, borderColor = if (activeState.value) accent.copy(alpha = 0.55f) else TacticalTokens.BorderHairline, contentPadding = PaddingValues(TacticalTokens.CardPadding)) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {
-            ShieldCardHeader("ZEN & GRAYSCALE", "ALARMS ALLOWED", accent, boltIcon = true, badgeColor = TacticalTokens.AccentReady)
-            if (!apiSupported) {
-                Text("Requires Android 15 (API 35)+ for ZenDeviceEffects.", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-            } else if (!hasPerm) {
-                Text("Notification Policy (DND) access is required to sync grayscale and Zen effects.", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                ShieldActionButton("GRANT DND POLICY ACCESS", TacticalTokens.AccentReset, true, Modifier.fillMaxWidth()) {
-                    runCatching { appContext.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                        .onFailure { err -> feedbackState.value = (err.localizedMessage ?: "Unable to open DND settings.") to true }
-                }
-            } else {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ShieldChip("GRAYSCALE", grayscaleState.value, accent, !busyState.value, Modifier.weight(1f)) { grayscaleState.value = !grayscaleState.value }
-                    ShieldChip("DIM WALL", dimWallState.value, accent, !busyState.value, Modifier.weight(1f)) { dimWallState.value = !dimWallState.value }
-                    ShieldChip("NIGHT", nightState.value, accent, !busyState.value, Modifier.weight(1f)) { nightState.value = !nightState.value }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ShieldActionButton(if (busyState.value) "SYNCING..." else "SYNC", accent, !busyState.value, Modifier.weight(1f)) {
-                        val effects = ZenRulePolicyMath.normalizeEffects(ZenEffectSpec(grayscale = grayscaleState.value, dimWallpaper = dimWallState.value, nightMode = nightState.value))
-                        val eval = ZenEvaluationResult(true, listOf("manual_zen_shield"), effects, ZenInterruptionTier.ALARMS_ONLY, null)
-                        busyState.value = true; feedbackState.value = null
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) { ZenRuleManager.applyEvaluation(appContext, eval) }
-                            busyState.value = false
-                            if (res.status == ZenRuleStatus.PERMISSION_REQUIRED) hasPermState.value = false
-                            activeState.value = res.success && res.isActive; feedbackState.value = res.message to !res.success
-                        }
-                    }
-                    ShieldActionButton("CLEAR", TacticalTokens.TextSecondary, !busyState.value, Modifier.weight(1f)) {
-                        busyState.value = true; feedbackState.value = null
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) { ZenRuleManager.clearManagedRule(appContext) }
-                            busyState.value = false
-                            if (res.status == ZenRuleStatus.PERMISSION_REQUIRED) hasPermState.value = false
-                            if (res.success) activeState.value = false; feedbackState.value = res.message to !res.success
                         }
                     }
                 }
