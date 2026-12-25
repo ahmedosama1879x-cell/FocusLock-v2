@@ -275,8 +275,6 @@ function generateGeminiDailyBrief(digestJson, baselineSummary) {
     encodeURIComponent(model) + ":generateContent";
 
   var requestBody = {
-    // Explicit opt-out for single-shot daily digests (Jan 12, 2027 caching trap guard).
-    cache_control: { mode: "off" },
     contents: [
       {
         role: "user",
@@ -335,6 +333,11 @@ function generateGeminiDailyBrief(digestJson, baselineSummary) {
       }
     }
   };
+
+  if (/^gemini-4/i.test(model)) {
+    // Explicit opt-out for single-shot daily digests on Gemini 4 (Jan 12, 2027 caching trap guard).
+    requestBody.cache_control = { mode: "off" };
+  }
 
   try {
     var resp = UrlFetchApp.fetch(endpoint, {
