@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import com.focuslock.app.domain.PrivateDnsMode
 import com.focuslock.app.domain.PrivateDnsPolicyMath
@@ -56,6 +57,11 @@ object PrivateDnsManager {
     private const val DE_KEY_DESIRED_HOST = "desired_host_v1"
     private const val DE_KEY_LOCK_UNTIL_MILLIS = "lock_until_millis_v1"
     private const val UNSET_LOCK_UNTIL = -1L
+    private const val SETTING_PRIVATE_DNS_MODE = "private_dns_mode"
+    private const val SETTING_PRIVATE_DNS_SPECIFIER = "private_dns_specifier"
+    private const val MODE_HOSTNAME = "hostname"
+    private const val MODE_OPPORTUNISTIC = "opportunistic"
+    private const val MODE_OFF = "off"
 
     private val managerLock = Any()
 
@@ -74,10 +80,7 @@ object PrivateDnsManager {
     }
 
     fun applyStrictHost(
-        context: Context,
-        rawHost: String,
-        lockDurationMillis: Long? = null,
-        nowMillis: Long = System.currentTimeMillis()
+        context: Context, rawHost: String, lockDurationMillis: Long? = null, nowMillis: Long = System.currentTimeMillis()
     ): PrivateDnsOperationResult {
         val appContext = context.applicationContext
         val validation = PrivateDnsPolicyMath.validateDotHostname(rawHost)
@@ -85,22 +88,13 @@ object PrivateDnsManager {
         if (!validation.isValid || normalizedHost == null) {
             return failureResult(PrivateDnsStatus.INVALID_HOSTNAME, validation.errorReason ?: "Invalid DoT hostname.")
         }
-
         val computedLockUntil = if (lockDurationMillis != null) {
             if (!PrivateDnsPolicyMath.isValidLockDuration(lockDurationMillis)) {
-                return failureResult(
-                    PrivateDnsStatus.INVALID_LOCK_DURATION,
-                    "Lock duration must be in 1..${PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS} ms."
-                )
+                return failureResult(PrivateDnsStatus.INVALID_LOCK_DURATION, "Lock duration must be in 1..${PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS} ms.")
             }
-            try {
-                PrivateDnsPolicyMath.computeLockUntilMillis(nowMillis, lockDurationMillis)
-            } catch (e: IllegalArgumentException) {
-                return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, e.message ?: "Invalid lock timestamp.")
-            }
-        } else {
-            null
-        }
+            try { PrivateDnsPolicyMath.computeLockUntilMillis(nowMillis, lockDurationMillis) }
+            catch (e: IllegalArgumentException) { return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, e.message ?: "Invalid lock timestamp.") }
+        } else null
 
         synchronized(managerLock) {
             val dpm = requireDeviceOwner(appContext) { return it }
@@ -109,19 +103,14 @@ object PrivateDnsManager {
             val observed = readObservedStateInternal(appContext, dpm)
             val decision = reconcileSafe(PrivateDnsMode.STRICT_HOST, normalizedHost, observed, effectiveLock, nowMillis)
                 ?: return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, "Failed to reconcile Private DNS policy.", observed)
-
             val result = executeDecision(appContext, dpm, decision, observed, effectiveLock)
-            if (result.success) {
-                writePolicyLocked(appContext, PrivateDnsMode.STRICT_HOST, normalizedHost, effectiveLock)
-            }
+            if (result.success) writePolicyLocked(appContext, PrivateDnsMode.STRICT_HOST, normalizedHost, effectiveLock)
             return result
         }
     }
 
     fun clearToOpportunistic(
-        context: Context,
-        forceEmergencyClear: Boolean = false,
-        nowMillis: Long = System.currentTimeMillis()
+        context: Context, forceEmergencyClear: Boolean = false, nowMillis: Long = System.currentTimeMillis()
     ): PrivateDnsOperationResult {
         val appContext = context.applicationContext
         synchronized(managerLock) {
@@ -131,26 +120,16 @@ object PrivateDnsManager {
             val observed = readObservedStateInternal(appContext, dpm)
             val decision = reconcileSafe(PrivateDnsMode.OPPORTUNISTIC, null, observed, effectiveLock, nowMillis)
                 ?: return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, "Failed to reconcile Private DNS clear.", observed)
-
             if (decision.action == PrivateDnsReconcileAction.NO_OP && decision.isLockActive) {
-                return PrivateDnsOperationResult(
-                    false, PrivateDnsStatus.LOCK_ACTIVE, observed.host, observed.mode, observed.host,
-                    effectiveLock, false, null, decision.reason
-                )
+                return PrivateDnsOperationResult(false, PrivateDnsStatus.LOCK_ACTIVE, observed.host, observed.mode, observed.host, effectiveLock, false, null, decision.reason)
             }
-
             val result = executeDecision(appContext, dpm, decision, observed, lockUntilMillis = null)
-            if (result.success) {
-                writePolicyLocked(appContext, PrivateDnsMode.OPPORTUNISTIC, null, null)
-            }
+            if (result.success) writePolicyLocked(appContext, PrivateDnsMode.OPPORTUNISTIC, null, null)
             return result
         }
     }
 
-    fun reconcile(
-        context: Context,
-        nowMillis: Long = System.currentTimeMillis()
-    ): PrivateDnsOperationResult {
+    fun reconcile(context: Context, nowMillis: Long = System.currentTimeMillis()): PrivateDnsOperationResult {
         val appContext = context.applicationContext
         synchronized(managerLock) {
             val dpm = requireDeviceOwner(appContext) { return it }
@@ -159,21 +138,12 @@ object PrivateDnsManager {
             val observed = readObservedStateInternal(appContext, dpm)
             val decision = reconcileSafe(stored.desiredMode, stored.desiredHost, observed, effectiveLock, nowMillis)
                 ?: return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, "Failed to reconcile stored Private DNS state.", observed)
-
-            if (effectiveLock != null && !decision.isLockActive) {
-                writePolicyLocked(appContext, stored.desiredMode, stored.desiredHost, null)
-            }
-            return executeDecision(
-                appContext, dpm, decision, observed,
-                lockUntilMillis = if (decision.isLockActive) effectiveLock else null
-            )
+            if (effectiveLock != null && !decision.isLockActive) writePolicyLocked(appContext, stored.desiredMode, stored.desiredHost, null)
+            return executeDecision(appContext, dpm, decision, observed, if (decision.isLockActive) effectiveLock else null)
         }
     }
 
-    private inline fun requireDeviceOwner(
-        appContext: Context,
-        onError: (PrivateDnsOperationResult) -> Nothing
-    ): DevicePolicyManager {
+    private inline fun requireDeviceOwner(appContext: Context, onError: (PrivateDnsOperationResult) -> Nothing): DevicePolicyManager {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             onError(failureResult(PrivateDnsStatus.UNSUPPORTED_API, "Global Private DNS requires Android 10 (API 29)+."))
         }
@@ -186,11 +156,8 @@ object PrivateDnsManager {
     }
 
     private fun executeDecision(
-        appContext: Context,
-        dpm: DevicePolicyManager,
-        decision: PrivateDnsReconcileDecision,
-        preObserved: ObservedPrivateDnsState,
-        lockUntilMillis: Long?
+        appContext: Context, dpm: DevicePolicyManager, decision: PrivateDnsReconcileDecision,
+        preObserved: ObservedPrivateDnsState, lockUntilMillis: Long?
     ): PrivateDnsOperationResult {
         val admin = ComponentName(appContext, DeviceOwnerReceiver::class.java)
         return when (decision.action) {
@@ -198,36 +165,25 @@ object PrivateDnsManager {
                 true, PrivateDnsStatus.NO_OP, decision.targetHost ?: preObserved.host,
                 preObserved.mode, preObserved.host, lockUntilMillis, decision.tamperDetected, null, decision.reason
             )
-
             PrivateDnsReconcileAction.APPLY_STRICT_HOST,
             PrivateDnsReconcileAction.FLAG_TAMPER_AND_REAPPLY -> {
                 val targetHost = decision.targetHost ?: return failureResult(
                     PrivateDnsStatus.INVALID_HOSTNAME, "Missing target hostname for strict Private DNS apply.", preObserved
                 )
-                if (decision.tamperDetected) {
-                    Log.w(TAG, "reconcile: Private DNS tamper drift detected; reapplying $targetHost")
-                }
+                if (decision.tamperDetected) Log.w(TAG, "reconcile: Private DNS tamper drift detected; reapplying $targetHost")
                 invokeDpmSet(appContext, dpm, preObserved, targetHost, lockUntilMillis, decision.tamperDetected) {
                     dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, targetHost)
                 }
             }
-
-            PrivateDnsReconcileAction.CLEAR_TO_OPPORTUNISTIC -> invokeDpmSet(
-                appContext, dpm, preObserved, null, null, false
-            ) {
+            PrivateDnsReconcileAction.CLEAR_TO_OPPORTUNISTIC -> invokeDpmSet(appContext, dpm, preObserved, null, null, false) {
                 dpm.setGlobalPrivateDnsModeOpportunistic(admin)
             }
         }
     }
 
-    private inline fun invokeDpmSet(
-        appContext: Context,
-        dpm: DevicePolicyManager,
-        preObserved: ObservedPrivateDnsState,
-        targetHost: String?,
-        lockUntilMillis: Long?,
-        tamperDetected: Boolean,
-        call: () -> Int
+    private fun invokeDpmSet(
+        appContext: Context, dpm: DevicePolicyManager, preObserved: ObservedPrivateDnsState,
+        targetHost: String?, lockUntilMillis: Long?, tamperDetected: Boolean, call: () -> Int
     ): PrivateDnsOperationResult {
         val code = try {
             call()
@@ -238,19 +194,37 @@ object PrivateDnsManager {
             Log.e(TAG, "DPM Private DNS call threw IllegalArgumentException", e)
             return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, e.message ?: "IllegalArgumentException calling DPM.", preObserved, lockUntilMillis, tamperDetected)
         }
-
+        var usedSettingsFallback = false
+        var effectiveCode = code
+        if (targetHost != null && code == DevicePolicyManager.PRIVATE_DNS_SET_ERROR_HOST_NOT_SERVING) {
+            if (applyStrictHostViaSettingsGlobal(appContext, targetHost)) {
+                usedSettingsFallback = true
+                effectiveCode = DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR
+            }
+        } else if (targetHost == null) {
+            val midObserved = readObservedStateInternal(appContext, dpm)
+            if (code != DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR || midObserved.mode == PrivateDnsMode.STRICT_HOST || midObserved.host != null) {
+                if (clearToOpportunisticViaSettingsGlobal(appContext) && code != DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR) {
+                    usedSettingsFallback = true
+                    effectiveCode = DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR
+                }
+            }
+        }
         val postObserved = readObservedStateInternal(appContext, dpm)
-        val (success, status, msg) = when (code) {
+        val (success, status, msg) = when (effectiveCode) {
             DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR -> Triple(
                 true, PrivateDnsStatus.APPLIED,
-                if (targetHost != null) "Private DNS set to $targetHost." else "Private DNS reset to opportunistic."
+                when {
+                    targetHost != null && usedSettingsFallback -> "Private DNS set to $targetHost (Applied via Settings.Global fallback)."
+                    targetHost != null -> "Private DNS set to $targetHost."
+                    usedSettingsFallback -> "Private DNS reset to opportunistic (Applied via Settings.Global fallback)."
+                    else -> "Private DNS reset to opportunistic."
+                }
             )
-            DevicePolicyManager.PRIVATE_DNS_SET_ERROR_HOST_NOT_SERVING -> Triple(
-                false, PrivateDnsStatus.HOST_NOT_SERVING, "Private DNS host did not respond to DNS-over-TLS probe."
-            )
-            else -> Triple(
-                false, PrivateDnsStatus.DPM_FAILURE, "DevicePolicyManager failed to update Private DNS (code=$code)."
-            )
+            DevicePolicyManager.PRIVATE_DNS_SET_ERROR_HOST_NOT_SERVING ->
+                Triple(false, PrivateDnsStatus.HOST_NOT_SERVING, "Private DNS host did not respond to DNS-over-TLS probe.")
+            else ->
+                Triple(false, PrivateDnsStatus.DPM_FAILURE, "DevicePolicyManager failed to update Private DNS (code=$code).")
         }
         return PrivateDnsOperationResult(
             success, status, if (success) targetHost else null, postObserved.mode,
@@ -258,20 +232,46 @@ object PrivateDnsManager {
         )
     }
 
+    private fun applyStrictHostViaSettingsGlobal(appContext: Context, targetHost: String): Boolean = try {
+        val cr = appContext.contentResolver
+        val wrote = Settings.Global.putString(cr, SETTING_PRIVATE_DNS_MODE, MODE_HOSTNAME) &&
+            Settings.Global.putString(cr, SETTING_PRIVATE_DNS_SPECIFIER, targetHost)
+        val verified = Settings.Global.getString(cr, SETTING_PRIVATE_DNS_SPECIFIER)?.trim() == targetHost
+        if (wrote && verified) Log.i(TAG, "Applied strict Private DNS ($targetHost) via Settings.Global fallback")
+        wrote && verified
+    } catch (e: SecurityException) {
+        Log.w(TAG, "Settings.Global Private DNS fallback denied (WRITE_SECURE_SETTINGS unavailable)", e); false
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "Settings.Global Private DNS fallback failed", e); false
+    }
+
+    private fun clearToOpportunisticViaSettingsGlobal(appContext: Context): Boolean = try {
+        val cr = appContext.contentResolver
+        Settings.Global.putString(cr, SETTING_PRIVATE_DNS_MODE, MODE_OPPORTUNISTIC) &&
+            Settings.Global.putString(cr, SETTING_PRIVATE_DNS_SPECIFIER, null)
+    } catch (e: SecurityException) {
+        Log.w(TAG, "Settings.Global Private DNS clear fallback denied", e); false
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "Settings.Global Private DNS clear fallback failed", e); false
+    }
+
     private fun readObservedStateInternal(appContext: Context, dpm: DevicePolicyManager): ObservedPrivateDnsState {
         val admin = ComponentName(appContext, DeviceOwnerReceiver::class.java)
-        val rawMode = safeReadDpm("getGlobalPrivateDnsMode", DevicePolicyManager.PRIVATE_DNS_MODE_UNKNOWN) {
-            dpm.getGlobalPrivateDnsMode(admin)
+        val rawMode = safeReadDpm("getGlobalPrivateDnsMode", DevicePolicyManager.PRIVATE_DNS_MODE_UNKNOWN) { dpm.getGlobalPrivateDnsMode(admin) }
+        val rawHost = safeReadDpm<String?>("getGlobalPrivateDnsHost", null) { dpm.getGlobalPrivateDnsHost(admin)?.trim()?.takeIf { it.isNotEmpty() } }
+        if (rawMode == DevicePolicyManager.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME && rawHost != null) {
+            return ObservedPrivateDnsState(PrivateDnsMode.STRICT_HOST, rawHost, isDeviceOwner = true)
         }
-        val rawHost = safeReadDpm<String?>("getGlobalPrivateDnsHost", null) {
-            dpm.getGlobalPrivateDnsHost(admin)?.trim()?.takeIf { it.isNotEmpty() }
+        val cr = appContext.contentResolver
+        val settingsMode = safeReadDpm<String?>("private_dns_mode", null) { Settings.Global.getString(cr, SETTING_PRIVATE_DNS_MODE)?.trim()?.takeIf { it.isNotEmpty() } }
+        val settingsHost = safeReadDpm<String?>("private_dns_specifier", null) { Settings.Global.getString(cr, SETTING_PRIVATE_DNS_SPECIFIER)?.trim()?.takeIf { it.isNotEmpty() } }
+        return when {
+            settingsMode.equals(MODE_HOSTNAME, ignoreCase = true) && settingsHost != null -> ObservedPrivateDnsState(PrivateDnsMode.STRICT_HOST, settingsHost, true)
+            settingsMode.equals(MODE_OFF, ignoreCase = true) -> ObservedPrivateDnsState(PrivateDnsMode.OFF, null, true)
+            settingsMode.equals(MODE_OPPORTUNISTIC, ignoreCase = true) -> ObservedPrivateDnsState(PrivateDnsMode.OPPORTUNISTIC, null, true)
+            rawMode == DevicePolicyManager.PRIVATE_DNS_MODE_OPPORTUNISTIC -> ObservedPrivateDnsState(PrivateDnsMode.OPPORTUNISTIC, null, true)
+            else -> ObservedPrivateDnsState(PrivateDnsMode.OFF, rawHost, true)
         }
-        val mode = when (rawMode) {
-            DevicePolicyManager.PRIVATE_DNS_MODE_PROVIDER_HOSTNAME -> PrivateDnsMode.STRICT_HOST
-            DevicePolicyManager.PRIVATE_DNS_MODE_OPPORTUNISTIC -> PrivateDnsMode.OPPORTUNISTIC
-            else -> PrivateDnsMode.OFF
-        }
-        return ObservedPrivateDnsState(mode, rawHost, isDeviceOwner = true)
     }
 
     private inline fun <T> safeReadDpm(op: String, fallback: T, call: () -> T): T = try {

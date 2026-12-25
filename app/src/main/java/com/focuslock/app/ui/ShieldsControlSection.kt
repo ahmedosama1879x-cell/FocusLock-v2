@@ -150,19 +150,29 @@ private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean, onPri
                 ShieldActionButton(if (busyState.value) "WORKING..." else "APPLY", accent, !busyState.value && effectiveDo, Modifier.weight(1f)) {
                     val host = hostInputState.value.trim(); val dur = clampDnsDuration(selectedDurationState.longValue)
                     busyState.value = true; feedbackState.value = null
-                    scope.launch {
-                        val (r, p, o) = withContext(Dispatchers.IO) { Triple(PrivateDnsManager.applyStrictHost(appContext, host, dur), PrivateDnsManager.getDesiredPolicy(appContext), PrivateDnsManager.readObservedState(appContext)) }
-                        busyState.value = false; policyState.value = p; observedState.value = o; nowMsState.longValue = System.currentTimeMillis(); feedbackState.value = r.message to !r.success
-                        if (r.success) (p.desiredHost ?: host).takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
+                    scope.launch(Dispatchers.IO) {
+                        val outcome = runCatching { Triple(PrivateDnsManager.applyStrictHost(appContext, host, dur), PrivateDnsManager.getDesiredPolicy(appContext), PrivateDnsManager.readObservedState(appContext)) }
+                        withContext(Dispatchers.Main) {
+                            busyState.value = false
+                            outcome.onSuccess { (r, p, o) ->
+                                policyState.value = p; observedState.value = o; nowMsState.longValue = System.currentTimeMillis(); feedbackState.value = r.message to !r.success
+                                if (r.success) (p.desiredHost ?: host).takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
+                            }.onFailure { err -> feedbackState.value = (err.localizedMessage ?: "Private DNS apply failed.") to true }
+                        }
                     }
                 }
-                ShieldActionButton("RECONCILE", com.focuslock.app.ui.theme.LocalTacticalPalette.current.accent, !busyState.value && effectiveDo, Modifier.weight(1f)) {
+                ShieldActionButton(if (busyState.value) "WORKING..." else "RECONCILE", com.focuslock.app.ui.theme.LocalTacticalPalette.current.accent, !busyState.value && effectiveDo, Modifier.weight(1f)) {
                     busyState.value = true; feedbackState.value = null
-                    scope.launch {
-                        val (r, p, o) = withContext(Dispatchers.IO) { Triple(PrivateDnsManager.reconcile(appContext), PrivateDnsManager.getDesiredPolicy(appContext), PrivateDnsManager.readObservedState(appContext)) }
-                        busyState.value = false; policyState.value = p; observedState.value = o; nowMsState.longValue = System.currentTimeMillis()
-                        feedbackState.value = (if (r.tamperDetected) "TAMPER DRIFT REAPPLIED: ${r.message}" else r.message) to (!r.success || r.tamperDetected)
-                        if (r.success) (p.desiredHost ?: o.host)?.takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
+                    scope.launch(Dispatchers.IO) {
+                        val outcome = runCatching { Triple(PrivateDnsManager.reconcile(appContext), PrivateDnsManager.getDesiredPolicy(appContext), PrivateDnsManager.readObservedState(appContext)) }
+                        withContext(Dispatchers.Main) {
+                            busyState.value = false
+                            outcome.onSuccess { (r, p, o) ->
+                                policyState.value = p; observedState.value = o; nowMsState.longValue = System.currentTimeMillis()
+                                feedbackState.value = (if (r.tamperDetected) "TAMPER DRIFT REAPPLIED: ${r.message}" else r.message) to (!r.success || r.tamperDetected)
+                                if (r.success) (p.desiredHost ?: o.host)?.takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
+                            }.onFailure { err -> feedbackState.value = (err.localizedMessage ?: "Private DNS reconcile failed.") to true }
+                        }
                     }
                 }
             }
