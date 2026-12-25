@@ -27,6 +27,7 @@ import com.focuslock.app.domain.ScheduleCodec
 import com.focuslock.app.domain.ScheduleRule
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Locale
 
 private val Context.legacyDataStore by preferencesDataStore(name = "focuslock_prefs")
 
@@ -96,6 +97,8 @@ object WatchdogPreferences {
     internal const val DE_KEY_RESET_TIMER_STATE_JSON = "reset_timer_state_json"
     internal const val DE_KEY_GRAYSCALE_ENABLED = "grayscale_shield_enabled"
     internal const val DE_KEY_ZEN_SHIELD_ENABLED = "zen_shield_enabled"
+    internal const val DE_KEY_ADULT_GAME_HUBS_ENABLED = "adult_game_hubs_enabled"
+    internal const val DE_KEY_CUSTOM_URL_BLOCKLIST = "custom_url_blocklist"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -1605,6 +1608,52 @@ object WatchdogPreferences {
 
     fun setZenShieldEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
         writeBooleanDirectBoot(context, DE_KEY_ZEN_SHIELD_ENABLED, enabled, "zenShieldEnabled")
+
+    fun isHistoryAccountabilityLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_HISTORY_ACCOUNTABILITY_LOCK_ENABLED, defaultValue = false)
+
+    fun isAdultGameHubsEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_ADULT_GAME_HUBS_ENABLED, defaultValue = false)
+
+    fun setAdultGameHubsEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_ADULT_GAME_HUBS_ENABLED, enabled, "adultGameHubsEnabled")
+
+    fun getCustomUrlBlocklistDirectBoot(context: Context): List<String> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = dePrefs.getString(DE_KEY_CUSTOM_URL_BLOCKLIST, null) ?: return emptyList()
+            return raw.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase(Locale.US) }
+                .toList()
+        }
+    }
+
+    fun setCustomUrlBlocklistDirectBoot(context: Context, entries: List<String>): Boolean {
+        val appContext = context.applicationContext
+        val cleaned = entries
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.US) }
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val editor = dePrefs.edit()
+            if (cleaned.isEmpty()) {
+                editor.remove(DE_KEY_CUSTOM_URL_BLOCKLIST)
+            } else {
+                editor.putString(DE_KEY_CUSTOM_URL_BLOCKLIST, cleaned.joinToString("\n"))
+            }
+            val committed = editor.commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist customUrlBlocklist to DE storage")
+            }
+            return committed
+        }
+    }
 
     fun clearLegacyHistoryLockTimerDirectBoot(context: Context): Boolean {
         val appContext = context.applicationContext

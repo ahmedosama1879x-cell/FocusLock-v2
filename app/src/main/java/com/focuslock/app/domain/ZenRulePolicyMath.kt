@@ -76,6 +76,34 @@ object ZenRulePolicyMath {
     fun normalizeEffects(spec: ZenEffectSpec): ZenEffectSpec =
         spec.copy(allowAlarms = true, allowEmergency = true)
 
+    /**
+     * Pure-JVM capability predicate for API 35+ `ZenDeviceEffects.Builder` attachment
+     * (returns false on pre-API 35 or OEM ROMs such as Samsung One UI 7 that strip/alter the
+     * no-arg `ZenDeviceEffects.Builder` constructor).
+     */
+    fun isDeviceEffectsCapable(
+        apiLevel: Int,
+        hasNoArgBuilderConstructor: Boolean,
+        hasRuleDeviceEffectsSetter: Boolean
+    ): Boolean = apiLevel >= 35 && hasNoArgBuilderConstructor && hasRuleDeviceEffectsSetter
+
+    /**
+     * Strips `ZenDeviceEffects`-only flags (`dimWallpaper`, `nightMode`, `suppressAmbientDisplay`)
+     * when the platform does not support `ZenDeviceEffects`, while keeping alarms/emergency safe.
+     */
+    fun resolveFallbackEffects(
+        spec: ZenEffectSpec,
+        deviceEffectsSupported: Boolean
+    ): ZenEffectSpec {
+        val normalized = normalizeEffects(spec)
+        if (deviceEffectsSupported) return normalized
+        return normalized.copy(
+            dimWallpaper = false,
+            nightMode = false,
+            suppressAmbientDisplay = false
+        )
+    }
+
     fun isWindowValidAndEnabled(window: ZenWindowSpec): Boolean =
         window.enabled &&
             window.daysOfWeek.isNotEmpty() &&

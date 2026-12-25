@@ -21,6 +21,7 @@ import android.webkit.WebView
 import androidx.compose.runtime.Immutable
 import com.focuslock.app.domain.CoreTimerToggleDecision
 import com.focuslock.app.domain.ResetTimerMath
+import com.focuslock.app.domain.UrlBlocklistMath
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -32,6 +33,18 @@ data class HistoryAccountabilityLockState(
     val coreTimerRemainingMs: Long = 0L
 ) {
     val isLockedOn: Boolean get() = isPolicyArmed && isCoreTimerArmed
+}
+
+@Immutable
+data class CustomUrlBlocklistState(
+    val adultGameHubsEnabled: Boolean = false,
+    val customEntries: List<String> = emptyList(),
+    val isCoreTimerArmed: Boolean = false,
+    val coreTimerRemainingMs: Long = 0L,
+    val effectiveBlocklistCount: Int = 0
+) {
+    val isPresetLockedOn: Boolean get() = adultGameHubsEnabled && isCoreTimerArmed
+    val isActive: Boolean get() = adultGameHubsEnabled || customEntries.isNotEmpty()
 }
 
 @Immutable
@@ -1183,9 +1196,65 @@ object BrowserDnsPolicyManager {
         return merged.toList()
     }
 
-    private fun buildChromeAccountGuardOnlyBundle(): Bundle = Bundle().apply {
-        putInt(CHROME_PREF_BROWSER_SIGNIN, 2)
-        putInt(CHROME_PREF_INCOGNITO_MODE, 1)
+    private fun buildCombinedUrlBlocklist(
+        chromePolicyRules: List<String>,
+        includeHistoryAccountability: Boolean,
+        adultGameHubsEnabled: Boolean,
+        customEntries: List<String>
+    ): List<String> {
+        val mergedLayered = UrlBlocklistMath.mergeEffectiveUrlBlocklist(
+            historyEntries = if (includeHistoryAccountability) HISTORY_ACCOUNTABILITY_URL_BLOCKLIST else emptyList(),
+            presetEnabled = adultGameHubsEnabled,
+            customEntries = customEntries,
+            maxEntries = UrlBlocklistMath.DEFAULT_MAX_ENTRIES
+        )
+        if (chromePolicyRules.isEmpty()) return mergedLayered
+
+        val maxBase = (MAX_CHROME_URL_RULES - mergedLayered.size).coerceAtLeast(0)
+        val combined = ArrayList<String>(MAX_CHROME_URL_RULES.coerceAtMost(256))
+        val seenLower = HashSet<String>(MAX_CHROME_URL_RULES.coerceAtMost(256))
+        for (rule in chromePolicyRules) {
+            if (combined.size >= maxBase) break
+            val trimmed = rule.trim()
+            if (trimmed.isEmpty()) continue
+            if (seenLower.add(trimmed.lowercase(Locale.US))) {
+                combined.add(trimmed)
+            }
+        }
+        for (rule in mergedLayered) {
+            if (combined.size >= MAX_CHROME_URL_RULES) break
+            if (seenLower.add(rule.lowercase(Locale.US))) {
+                combined.add(rule)
+            }
+        }
+        return combined
+    }
+
+    private fun buildStandaloneChromeBundle(
+        includeAccountGuard: Boolean,
+        includeHistoryAccountability: Boolean,
+        adultGameHubsEnabled: Boolean,
+        customEntries: List<String>
+    ): Bundle = Bundle().apply {
+        if (includeAccountGuard) {
+            putInt(CHROME_PREF_BROWSER_SIGNIN, 2)
+            putInt(CHROME_PREF_INCOGNITO_MODE, 1)
+        }
+        if (includeHistoryAccountability) {
+            putBoolean(CHROME_PREF_SAVING_HISTORY_DISABLED, false)
+            putBoolean(CHROME_PREF_ALLOW_DELETING_HISTORY, false)
+            putInt(CHROME_PREF_INCOGNITO_MODE, 1)
+            putBoolean(CHROME_PREF_GUEST_MODE_ENABLED, false)
+        }
+        val mergedBlocklist = buildCombinedUrlBlocklist(
+            chromePolicyRules = emptyList(),
+            includeHistoryAccountability = includeHistoryAccountability,
+            adultGameHubsEnabled = adultGameHubsEnabled,
+            customEntries = customEntries
+        )
+        if (mergedBlocklist.isNotEmpty()) {
+            putString(CHROME_PREF_URL_BLOCKLIST, encodeJsonStringArray(mergedBlocklist))
+        }
     }
 
     private fun isChromeAccountGuardBundleActive(bundle: Bundle?): Boolean {
@@ -1196,10 +1265,18 @@ object BrowserDnsPolicyManager {
 
     private fun buildChromeRestrictionsBundle(
         config: ChromePolicyConfig,
-        includeAccountGuard: Boolean = false
+        includeAccountGuard: Boolean = false,
+        includeHistoryAccountability: Boolean = false,
+        adultGameHubsEnabled: Boolean = false,
+        customEntries: List<String> = emptyList()
     ): Bundle {
         val normalized = normalizeConfig(config)
-        val effectiveBlocklist = buildEffectiveChromeBlocklist(normalized)
+        val effectiveBlocklist = buildCombinedUrlBlocklist(
+            chromePolicyRules = buildEffectiveChromeBlocklist(normalized),
+            includeHistoryAccountability = includeHistoryAccountability,
+            adultGameHubsEnabled = adultGameHubsEnabled,
+            customEntries = customEntries
+        )
         val effectiveAllowlist = normalized.urlAllowlist
         return Bundle().apply {
             putInt(CHROME_PREF_INCOGNITO_MODE, 1)
@@ -1225,6 +1302,11 @@ object BrowserDnsPolicyManager {
             if (includeAccountGuard) {
                 putInt(CHROME_PREF_BROWSER_SIGNIN, 2)
             }
+            if (includeHistoryAccountability) {
+                putBoolean(CHROME_PREF_SAVING_HISTORY_DISABLED, false)
+                putBoolean(CHROME_PREF_ALLOW_DELETING_HISTORY, false)
+                putBoolean(CHROME_PREF_GUEST_MODE_ENABLED, false)
+            }
             putString(CHROME_PREF_URL_BLOCKLIST, encodeJsonStringArray(effectiveBlocklist))
             if (effectiveAllowlist.isNotEmpty()) {
                 putString(CHROME_PREF_URL_ALLOWLIST, encodeJsonStringArray(effectiveAllowlist))
@@ -1242,11 +1324,19 @@ object BrowserDnsPolicyManager {
         dpm: DevicePolicyManager,
         admin: ComponentName,
         expectedConfig: ChromePolicyConfig,
-        expectAccountGuard: Boolean = false
+        expectAccountGuard: Boolean = false,
+        expectHistoryAccountability: Boolean = false,
+        expectAdultGameHubs: Boolean = false,
+        expectCustomEntries: List<String> = emptyList()
     ): Boolean {
         val applied = runCatching { dpm.getApplicationRestrictions(admin, CHROME_PACKAGE) }
             .getOrNull() ?: return false
-        val expectedBlocklist = buildEffectiveChromeBlocklist(expectedConfig)
+        val expectedBlocklist = buildCombinedUrlBlocklist(
+            chromePolicyRules = buildEffectiveChromeBlocklist(expectedConfig),
+            includeHistoryAccountability = expectHistoryAccountability,
+            adultGameHubsEnabled = expectAdultGameHubs,
+            customEntries = expectCustomEntries
+        )
         val actualBlocklist = decodeJsonStringArray(applied.getString(CHROME_PREF_URL_BLOCKLIST))
         val actualAllowlist = decodeJsonStringArray(applied.getString(CHROME_PREF_URL_ALLOWLIST))
         val accountGuardMatches = if (expectAccountGuard) {
@@ -1354,16 +1444,28 @@ object BrowserDnsPolicyManager {
                 return try {
                     val accountGuardActive =
                         WatchdogPreferences.isChromeAccountGuardLockEnabledDirectBoot(appContext)
+                    val historyActive =
+                        WatchdogPreferences.isHistoryAccountabilityLockEnabledDirectBoot(appContext)
+                    val adultGameHubsActive =
+                        WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+                    val customEntries =
+                        WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
                     val bundle = buildChromeRestrictionsBundle(
                         config = proposed,
-                        includeAccountGuard = accountGuardActive
+                        includeAccountGuard = accountGuardActive,
+                        includeHistoryAccountability = historyActive,
+                        adultGameHubsEnabled = adultGameHubsActive,
+                        customEntries = customEntries
                     )
                     dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, bundle)
                     val verified = verifyChromeRestrictionsApplied(
                         dpm = dpm,
                         admin = admin,
                         expectedConfig = proposed,
-                        expectAccountGuard = accountGuardActive
+                        expectAccountGuard = accountGuardActive,
+                        expectHistoryAccountability = historyActive,
+                        expectAdultGameHubs = adultGameHubsActive,
+                        expectCustomEntries = customEntries
                     )
                     if (!verified) {
                         runCatching {
@@ -1372,7 +1474,10 @@ object BrowserDnsPolicyManager {
                                 CHROME_PACKAGE,
                                 buildChromeRestrictionsBundle(
                                     config = current,
-                                    includeAccountGuard = accountGuardActive
+                                    includeAccountGuard = accountGuardActive,
+                                    includeHistoryAccountability = historyActive,
+                                    adultGameHubsEnabled = adultGameHubsActive,
+                                    customEntries = customEntries
                                 )
                             )
                         }
@@ -1464,19 +1569,32 @@ object BrowserDnsPolicyManager {
                 try {
                     val accountGuardActive =
                         WatchdogPreferences.isChromeAccountGuardLockEnabledDirectBoot(appContext)
+                    val historyActive =
+                        WatchdogPreferences.isHistoryAccountabilityLockEnabledDirectBoot(appContext) ||
+                            isHistoryAccountabilityBundleActive(previousBundle, requireAllUrls = false)
+                    val adultGameHubsActive =
+                        WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+                    val customEntries =
+                        WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
                     dpm.setApplicationRestrictions(
                         admin,
                         CHROME_PACKAGE,
                         buildChromeRestrictionsBundle(
                             config = config,
-                            includeAccountGuard = accountGuardActive
+                            includeAccountGuard = accountGuardActive,
+                            includeHistoryAccountability = historyActive,
+                            adultGameHubsEnabled = adultGameHubsActive,
+                            customEntries = customEntries
                         )
                     )
                     val verified = verifyChromeRestrictionsApplied(
                         dpm = dpm,
                         admin = admin,
                         expectedConfig = config,
-                        expectAccountGuard = accountGuardActive
+                        expectAccountGuard = accountGuardActive,
+                        expectHistoryAccountability = historyActive,
+                        expectAdultGameHubs = adultGameHubsActive,
+                        expectCustomEntries = customEntries
                     )
                     if (!verified) {
                         runCatching {
@@ -1514,8 +1632,20 @@ object BrowserDnsPolicyManager {
                 try {
                     val accountGuardActive =
                         WatchdogPreferences.isChromeAccountGuardLockEnabledDirectBoot(appContext)
-                    val targetBundle = if (accountGuardActive && isPackageInstalled(pm, CHROME_PACKAGE)) {
-                        buildChromeAccountGuardOnlyBundle()
+                    val historyActive =
+                        WatchdogPreferences.isHistoryAccountabilityLockEnabledDirectBoot(appContext)
+                    val adultGameHubsActive =
+                        WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+                    val customEntries =
+                        WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
+                    val chromeInstalled = isPackageInstalled(pm, CHROME_PACKAGE)
+                    val targetBundle = if (chromeInstalled) {
+                        buildStandaloneChromeBundle(
+                            includeAccountGuard = accountGuardActive,
+                            includeHistoryAccountability = historyActive,
+                            adultGameHubsEnabled = adultGameHubsActive,
+                            customEntries = customEntries
+                        )
                     } else {
                         Bundle()
                     }
@@ -1523,9 +1653,11 @@ object BrowserDnsPolicyManager {
                     val remaining = runCatching {
                         dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
                     }.getOrNull()
-                    val cleared = if (accountGuardActive && isPackageInstalled(pm, CHROME_PACKAGE)) {
+                    val hasStandalone = chromeInstalled &&
+                        (accountGuardActive || historyActive || adultGameHubsActive || customEntries.isNotEmpty())
+                    val cleared = if (hasStandalone) {
                         !isChromeRestrictionsBundleActive(remaining) &&
-                            isChromeAccountGuardBundleActive(remaining)
+                            (!accountGuardActive || isChromeAccountGuardBundleActive(remaining))
                     } else {
                         remaining == null || remaining.isEmpty
                     }
@@ -1594,32 +1726,52 @@ object BrowserDnsPolicyManager {
             val chromePolicyActive =
                 WatchdogPreferences.isChromePolicyLockEnabledDirectBoot(appContext) ||
                     isChromeRestrictionsBundleActive(previousBundle)
+            val historyActive =
+                WatchdogPreferences.isHistoryAccountabilityLockEnabledDirectBoot(appContext) ||
+                    isHistoryAccountabilityBundleActive(previousBundle, requireAllUrls = false)
+            val adultGameHubsActive =
+                WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+            val customEntries =
+                WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
             val config = if (chromePolicyActive) {
                 normalizeConfig(loadChromePolicyConfig(appContext))
             } else {
                 null
             }
-            val targetBundle = when {
-                chromePolicyActive && config != null -> buildChromeRestrictionsBundle(
+            val targetBundle = if (chromePolicyActive && config != null) {
+                buildChromeRestrictionsBundle(
                     config = config,
-                    includeAccountGuard = accountGuardEnabled
+                    includeAccountGuard = accountGuardEnabled,
+                    includeHistoryAccountability = historyActive,
+                    adultGameHubsEnabled = adultGameHubsActive,
+                    customEntries = customEntries
                 )
-                accountGuardEnabled -> buildChromeAccountGuardOnlyBundle()
-                else -> Bundle()
+            } else {
+                buildStandaloneChromeBundle(
+                    includeAccountGuard = accountGuardEnabled,
+                    includeHistoryAccountability = historyActive,
+                    adultGameHubsEnabled = adultGameHubsActive,
+                    customEntries = customEntries
+                )
             }
             return try {
                 dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, targetBundle)
                 val applied = runCatching {
                     dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
                 }.getOrNull()
+                val hasStandalone = accountGuardEnabled || historyActive || adultGameHubsActive || customEntries.isNotEmpty()
                 val verified = when {
                     chromePolicyActive && config != null -> verifyChromeRestrictionsApplied(
                         dpm = dpm,
                         admin = admin,
                         expectedConfig = config,
-                        expectAccountGuard = accountGuardEnabled
+                        expectAccountGuard = accountGuardEnabled,
+                        expectHistoryAccountability = historyActive,
+                        expectAdultGameHubs = adultGameHubsActive,
+                        expectCustomEntries = customEntries
                     )
                     accountGuardEnabled -> isChromeAccountGuardBundleActive(applied)
+                    hasStandalone -> !isChromeAccountGuardBundleActive(applied)
                     else -> applied == null || applied.isEmpty
                 }
                 if (!verified) {
@@ -2117,13 +2269,20 @@ object BrowserDnsPolicyManager {
 
             val targetBundle = Bundle(previousBundle)
             val existingRules = readBundleBlocklist(previousBundle)
+            val adultGameHubsActive = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+            val customEntries = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
 
             if (enabled) {
                 targetBundle.putBoolean(CHROME_PREF_SAVING_HISTORY_DISABLED, false)
                 targetBundle.putBoolean(CHROME_PREF_ALLOW_DELETING_HISTORY, false)
                 targetBundle.putInt(CHROME_PREF_INCOGNITO_MODE, 1)
                 targetBundle.putBoolean(CHROME_PREF_GUEST_MODE_ENABLED, false)
-                val mergedRules = mergeHistoryAccountabilityBlocklist(existingRules)
+                val mergedRules = buildCombinedUrlBlocklist(
+                    chromePolicyRules = existingRules,
+                    includeHistoryAccountability = true,
+                    adultGameHubsEnabled = adultGameHubsActive,
+                    customEntries = customEntries
+                )
                 targetBundle.putString(CHROME_PREF_URL_BLOCKLIST, encodeJsonStringArray(mergedRules))
             } else {
                 targetBundle.remove(CHROME_PREF_SAVING_HISTORY_DISABLED)
@@ -2138,7 +2297,13 @@ object BrowserDnsPolicyManager {
                     targetBundle.remove(CHROME_PREF_INCOGNITO_MODE)
                 }
                 val requiredLower = HISTORY_ACCOUNTABILITY_URL_BLOCKLIST.mapTo(HashSet()) { it.lowercase(Locale.US) }
-                val remainingRules = existingRules.filterNot { it.trim().lowercase(Locale.US) in requiredLower }
+                val baseRemaining = existingRules.filterNot { it.trim().lowercase(Locale.US) in requiredLower }
+                val remainingRules = buildCombinedUrlBlocklist(
+                    chromePolicyRules = baseRemaining,
+                    includeHistoryAccountability = false,
+                    adultGameHubsEnabled = adultGameHubsActive,
+                    customEntries = customEntries
+                )
                 if (remainingRules.isEmpty() && !isChromeRestrictionsBundleActive(previousBundle)) {
                     targetBundle.remove(CHROME_PREF_URL_BLOCKLIST)
                 } else {
@@ -2193,6 +2358,288 @@ object BrowserDnsPolicyManager {
                     errorMessage = "History Accountability Lock failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
                 )
             }
+        }
+    }
+
+    fun getCustomUrlBlocklistState(context: Context): CustomUrlBlocklistState {
+        val appContext = context.applicationContext
+        val presetEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+        val customEntries = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
+        val coreRemainingMs = WatchdogPreferences.getCoreTimerRemainingMsDirectBoot(appContext)
+        val historyActive = WatchdogPreferences.isHistoryAccountabilityLockEnabledDirectBoot(appContext) ||
+            isHistoryAccountabilityLockActive(appContext)
+        val effectiveCount = UrlBlocklistMath.mergeEffectiveUrlBlocklist(
+            historyEntries = if (historyActive) HISTORY_ACCOUNTABILITY_URL_BLOCKLIST else emptyList(),
+            presetEnabled = presetEnabled,
+            customEntries = customEntries
+        ).size
+        return CustomUrlBlocklistState(
+            adultGameHubsEnabled = presetEnabled,
+            customEntries = customEntries,
+            isCoreTimerArmed = coreRemainingMs > 0L,
+            coreTimerRemainingMs = coreRemainingMs,
+            effectiveBlocklistCount = effectiveCount
+        )
+    }
+
+    fun setAdultGameHubsPreset(
+        context: Context,
+        enabled: Boolean,
+        forceEmergencyClear: Boolean = false
+    ): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        synchronized(chromePolicyLock) {
+            val currentlyEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+            val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
+            if (!forceEmergencyClear && !UrlBlocklistMath.canTogglePreset(currentlyEnabled, enabled, coreTimerArmed)) {
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = true,
+                    errorMessage = "Adult-Game Hubs preset is LOCKED ON until the Monotonic Core Timer expires."
+                )
+            }
+            val customEntries = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
+            val applied = pushLayeredChromeUrlBlocklistLocked(
+                appContext = appContext,
+                adultGameHubsEnabled = enabled,
+                customEntries = customEntries,
+                allowMissingDeviceOwnerOrChrome = forceEmergencyClear
+            )
+            if (!applied.success) {
+                return applied
+            }
+            WatchdogPreferences.setAdultGameHubsEnabledDirectBoot(appContext, enabled)
+            val notice = if (enabled) {
+                if (coreTimerArmed) {
+                    "Adult-Game Hubs ON (${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} domains · LOCKED ON)."
+                } else {
+                    "Adult-Game Hubs ON (${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} domains blocked in Chrome)."
+                }
+            } else {
+                "Adult-Game Hubs OFF."
+            }
+            Log.i(TAG, "setAdultGameHubsPreset($enabled): applied & verified")
+            return BrowserDnsMutationResult(
+                success = true,
+                isArmed = enabled || customEntries.isNotEmpty(),
+                noticeMessage = notice
+            )
+        }
+    }
+
+    fun addCustomUrlBlocklistEntry(
+        context: Context,
+        rawEntry: String
+    ): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        val validation = UrlBlocklistMath.normalizeAndValidateEntry(rawEntry)
+        val normalized = validation.normalized
+        if (!validation.isValid || normalized.isNullOrEmpty()) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = false,
+                errorMessage = validation.errorMessage ?: "Invalid domain or URL pattern."
+            )
+        }
+        synchronized(chromePolicyLock) {
+            val currentEntries = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
+            if (currentEntries.any { it.equals(normalized, ignoreCase = true) }) {
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = true,
+                    errorMessage = "Already blocked: $normalized"
+                )
+            }
+            if (currentEntries.size >= UrlBlocklistMath.DEFAULT_MAX_ENTRIES) {
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = true,
+                    errorMessage = "Custom blocklist limit reached (${UrlBlocklistMath.DEFAULT_MAX_ENTRIES} entries)."
+                )
+            }
+            val nextEntries = currentEntries + normalized
+            val presetEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+            val applied = pushLayeredChromeUrlBlocklistLocked(
+                appContext = appContext,
+                adultGameHubsEnabled = presetEnabled,
+                customEntries = nextEntries,
+                allowMissingDeviceOwnerOrChrome = false
+            )
+            if (!applied.success) {
+                return applied
+            }
+            WatchdogPreferences.setCustomUrlBlocklistDirectBoot(appContext, nextEntries)
+            Log.i(TAG, "addCustomUrlBlocklistEntry($normalized): applied & verified (total=${nextEntries.size})")
+            return BrowserDnsMutationResult(
+                success = true,
+                isArmed = true,
+                noticeMessage = "Blocked in Chrome: $normalized"
+            )
+        }
+    }
+
+    fun removeCustomUrlBlocklistEntry(
+        context: Context,
+        entry: String,
+        forceEmergencyClear: Boolean = false
+    ): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        synchronized(chromePolicyLock) {
+            val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
+            if (!forceEmergencyClear && !UrlBlocklistMath.canRemoveEntry(coreTimerArmed)) {
+                return BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = true,
+                    errorMessage = "Custom blocklist entries are LOCKED until the Monotonic Core Timer expires."
+                )
+            }
+            val currentEntries = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
+            val nextEntries = currentEntries.filterNot { it.equals(entry.trim(), ignoreCase = true) }
+            if (nextEntries.size == currentEntries.size) {
+                return BrowserDnsMutationResult(
+                    success = true,
+                    isArmed = currentEntries.isNotEmpty() || WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext),
+                    noticeMessage = "Entry already removed."
+                )
+            }
+            val presetEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
+            val applied = pushLayeredChromeUrlBlocklistLocked(
+                appContext = appContext,
+                adultGameHubsEnabled = presetEnabled,
+                customEntries = nextEntries,
+                allowMissingDeviceOwnerOrChrome = forceEmergencyClear
+            )
+            if (!applied.success) {
+                return applied
+            }
+            WatchdogPreferences.setCustomUrlBlocklistDirectBoot(appContext, nextEntries)
+            Log.i(TAG, "removeCustomUrlBlocklistEntry(${entry.trim()}): applied & verified (total=${nextEntries.size})")
+            return BrowserDnsMutationResult(
+                success = true,
+                isArmed = presetEnabled || nextEntries.isNotEmpty(),
+                noticeMessage = "Removed: ${entry.trim()}"
+            )
+        }
+    }
+
+    fun clearCustomUrlBlocklistForEmergencyRecovery(context: Context): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        synchronized(chromePolicyLock) {
+            WatchdogPreferences.setAdultGameHubsEnabledDirectBoot(appContext, false)
+            WatchdogPreferences.setCustomUrlBlocklistDirectBoot(appContext, emptyList())
+            val applied = pushLayeredChromeUrlBlocklistLocked(
+                appContext = appContext,
+                adultGameHubsEnabled = false,
+                customEntries = emptyList(),
+                allowMissingDeviceOwnerOrChrome = true
+            )
+            Log.i(TAG, "clearCustomUrlBlocklistForEmergencyRecovery: cleared (chromeSynced=${applied.success})")
+            return BrowserDnsMutationResult(
+                success = applied.success,
+                isArmed = false,
+                errorMessage = applied.errorMessage,
+                noticeMessage = "Custom URL blocklist & Adult-Game Hubs cleared."
+            )
+        }
+    }
+
+    private fun pushLayeredChromeUrlBlocklistLocked(
+        appContext: Context,
+        adultGameHubsEnabled: Boolean,
+        customEntries: List<String>,
+        allowMissingDeviceOwnerOrChrome: Boolean
+    ): BrowserDnsMutationResult {
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return if (allowMissingDeviceOwnerOrChrome) {
+                BrowserDnsMutationResult(success = true, isArmed = false)
+            } else {
+                BrowserDnsMutationResult(success = false, isArmed = false, errorMessage = "DevicePolicyManager unavailable.")
+            }
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return if (allowMissingDeviceOwnerOrChrome) {
+                BrowserDnsMutationResult(success = true, isArmed = false)
+            } else {
+                BrowserDnsMutationResult(success = false, isArmed = false, errorMessage = "FocusLock is not set as Device Owner.")
+            }
+        }
+        if (!isPackageInstalled(appContext.packageManager, CHROME_PACKAGE)) {
+            return if (allowMissingDeviceOwnerOrChrome) {
+                BrowserDnsMutationResult(success = true, isArmed = false)
+            } else {
+                BrowserDnsMutationResult(success = false, isArmed = false, errorMessage = "Google Chrome ($CHROME_PACKAGE) is not installed.")
+            }
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val previousBundle = runCatching {
+            dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
+        }.getOrNull() ?: Bundle()
+
+        val chromePolicyActive =
+            WatchdogPreferences.isChromePolicyLockEnabledDirectBoot(appContext) ||
+                isChromeRestrictionsBundleActive(previousBundle)
+        val accountGuardActive =
+            WatchdogPreferences.isChromeAccountGuardLockEnabledDirectBoot(appContext) ||
+                isChromeAccountGuardBundleActive(previousBundle)
+        val historyActive =
+            WatchdogPreferences.isHistoryAccountabilityLockEnabledDirectBoot(appContext) ||
+                isHistoryAccountabilityBundleActive(previousBundle, requireAllUrls = false)
+        val config = if (chromePolicyActive) normalizeConfig(loadChromePolicyConfig(appContext)) else null
+
+        val targetBundle = if (chromePolicyActive && config != null) {
+            buildChromeRestrictionsBundle(
+                config = config,
+                includeAccountGuard = accountGuardActive,
+                includeHistoryAccountability = historyActive,
+                adultGameHubsEnabled = adultGameHubsEnabled,
+                customEntries = customEntries
+            )
+        } else {
+            buildStandaloneChromeBundle(
+                includeAccountGuard = accountGuardActive,
+                includeHistoryAccountability = historyActive,
+                adultGameHubsEnabled = adultGameHubsEnabled,
+                customEntries = customEntries
+            )
+        }
+
+        val expectedBlocklist = buildCombinedUrlBlocklist(
+            chromePolicyRules = if (chromePolicyActive && config != null) buildEffectiveChromeBlocklist(config) else emptyList(),
+            includeHistoryAccountability = historyActive,
+            adultGameHubsEnabled = adultGameHubsEnabled,
+            customEntries = customEntries
+        )
+
+        return try {
+            dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, targetBundle)
+            val applied = runCatching {
+                dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
+            }.getOrNull()
+            val actualBlocklist = readBundleBlocklist(applied)
+            if (actualBlocklist != expectedBlocklist) {
+                runCatching {
+                    dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, previousBundle)
+                }
+                BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = adultGameHubsEnabled || customEntries.isNotEmpty(),
+                    errorMessage = "Chrome URLBlocklist verification failed."
+                )
+            } else {
+                BrowserDnsMutationResult(
+                    success = true,
+                    isArmed = adultGameHubsEnabled || customEntries.isNotEmpty()
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "pushLayeredChromeUrlBlocklistLocked failed", e)
+            runCatching {
+                dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, previousBundle)
+            }
+            BrowserDnsMutationResult(
+                success = false,
+                isArmed = adultGameHubsEnabled || customEntries.isNotEmpty(),
+                errorMessage = "Chrome URLBlocklist update failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            )
         }
     }
 }

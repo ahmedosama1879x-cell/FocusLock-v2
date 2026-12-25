@@ -4419,8 +4419,10 @@ private fun LocksTab(
             val dnsActive = systemPolicyStatus.isDnsLockArmed ||
                 PrivateDnsManager.readObservedState(appContext).mode == PrivateDnsMode.STRICT_HOST
             val historyActive = BrowserDnsPolicyManager.isHistoryAccountabilityLockActive(appContext)
+            val urlBlocklistActive = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext) ||
+                WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext).isNotEmpty()
             val zenActive = ZenRuleManager.isZenActive(appContext) || ZenRuleManager.isGrayscaleObservedOn(appContext)
-            listOf(dnsActive, historyActive, zenActive).count { it }
+            listOf(dnsActive, historyActive, urlBlocklistActive, zenActive).count { it }
         }
     }
 
@@ -4590,7 +4592,7 @@ private fun LocksTab(
 
         VaultAccordionSection(
             title = "01 // TACTICAL SHIELDS & ZEN",
-            badgeText = "$tacticalShieldsArmedCount/3",
+            badgeText = "$tacticalShieldsArmedCount/4",
             hasActiveLocks = tacticalShieldsArmedCount > 0,
             expanded = shieldsExpanded,
             onToggle = { shieldsExpanded = !shieldsExpanded }
