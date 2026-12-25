@@ -76,17 +76,17 @@ private val ShieldShape = RoundedCornerShape(TacticalTokens.CardRadius)
  * Chrome History Accountability Lock, and API 35 Zen & Grayscale controls.
  */
 @Composable
-fun ShieldsControlSection(context: Context, isDeviceOwner: Boolean, modifier: Modifier = Modifier) {
+fun ShieldsControlSection(context: Context, isDeviceOwner: Boolean, onPrivateDnsHostApplied: (String) -> Unit = {}, modifier: Modifier = Modifier) {
     val appContext = remember(context) { context.applicationContext }
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        PrivateDnsDotCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
+        PrivateDnsDotCard(appContext = appContext, isDeviceOwner = isDeviceOwner, onPrivateDnsHostApplied = onPrivateDnsHostApplied)
         HistoryAccountabilityCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         ZenGrayscaleCard(appContext = appContext)
     }
 }
 
 @Composable
-private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean) {
+private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean, onPrivateDnsHostApplied: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val policyState = remember { mutableStateOf(PrivateDnsPolicyState(PrivateDnsMode.OPPORTUNISTIC, null, null)) }
     val observedState = remember { mutableStateOf(ObservedPrivateDnsState(PrivateDnsMode.OFF, null, isDeviceOwner)) }
@@ -126,10 +126,10 @@ private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean) {
             ShieldCardHeader("PRIVATE DNS (DoT)", badge, accent, lockedIcon = isLockedBounded)
             Column(Modifier.fillMaxWidth().clip(ShieldShape).background(TacticalTokens.BgElevated).border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, ShieldShape).padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                    Text(observedState.value.host ?: if (effectiveDo) "Opportunistic / Auto" else "Device Owner inactive", color = TacticalTokens.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(observedState.value.host ?: if (effectiveDo) "Opportunistic / Auto" else "Device Owner inactive", color = TacticalTokens.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     if (isLockedBounded) Text(formatBoundedRemaining(remainingMs), color = TacticalTokens.AccentLocked, fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(start = 8.dp))
                 }
-                Text(if (isLockedBounded) "Bounded lock active (max 30d). No early cancel." else "Strict DoT host with bounded lock (max 30d, zero FOREVER).", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (isLockedBounded) "Bounded lock active (max 30d). No early cancel." else "Strict DoT host with bounded lock (max 30d, no forever lock).", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 2)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 DNS_HOST_PRESETS.forEach { (label, host) -> ShieldChip(label, hostInputState.value.trim().equals(host, true), accent, !busyState.value, Modifier.weight(1f)) { hostInputState.value = host; feedbackState.value = null } }
@@ -153,6 +153,7 @@ private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean) {
                     scope.launch {
                         val (r, p, o) = withContext(Dispatchers.IO) { Triple(PrivateDnsManager.applyStrictHost(appContext, host, dur), PrivateDnsManager.getDesiredPolicy(appContext), PrivateDnsManager.readObservedState(appContext)) }
                         busyState.value = false; policyState.value = p; observedState.value = o; nowMsState.longValue = System.currentTimeMillis(); feedbackState.value = r.message to !r.success
+                        if (r.success) (p.desiredHost ?: host).takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
                     }
                 }
                 ShieldActionButton("RECONCILE", TacticalTokens.AccentShield, !busyState.value && effectiveDo, Modifier.weight(1f)) {
@@ -161,6 +162,7 @@ private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean) {
                         val (r, p, o) = withContext(Dispatchers.IO) { Triple(PrivateDnsManager.reconcile(appContext), PrivateDnsManager.getDesiredPolicy(appContext), PrivateDnsManager.readObservedState(appContext)) }
                         busyState.value = false; policyState.value = p; observedState.value = o; nowMsState.longValue = System.currentTimeMillis()
                         feedbackState.value = (if (r.tamperDetected) "TAMPER DRIFT REAPPLIED: ${r.message}" else r.message) to (!r.success || r.tamperDetected)
+                        if (r.success) (p.desiredHost ?: o.host)?.takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
                     }
                 }
             }
@@ -189,10 +191,10 @@ private fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boolea
             ShieldCardHeader("HISTORY ACCOUNTABILITY", when { !isDeviceOwner -> "NOT DEVICE OWNER"; isLocked -> "LOCKED"; else -> "UNLOCKED" }, accent, lockedIcon = isLocked)
             if (isLocked) {
                 Box(Modifier.fillMaxWidth().clip(ShieldShape).background(accent.copy(alpha = 0.14f)).border(TacticalTokens.BorderWidth, accent.copy(alpha = 0.55f), ShieldShape).padding(horizontal = 8.dp, vertical = 5.dp)) {
-                    Text("HISTORY LOCKED · ACTIVITY PAGES BLOCKED", color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("HISTORY LOCKED · ACTIVITY PAGES BLOCKED", color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 2)
                 }
             }
-            Text("Chrome: History Save ON · Delete OFF · Incognito OFF · Guest OFF · Blocks myactivity & activitycontrols (accounts/security safe).", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text("Chrome: Save ON · Delete/Incognito/Guest OFF · Blocks myactivity (accounts safe).", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 3)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ShieldActionButton(when { busyState.value -> "APPLYING..."; isLocked -> "RE-VERIFY LOCK"; else -> "APPLY HISTORY LOCK" }, accent, !busyState.value && isDeviceOwner, Modifier.weight(1f)) {
                     busyState.value = true; feedbackState.value = null
@@ -247,7 +249,7 @@ private fun ZenGrayscaleCard(appContext: Context) {
 
     TacticalCard(mood = mood, containerColor = TacticalTokens.BgSurface, borderColor = if (activeState.value) accent.copy(alpha = 0.55f) else TacticalTokens.BorderHairline, contentPadding = PaddingValues(TacticalTokens.CardPadding)) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {
-            ShieldCardHeader("ZEN & GRAYSCALE", "ALARMS ALWAYS ALLOWED", accent, boltIcon = true, badgeColor = TacticalTokens.AccentReady)
+            ShieldCardHeader("ZEN & GRAYSCALE", "ALARMS ALLOWED", accent, boltIcon = true, badgeColor = TacticalTokens.AccentReady)
             if (!apiSupported) {
                 Text("Requires Android 15 (API 35)+ for ZenDeviceEffects.", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
             } else if (!hasPerm) {
@@ -295,10 +297,10 @@ private fun ShieldCardHeader(title: String, badge: String, accent: Color, locked
     Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
         Row(Modifier.weight(1f), Arrangement.spacedBy(TacticalTokens.CompactGap), Alignment.CenterVertically) {
             when { boltIcon -> PixelBoltSprite(accent, Modifier.size(16.dp)); lockedIcon -> PixelLockSprite(accent, Modifier.size(16.dp)); else -> PixelShieldSprite(accent, Modifier.size(16.dp)) }
-            Text(title, color = TacticalTokens.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, color = TacticalTokens.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Box(Modifier.padding(start = 6.dp).clip(ShieldShape).background(badgeColor.copy(alpha = 0.14f)).border(TacticalTokens.BorderWidth, badgeColor.copy(alpha = 0.6f), ShieldShape).padding(horizontal = 6.dp, vertical = 3.dp), contentAlignment = Alignment.Center) {
-            Text(badge, color = badgeColor, fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(badge, color = badgeColor, fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
         }
     }
 }

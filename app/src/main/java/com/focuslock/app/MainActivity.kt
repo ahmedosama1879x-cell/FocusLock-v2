@@ -4365,21 +4365,6 @@ private fun LocksTab(
                 }
             }
 
-            CooldownManager.LOCK_KEY_DNS -> {
-                {
-                    PrivateDnsConfigPanel(
-                        dnsHostInput = dnsHostInput,
-                        isCustomMode = dnsCustomMode,
-                        livePrivateDnsHost = systemPolicyStatus.browserDns.livePrivateDnsHost,
-                        isDnsLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
-                        isBusy = isCardBusy,
-                        onHostInputChange = onDnsHostInputChange,
-                        onSelectPresetHost = onSelectDnsPresetHost,
-                        onSelectCustomMode = onSelectDnsCustomMode
-                    )
-                }
-            }
-
             else -> null
         }
 
@@ -4449,7 +4434,8 @@ private fun LocksTab(
 
         ShieldsControlSection(
             context = LocalContext.current,
-            isDeviceOwner = isDeviceOwner
+            isDeviceOwner = isDeviceOwner,
+            onPrivateDnsHostApplied = onSelectDnsPresetHost
         )
 
         LockSectionHeader("CORE SYSTEM & ANTI-TAMPER")

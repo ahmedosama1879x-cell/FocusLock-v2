@@ -17,9 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -27,6 +26,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
@@ -200,233 +200,244 @@ internal fun SuspendAppsTab(
 
     val controlsDisabled = isBatchAppMutating || busyPackages.isNotEmpty()
 
-    Column(
+    LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(bottom = 12.dp)
     ) {
         if (!isDeviceOwner) {
-            InfoBanner(
-                title = "Device Owner Required for App Suspension",
-                body = "Read-only preview. When ready to switch from OwnDroid:\nadb shell dpm set-device-owner $packageName/.DeviceOwnerReceiver",
-                accentColor = AccentAmber
-            )
-        }
-
-        OvernightScheduleCard(
-            apps = apps,
-            isBusy = controlsDisabled,
-            isBrowserLockArmed = isBrowserLockArmed,
-            managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
-            armedDurations = armedDurations,
-            onScheduleReconciled = onScheduleReconciled
-        )
-
-        UniversalAppDialerCard(
-            expanded = dialerExpandedState.value,
-            defaultAppLockDurationMs = defaultAppLockDurationMs,
-            dialerDurationMs = dialerDurationMsState.longValue,
-            batchSelectMode = batchSelectModeState.value,
-            batchActionSuspend = batchActionSuspendState.value,
-            selectedPackages = effectiveSelectedPackages,
-            apps = apps,
-            isDeviceOwner = isDeviceOwner,
-            isBusy = controlsDisabled,
-            isBrowserLockArmed = isBrowserLockArmed,
-            managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
-            armedDurations = armedDurations,
-            onToggleExpanded = { dialerExpandedState.value = !dialerExpandedState.value },
-            onSelectDialerDuration = { dialerDurationMsState.longValue = it },
-            onApplyDefaultTimer = { onApplyDefaultAppDuration(dialerDurationMsState.longValue) },
-            onToggleBatchSelectMode = {
-                val nextMode = !batchSelectModeState.value
-                batchSelectModeState.value = nextMode
-                if (!nextMode) {
-                    selectedPackagesState.value = emptySet()
-                }
-            },
-            onSetBatchActionSuspend = { batchActionSuspendState.value = it },
-            onSelectAllSuspended = {
-                batchSelectModeState.value = true
-                selectedPackagesState.value = apps
-                    .filter { it.isSuspended }
-                    .map { it.packageName }
-                    .toSet()
-            },
-            onSelectAllFrozen = {
-                batchSelectModeState.value = true
-                selectedPackagesState.value = apps
-                    .filter { it.isHidden }
-                    .map { it.packageName }
-                    .toSet()
-            },
-            onClearSelection = { selectedPackagesState.value = emptySet() },
-            onBatchLockOrRatchet = {
-                if (effectiveSelectedPackages.isNotEmpty()) {
-                    onBatchLockOrRatchetApps(
-                        effectiveSelectedPackages,
-                        dialerDurationMsState.longValue,
-                        batchActionSuspendState.value
-                    )
-                }
+            item(key = "do_banner", contentType = "banner") {
+                InfoBanner(
+                    title = "Device Owner Required for App Suspension",
+                    body = "Read-only preview. When ready to switch from OwnDroid:\nadb shell dpm set-device-owner $packageName/.DeviceOwnerReceiver",
+                    accentColor = AccentAmber
+                )
             }
-        )
+        }
 
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchQueryChange,
-            placeholder = { Text("Search apps or package name...", fontSize = 13.sp) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterPill(
-                label = if (showSystemApps) "SYSTEM APPS: ON" else "SYSTEM APPS: OFF",
-                active = showSystemApps,
-                enabled = !controlsDisabled,
-                modifier = Modifier.weight(1f),
-                onClick = onToggleShowSystem
-            )
-            FilterPill(
-                label = if (showSuspendedOnly) "FILTER: SUSPENDED" else "FILTER: ALL",
-                active = showSuspendedOnly,
-                enabled = true,
-                modifier = Modifier.weight(1f),
-                onClick = onToggleShowSuspendedOnly
+        item(key = "overnight_schedule", contentType = "overnight_schedule") {
+            OvernightScheduleCard(
+                apps = apps,
+                isBusy = controlsDisabled,
+                isBrowserLockArmed = isBrowserLockArmed,
+                managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
+                armedDurations = armedDurations,
+                onScheduleReconciled = onScheduleReconciled
             )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "SUSPENDED: $suspendedCount / ${apps.size}  |  Frozen: ${hiddenPackages.size}",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = if (hiddenPackages.isNotEmpty()) TacticalTokens.AccentReset else TacticalTokens.TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
+        item(key = "universal_dialer", contentType = "universal_dialer") {
+            UniversalAppDialerCard(
+                expanded = dialerExpandedState.value,
+                defaultAppLockDurationMs = defaultAppLockDurationMs,
+                dialerDurationMs = dialerDurationMsState.longValue,
+                batchSelectMode = batchSelectModeState.value,
+                batchActionSuspend = batchActionSuspendState.value,
+                selectedPackages = effectiveSelectedPackages,
+                apps = apps,
+                isDeviceOwner = isDeviceOwner,
+                isBusy = controlsDisabled,
+                isBrowserLockArmed = isBrowserLockArmed,
+                managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
+                armedDurations = armedDurations,
+                onToggleExpanded = { dialerExpandedState.value = !dialerExpandedState.value },
+                onSelectDialerDuration = { dialerDurationMsState.longValue = it },
+                onApplyDefaultTimer = { onApplyDefaultAppDuration(dialerDurationMsState.longValue) },
+                onToggleBatchSelectMode = {
+                    val nextMode = !batchSelectModeState.value
+                    batchSelectModeState.value = nextMode
+                    if (!nextMode) {
+                        selectedPackagesState.value = emptySet()
+                    }
+                },
+                onSetBatchActionSuspend = { batchActionSuspendState.value = it },
+                onSelectAllSuspended = {
+                    batchSelectModeState.value = true
+                    selectedPackagesState.value = apps
+                        .filter { it.isSuspended }
+                        .map { it.packageName }
+                        .toSet()
+                },
+                onSelectAllFrozen = {
+                    batchSelectModeState.value = true
+                    selectedPackagesState.value = apps
+                        .filter { it.isHidden }
+                        .map { it.packageName }
+                        .toSet()
+                },
+                onClearSelection = { selectedPackagesState.value = emptySet() },
+                onBatchLockOrRatchet = {
+                    if (effectiveSelectedPackages.isNotEmpty()) {
+                        onBatchLockOrRatchetApps(
+                            effectiveSelectedPackages,
+                            dialerDurationMsState.longValue,
+                            batchActionSuspendState.value
+                        )
+                    }
+                }
             )
-            if (isRefreshing) {
+        }
+
+        item(key = "app_search", contentType = "search") {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                placeholder = { Text("Search apps or package name...", fontSize = 13.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        item(key = "filter_row", contentType = "filter_row") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterPill(
+                    label = if (showSystemApps) "SYSTEM APPS: ON" else "SYSTEM APPS: OFF",
+                    active = showSystemApps,
+                    enabled = !controlsDisabled,
+                    modifier = Modifier.weight(1f),
+                    onClick = onToggleShowSystem
+                )
+                FilterPill(
+                    label = if (showSuspendedOnly) "FILTER: SUSPENDED" else "FILTER: ALL",
+                    active = showSuspendedOnly,
+                    enabled = true,
+                    modifier = Modifier.weight(1f),
+                    onClick = onToggleShowSuspendedOnly
+                )
+            }
+        }
+
+        item(key = "summary_row", contentType = "summary_row") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = "REFRESHING...",
-                    fontSize = 10.sp,
+                    text = "SUSPENDED: $suspendedCount / ${apps.size}  |  Frozen: ${hiddenPackages.size}",
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
-                    color = TacticalTokens.AccentShield,
+                    color = if (hiddenPackages.isNotEmpty()) TacticalTokens.AccentReset else TacticalTokens.TextSecondary,
                     maxLines = 1,
-                    softWrap = false
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
+                if (isRefreshing) {
+                    Text(
+                        text = "REFRESHING...",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = TacticalTokens.AccentShield,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
 
         if (totalLockedCount > 0) {
-            OutlinedButton(
-                onClick = onStartCooldownForAllLocked,
-                enabled = isDeviceOwner && !controlsDisabled && eligibleCooldownQueueCount > 0,
-                shape = SuspendControlShape,
-                border = BorderStroke(TacticalTokens.BorderWidth, TacticalTokens.BorderStrong),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = TacticalTokens.MinTouchTarget)
-            ) {
-                Text(
-                    text = if (eligibleCooldownQueueCount > 0) {
-                        "Start Cooldown for All Locked Apps ($eligibleCooldownQueueCount)"
-                    } else {
-                        "Cooldown Already Running for All Locked Apps"
-                    },
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+            item(key = "cooldown_all_locked", contentType = "cooldown_all") {
+                OutlinedButton(
+                    onClick = onStartCooldownForAllLocked,
+                    enabled = isDeviceOwner && !controlsDisabled && eligibleCooldownQueueCount > 0,
+                    shape = SuspendControlShape,
+                    border = BorderStroke(TacticalTokens.BorderWidth, TacticalTokens.BorderStrong),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = TacticalTokens.MinTouchTarget)
+                ) {
+                    Text(
+                        text = if (eligibleCooldownQueueCount > 0) {
+                            "Start Cooldown for All Locked Apps ($eligibleCooldownQueueCount)"
+                        } else {
+                            "Cooldown Already Running for All Locked Apps"
+                        },
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
         if (isInitialLoading) {
-            Text(
-                text = if (showSystemApps) "Loading installed & system packages..." else "Loading installed apps...",
-                color = TextMuted,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(top = 12.dp)
-            )
+            item(key = "initial_loading", contentType = "loading") {
+                Text(
+                    text = if (showSystemApps) "Loading installed & system packages..." else "Loading installed apps...",
+                    color = TextMuted,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 12.dp)
+                )
+            }
         } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 12.dp)
-            ) {
-                items(
-                    items = filteredApps,
-                    key = { it.packageName },
-                    contentType = { "app_row" }
-                ) { app ->
-                    val isRowBusy = isBatchAppMutating || busyPackages.contains(app.packageName)
-                    val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
-                    val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
-                    val isBrowserManaged = isBrowserLockArmed &&
-                        managedSecondaryBrowserPackages.contains(app.packageName)
-                    val isChromeBlocked = isBrowserLockArmed &&
-                        app.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE
+            items(
+                items = filteredApps,
+                key = { it.packageName },
+                contentType = { "app_row" }
+            ) { app ->
+                val isRowBusy = isBatchAppMutating || busyPackages.contains(app.packageName)
+                val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+                val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
+                val isBrowserManaged = isBrowserLockArmed &&
+                    managedSecondaryBrowserPackages.contains(app.packageName)
+                val isChromeBlocked = isBrowserLockArmed &&
+                    app.packageName == BrowserDnsPolicyManager.CHROME_PACKAGE
 
-                    VaultAppControlRow(
-                        item = app,
-                        showSystemBadge = showSystemApps && app.isSystemApp,
-                        enabled = isDeviceOwner && !isRowBusy,
-                        batchSelectMode = batchSelectModeState.value,
-                        isBatchSelected = effectiveSelectedPackages.contains(app.packageName),
-                        isBrowserLockManaged = isBrowserManaged,
-                        isChromeBlockedByBrowserLock = isChromeBlocked,
-                        defaultAppDurationMs = defaultAppLockDurationMs,
-                        preferredSuspendMs = preferredDurations[suspendKey] ?: defaultAppLockDurationMs,
-                        preferredFreezeMs = preferredDurations[freezeKey] ?: defaultAppLockDurationMs,
-                        armedSuspendMs = armedDurations[suspendKey],
-                        armedFreezeMs = armedDurations[freezeKey],
-                        suspendPending = pendingCooldowns[suspendKey],
-                        freezePending = pendingCooldowns[freezeKey],
-                        suspendRemainingMs = cooldownRemainingByKey[suspendKey] ?: 0L,
-                        freezeRemainingMs = cooldownRemainingByKey[freezeKey] ?: 0L,
-                        expandedDialerTarget = expandedRowDialersState.value[app.packageName],
-                        onToggleBatchSelect = {
-                            val cur = selectedPackagesState.value
-                            selectedPackagesState.value = if (cur.contains(app.packageName)) {
-                                cur - app.packageName
-                            } else {
-                                cur + app.packageName
-                            }
-                        },
-                        onToggleDialerTarget = { target ->
-                            val cur = expandedRowDialersState.value
-                            expandedRowDialersState.value = if (cur[app.packageName] == target) {
-                                cur - app.packageName
-                            } else {
-                                cur + (app.packageName to target)
-                            }
-                        },
-                        onSelectUnlockedDuration = { durationMs ->
-                            onSelectUnlockedAppDuration(app.packageName, durationMs)
-                        },
-                        onRatchetUp = { durationMs, isFreeze ->
-                            onRatchetAppDurationUp(app.packageName, durationMs, isFreeze)
-                        },
-                        onLockBrowserWithAppTimer = { durationMs ->
-                            onLockAppWithBrowserTimer(app, durationMs)
-                        },
-                        onToggleSuspend = { shouldSuspend -> onToggleSuspend(app, shouldSuspend) },
-                        onToggleFreeze = { shouldHide -> onToggleFreeze(app, shouldHide) },
-                        onConfirmSuspendUnlock = { onConfirmAppCooldownUnlock(app, false) },
-                        onConfirmFreezeUnlock = { onConfirmAppCooldownUnlock(app, true) },
-                        onCancelSuspendCooldown = { onCancelAppCooldown(app.packageName, false) },
-                        onCancelFreezeCooldown = { onCancelAppCooldown(app.packageName, true) }
-                    )
-                }
+                VaultAppControlRow(
+                    item = app,
+                    showSystemBadge = showSystemApps && app.isSystemApp,
+                    enabled = isDeviceOwner && !isRowBusy,
+                    batchSelectMode = batchSelectModeState.value,
+                    isBatchSelected = effectiveSelectedPackages.contains(app.packageName),
+                    isBrowserLockManaged = isBrowserManaged,
+                    isChromeBlockedByBrowserLock = isChromeBlocked,
+                    defaultAppDurationMs = defaultAppLockDurationMs,
+                    preferredSuspendMs = preferredDurations[suspendKey] ?: defaultAppLockDurationMs,
+                    preferredFreezeMs = preferredDurations[freezeKey] ?: defaultAppLockDurationMs,
+                    armedSuspendMs = armedDurations[suspendKey],
+                    armedFreezeMs = armedDurations[freezeKey],
+                    suspendPending = pendingCooldowns[suspendKey],
+                    freezePending = pendingCooldowns[freezeKey],
+                    suspendRemainingMs = cooldownRemainingByKey[suspendKey] ?: 0L,
+                    freezeRemainingMs = cooldownRemainingByKey[freezeKey] ?: 0L,
+                    expandedDialerTarget = expandedRowDialersState.value[app.packageName],
+                    onToggleBatchSelect = {
+                        val cur = selectedPackagesState.value
+                        selectedPackagesState.value = if (cur.contains(app.packageName)) {
+                            cur - app.packageName
+                        } else {
+                            cur + app.packageName
+                        }
+                    },
+                    onToggleDialerTarget = { target ->
+                        val cur = expandedRowDialersState.value
+                        expandedRowDialersState.value = if (cur[app.packageName] == target) {
+                            cur - app.packageName
+                        } else {
+                            cur + (app.packageName to target)
+                        }
+                    },
+                    onSelectUnlockedDuration = { durationMs ->
+                        onSelectUnlockedAppDuration(app.packageName, durationMs)
+                    },
+                    onRatchetUp = { durationMs, isFreeze ->
+                        onRatchetAppDurationUp(app.packageName, durationMs, isFreeze)
+                    },
+                    onLockBrowserWithAppTimer = { durationMs ->
+                        onLockAppWithBrowserTimer(app, durationMs)
+                    },
+                    onToggleSuspend = { shouldSuspend -> onToggleSuspend(app, shouldSuspend) },
+                    onToggleFreeze = { shouldHide -> onToggleFreeze(app, shouldHide) },
+                    onConfirmSuspendUnlock = { onConfirmAppCooldownUnlock(app, false) },
+                    onConfirmFreezeUnlock = { onConfirmAppCooldownUnlock(app, true) },
+                    onCancelSuspendCooldown = { onCancelAppCooldown(app.packageName, false) },
+                    onCancelFreezeCooldown = { onCancelAppCooldown(app.packageName, true) }
+                )
             }
         }
     }
@@ -528,34 +539,30 @@ private fun UniversalAppDialerCard(
                 tint = dialerAccent,
                 modifier = Modifier.size(16.dp)
             )
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "UNIVERSAL APP DIALER",
-                        color = TacticalTokens.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    SuspendStatusPill(
-                        text = "DEFAULT: $defaultLabel",
-                        textColor = TacticalTokens.AccentShield,
-                        borderColor = TacticalTokens.AccentShield.copy(alpha = 0.45f),
-                        bgColor = TacticalTokens.AccentShield.copy(alpha = 0.14f)
-                    )
-                }
-                Spacer(modifier = Modifier.height(2.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
                 Text(
-                    text = "Set default app timer or batch lock / ratchet selected apps upward.",
+                    text = "UNIVERSAL APP DIALER",
+                    color = TacticalTokens.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                SuspendStatusPill(
+                    text = "DEFAULT: $defaultLabel",
+                    textColor = TacticalTokens.AccentShield,
+                    borderColor = TacticalTokens.AccentShield.copy(alpha = 0.45f),
+                    bgColor = TacticalTokens.AccentShield.copy(alpha = 0.14f)
+                )
+                Text(
+                    text = "Default app timer or batch lock / ratchet upward.",
                     color = TacticalTokens.TextSecondary,
                     fontSize = 11.sp,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -1338,6 +1345,8 @@ private fun OvernightScheduleCard(
     val scope = rememberCoroutineScope()
 
     val expandedState = rememberSaveable { mutableStateOf(false) }
+    val showAppsDialogState = remember { mutableStateOf(false) }
+    val appPickerSearchState = remember { mutableStateOf("") }
     val rulesState = remember { mutableStateOf<List<ScheduleRule>>(emptyList()) }
     val targetPackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
     val nowState = remember { mutableStateOf(ZonedDateTime.now()) }
@@ -1539,7 +1548,7 @@ private fun OvernightScheduleCard(
                         color = if (isActive) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
@@ -1555,7 +1564,7 @@ private fun OvernightScheduleCard(
                     text = subtitleText,
                     color = if (isActive) TacticalTokens.AccentReset else TacticalTokens.TextSecondary,
                     fontSize = 11.sp,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -1846,19 +1855,128 @@ private fun OvernightScheduleCard(
                             fontSize = 11.sp
                         )
                     } else {
-                        Column(
+                        val selectedApps = sortedAppsForSchedule.filter {
+                            targetPackagesState.value.contains(it.packageName)
+                        }
+                        if (selectedApps.isEmpty()) {
+                            Text(
+                                text = "No target apps selected yet.",
+                                color = TacticalTokens.TextMuted,
+                                fontSize = 11.sp
+                            )
+                        } else {
+                            val previewApps = selectedApps.take(4)
+                            val overflowCount = (selectedApps.size - previewApps.size).coerceAtLeast(0)
+                            val previewText = buildString {
+                                append(previewApps.joinToString(", ") { it.label })
+                                if (overflowCount > 0) {
+                                    append(" +$overflowCount more")
+                                }
+                            }
+                            Text(
+                                text = "Selected: $previewText",
+                                color = TacticalTokens.TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                appPickerSearchState.value = ""
+                                showAppsDialogState.value = true
+                            },
+                            enabled = !isBusy && !isReconcilingState.value,
+                            shape = SuspendControlShape,
+                            border = BorderStroke(TacticalTokens.BorderWidth, TacticalTokens.BorderStrong),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 160.dp)
-                                .verticalScroll(rememberScrollState()),
+                                .heightIn(min = TacticalTokens.MinTouchTarget)
+                        ) {
+                            Text(
+                                text = "Show Apps (${sortedAppsForSchedule.size})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAppsDialogState.value) {
+        val pickerQuery = appPickerSearchState.value.trim().lowercase(Locale.US)
+        val filteredScheduleApps = remember(sortedAppsForSchedule, pickerQuery) {
+            if (pickerQuery.isEmpty()) {
+                sortedAppsForSchedule
+            } else {
+                sortedAppsForSchedule.filter { app ->
+                    app.label.lowercase(Locale.US).contains(pickerQuery) ||
+                        app.packageName.lowercase(Locale.US).contains(pickerQuery)
+                }
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showAppsDialogState.value = false },
+            containerColor = TacticalTokens.BgSurface,
+            title = {
+                Text(
+                    text = "Schedule Target Apps (${targetPackagesState.value.size})",
+                    color = TacticalTokens.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = appPickerSearchState.value,
+                        onValueChange = { appPickerSearchState.value = it },
+                        placeholder = { Text("Filter apps...", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (isActive) {
+                        Text(
+                            text = "Active window: you can add apps, but removing locked apps waits until $unlockTimeText.",
+                            color = TacticalTokens.AccentReset,
+                            fontSize = 11.sp,
+                            maxLines = 2
+                        )
+                    }
+                    if (filteredScheduleApps.isEmpty()) {
+                        Text(
+                            text = "No matching apps.",
+                            color = TacticalTokens.TextMuted,
+                            fontSize = 11.sp
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 360.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            for (app in sortedAppsForSchedule) {
+                            items(
+                                items = filteredScheduleApps,
+                                key = { it.packageName }
+                            ) { app ->
                                 val isSelected = targetPackagesState.value.contains(app.packageName)
                                 val canToggleRow = addTargetsEnabled && (!isActive || !isSelected)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = TacticalTokens.MinTouchTarget)
                                         .clip(SuspendControlShape)
                                         .clickable(enabled = canToggleRow) {
                                             if (isSelected) {
@@ -1901,8 +2019,18 @@ private fun OvernightScheduleCard(
                         }
                     }
                 }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAppsDialogState.value = false }) {
+                    Text(
+                        text = "DONE",
+                        color = TacticalTokens.AccentShield,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
             }
-        }
+        )
     }
 }
 

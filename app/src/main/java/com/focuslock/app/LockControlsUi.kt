@@ -543,13 +543,13 @@ internal fun buildLockFeatureSpecs(
         LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_DNS,
             section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
-            title = "Custom Private DNS & VPN Lock",
-            shortLabel = "PRIVATE DNS LOCK",
-            description = "Locks Android Private DNS to a verified DoT host and disables Private DNS, VPN & Network Reset changes (DISALLOW_CONFIG_PRIVATE_DNS + DISALLOW_CONFIG_VPN + DISALLOW_NETWORK_RESET).",
+            title = "VPN & Network Settings Lock",
+            shortLabel = "VPN & NET LOCK",
+            description = "Locks Android Private DNS, VPN & Network Reset settings (DISALLOW_CONFIG_PRIVATE_DNS + DISALLOW_CONFIG_VPN + DISALLOW_NETWORK_RESET) using the DoT host configured in PRIVATE DNS (DoT) above.",
             statusSummary = when {
                 !browserDns.dnsLockSupported -> "Status: Requires Android 10+"
-                policyStatus.isDnsLockArmed -> "Status: LOCKED · Live OS DNS: $activeDnsDisplayHost"
-                else -> "Status: OPEN · Selected Host: ${browserDns.configuredDnsHost}"
+                policyStatus.isDnsLockArmed -> "Status: LOCKED · Active DoT: $activeDnsDisplayHost"
+                else -> "Status: OPEN · Target DoT: ${browserDns.configuredDnsHost}"
             },
             isArmed = policyStatus.isDnsLockArmed,
             isSupported = browserDns.dnsLockSupported,
@@ -2037,30 +2037,26 @@ internal fun BatchArmCard(
                     modifier = Modifier.size(16.dp)
                 )
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "BATCH ARM & RATCHET UP",
-                        color = TacticalTokens.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    LockSmallTag(
-                        text = "$armedCount/${specs.size} ARMED",
-                        textColor = if (armedCount > 0) TacticalTokens.AccentLocked else TacticalTokens.TextSecondary,
-                        bgColor = if (armedCount > 0) TacticalTokens.AccentLocked.copy(alpha = 0.14f) else TacticalTokens.BgElevated
-                    )
-                }
-                Spacer(modifier = Modifier.height(2.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
                 Text(
-                    text = "Arm unarmed protections or extend shorter armed locks upward together.",
+                    text = "BATCH ARM & RATCHET",
+                    color = TacticalTokens.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                LockSmallTag(
+                    text = "$armedCount/${specs.size} ARMED",
+                    textColor = if (armedCount > 0) TacticalTokens.AccentLocked else TacticalTokens.TextSecondary,
+                    bgColor = if (armedCount > 0) TacticalTokens.AccentLocked.copy(alpha = 0.14f) else TacticalTokens.BgElevated
+                )
+                Text(
+                    text = "Arm unarmed protections or extend armed locks upward together.",
                     color = TacticalTokens.TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 2,
@@ -2678,64 +2674,100 @@ internal fun PolicyStatusOverviewCard(
     val suspendedBrowserCount = browserDns.suspendedSecondaryBrowserLabels.size
     val liveDnsHost = browserDns.livePrivateDnsHost ?: browserDns.configuredDnsHost
 
-    val anyPolicyArmed = policyStatus.isInstallLockArmed ||
-        policyStatus.isUnknownSourcesLockArmed ||
-        policyStatus.isUninstallLockArmed ||
-        bootShieldEnabled ||
-        policyStatus.isTimeTamperLockArmed ||
-        policyStatus.isUserControlLockArmed ||
-        policyStatus.isCompanionShieldLockArmed ||
-        policyStatus.isWatchdogLockArmed ||
-        policyStatus.isOverlayGuardLockArmed ||
-        policyStatus.isAssistKeyguardLockArmed ||
-        policyStatus.isOemEscapeLockArmed ||
-        policyStatus.isAppsControlLockArmed ||
-        policyStatus.isSafeBootLockArmed ||
-        policyStatus.isAdbLockArmed ||
-        policyStatus.isLauncherLockArmed ||
-        policyStatus.isDefaultAppsLockArmed ||
-        policyStatus.isRecentsLockArmed ||
-        policyStatus.isBrowserLockArmed ||
-        policyStatus.isChromePolicyLockArmed ||
-        policyStatus.isWebViewShieldLockArmed ||
+    val expandedState = rememberSaveable { mutableStateOf(false) }
+    val armedPolicyCount = listOf(
+        policyStatus.isInstallLockArmed,
+        policyStatus.isUnknownSourcesLockArmed,
+        policyStatus.isUninstallLockArmed,
+        bootShieldEnabled,
+        policyStatus.isTimeTamperLockArmed,
+        policyStatus.isUserControlLockArmed,
+        policyStatus.isCompanionShieldLockArmed,
+        policyStatus.isWatchdogLockArmed,
+        policyStatus.isOverlayGuardLockArmed,
+        policyStatus.isAssistKeyguardLockArmed,
+        policyStatus.isOemEscapeLockArmed,
+        policyStatus.isAppsControlLockArmed,
+        policyStatus.isSafeBootLockArmed,
+        policyStatus.isAdbLockArmed,
+        policyStatus.isLauncherLockArmed,
+        policyStatus.isDefaultAppsLockArmed,
+        policyStatus.isRecentsLockArmed,
+        policyStatus.isBrowserLockArmed,
+        policyStatus.isChromePolicyLockArmed,
+        policyStatus.isWebViewShieldLockArmed,
         policyStatus.isDnsLockArmed
+    ).count { it }
+    val anyPolicyArmed = armedPolicyCount > 0
     val overviewMood = if (anyPolicyArmed) HudMood.LOCKED else HudMood.FOCUS
 
     TacticalCard(
         mood = overviewMood,
         containerColor = TacticalTokens.BgSurface,
         borderColor = TacticalTokens.BorderHairline,
-        contentPadding = PaddingValues(TacticalTokens.CardPadding)
+        contentPadding = PaddingValues(0.dp)
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = TacticalTokens.MinTouchTarget)
+                .clickable { expandedState.value = !expandedState.value }
+                .padding(horizontal = TacticalTokens.CardPadding, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (anyPolicyArmed) {
-                    PixelLockSprite(
-                        tint = TacticalTokens.AccentLocked,
-                        modifier = Modifier.size(14.dp)
-                    )
-                } else {
-                    PixelShieldSprite(
-                        tint = TacticalTokens.AccentShield,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-                Text(
-                    text = "VERIFIED POLICY STATUS",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    color = TacticalTokens.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            if (anyPolicyArmed) {
+                PixelLockSprite(
+                    tint = TacticalTokens.AccentLocked,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else {
+                PixelShieldSprite(
+                    tint = TacticalTokens.AccentShield,
+                    modifier = Modifier.size(16.dp)
                 )
             }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = "VERIFIED POLICY STATUS",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = TacticalTokens.TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                LockSmallTag(
+                    text = "$armedPolicyCount ACTIVE",
+                    textColor = if (anyPolicyArmed) TacticalTokens.AccentLocked else TacticalTokens.TextSecondary,
+                    bgColor = if (anyPolicyArmed) TacticalTokens.AccentLocked.copy(alpha = 0.14f) else TacticalTokens.BgElevated
+                )
+            }
+            Text(
+                text = if (expandedState.value) "[HIDE]" else "[EXPAND]",
+                color = if (anyPolicyArmed) TacticalTokens.AccentLocked else TacticalTokens.AccentShield,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        if (expandedState.value) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = TacticalTokens.CardPadding,
+                        end = TacticalTokens.CardPadding,
+                        bottom = TacticalTokens.CardPadding
+                    ),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
         OverviewStatusLine(
             label = "Global Install Lock",
             value = if (policyStatus.isInstallLockArmed) "LOCKED" else "OPEN",
@@ -2902,6 +2934,7 @@ internal fun PolicyStatusOverviewCard(
             )
             Spacer(modifier = Modifier.height(2.dp))
             AnthemInlayStrip(mood = HudMood.LOCKED)
+            }
         }
     }
 }
