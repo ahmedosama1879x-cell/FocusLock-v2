@@ -275,6 +275,8 @@ function generateGeminiDailyBrief(digestJson, baselineSummary) {
     encodeURIComponent(model) + ":generateContent";
 
   var requestBody = {
+    // Explicit opt-out for single-shot daily digests (Jan 12, 2027 caching trap guard).
+    cache_control: { mode: "off" },
     contents: [
       {
         role: "user",
@@ -283,17 +285,31 @@ function generateGeminiDailyBrief(digestJson, baselineSummary) {
     ],
     generationConfig: {
       temperature: 0.2,
-      maxOutputTokens: 512,
+      maxOutputTokens: 768,
       responseMimeType: "application/json",
       responseSchema: {
         type: "OBJECT",
-        required: [
+        propertyOrdering: [
+          "reasoning_summary",
           "summary",
           "top_risk_window",
           "suggested_tweak",
+          "confidence_level",
+          "confidence_note"
+        ],
+        required: [
+          "reasoning_summary",
+          "summary",
+          "top_risk_window",
+          "suggested_tweak",
+          "confidence_level",
           "confidence_note"
         ],
         properties: {
+          reasoning_summary: {
+            type: "STRING",
+            description: "Concise evidence-first reasoning comparing today's metrics against the 28-day baseline before any verdict or suggestion."
+          },
           summary: {
             type: "STRING",
             description: "1-2 sentence objective summary of today's focus usage vs baseline."
@@ -305,6 +321,11 @@ function generateGeminiDailyBrief(digestJson, baselineSummary) {
           suggested_tweak: {
             type: "STRING",
             description: "One concrete, optional FocusLock tweak for the user to review manually."
+          },
+          confidence_level: {
+            type: "STRING",
+            enum: ["LOW", "MEDIUM", "HIGH"],
+            description: "Confidence tier based on baseline sample size and data completeness."
           },
           confidence_note: {
             type: "STRING",
@@ -764,8 +785,9 @@ function extractGeminiCandidateText_(envelope) {
 }
 
 /**
- * Strictly validates Gemini's returned structured JSON in JS (since the Gemini API
- * silently ignores schema constraints such as minLength/maxLength/allOf).
+ * Strictly validates Gemini's returned structured JSON in JS (since Gemini Structured
+ * Outputs silently strip minLength/maxLength/allOf/uniqueItems and enum constraints
+ * must still be verified defensively on the parsed payload).
  *
  * @param {*} parsed
  * @return {Object} `{ ok: true, brief }` or `{ ok: false, error }`
@@ -776,9 +798,11 @@ function validateGeminiBriefObject_(parsed) {
   }
 
   var specs = [
+    { key: "reasoning_summary", min: 5, max: 600 },
     { key: "summary", min: 5, max: 600 },
     { key: "top_risk_window", min: 2, max: 120 },
     { key: "suggested_tweak", min: 5, max: 400 },
+    { key: "confidence_level", min: 3, max: 6, enumValues: ["LOW", "MEDIUM", "HIGH"] },
     { key: "confidence_note", min: 3, max: 250 }
   ];
 
@@ -790,6 +814,9 @@ function validateGeminiBriefObject_(parsed) {
       return { ok: false, error: "gemini_missing_or_invalid_" + spec.key };
     }
     var trimmed = raw.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+    if (spec.enumValues && spec.enumValues.indexOf(trimmed) === -1) {
+      return { ok: false, error: "gemini_invalid_enum_" + spec.key };
+    }
     if (trimmed.length < spec.min || trimmed.length > spec.max) {
       return { ok: false, error: "gemini_length_out_of_bounds_" + spec.key };
     }
