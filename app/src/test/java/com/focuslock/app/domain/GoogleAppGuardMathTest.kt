@@ -338,4 +338,62 @@ class GoogleAppGuardMathTest {
             )
         )
     }
+
+    @Test
+    fun chromeOverflowMenuPopupsAreAllowedWhileDeleteAndHistoryRemainBlocked() {
+        val overflowPopupClasses = listOf(
+            "android.widget.PopupWindow",
+            "android.widget.ListPopupWindow",
+            "androidx.appcompat.widget.MenuPopupWindow",
+            "android.widget.DropDownListView",
+            "android.widget.PopupWindow\$PopupDecorView"
+        )
+        val overflowMenuTexts = listOf(
+            "New tab",
+            "Bookmarks",
+            "Downloads",
+            "History",
+            "Delete browsing data",
+            "Find in page",
+            "Desktop site",
+            "Share"
+        )
+
+        for (cls in overflowPopupClasses) {
+            val fast = GoogleAppGuardMath.evaluateFastPath(GoogleAppGuardMath.CHROME_PACKAGE, cls)
+            assertEquals("Expected fast-path ALLOW for $cls", FastPathAction.ALLOW, fast.action)
+
+            val decision = GoogleAppGuardMath.evaluate(
+                packageName = GoogleAppGuardMath.CHROME_PACKAGE,
+                activityClassName = cls,
+                nodeTexts = overflowMenuTexts
+            )
+            assertEquals("Expected ALLOW for $cls", GoogleAppGuardAction.ALLOW, decision.action)
+        }
+
+        // HistoryActivity, QuickDelete, ClearBrowsingData, and SettingsActivity with delete text still BLOCK
+        assertEquals(
+            FastPathAction.BLOCK,
+            GoogleAppGuardMath.evaluateFastPath(
+                GoogleAppGuardMath.CHROME_PACKAGE,
+                "org.chromium.chrome.browser.history.HistoryActivity"
+            ).action
+        )
+        assertEquals(
+            GoogleAppGuardAction.BLOCK,
+            GoogleAppGuardMath.evaluate(
+                packageName = GoogleAppGuardMath.CHROME_PACKAGE,
+                activityClassName = "org.chromium.chrome.browser.quick_delete.QuickDeleteDialogDelegate",
+                nodeTexts = listOf("Delete browsing data", "Delete last 15 minutes")
+            ).action
+        )
+        assertEquals(
+            GoogleAppGuardAction.BLOCK,
+            GoogleAppGuardMath.evaluate(
+                packageName = GoogleAppGuardMath.CHROME_PACKAGE,
+                activityClassName = "org.chromium.chrome.browser.settings.SettingsActivity",
+                nodeTexts = listOf("Privacy and security", "Delete browsing data")
+            ).action
+        )
+    }
 }

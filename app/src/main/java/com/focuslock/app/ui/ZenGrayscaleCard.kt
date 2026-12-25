@@ -75,6 +75,7 @@ internal fun ZenGrayscaleCard(appContext: Context) {
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val apiSupported = remember { ZenRuleManager.isApiSupported() }
+    val deviceEffectsSupported = remember { ZenRuleManager.isZenDeviceEffectsSupported() }
     val snapState = remember { mutableStateOf(ZenGrayscaleUiSnapshot()) }
     val dimWallState = remember { mutableStateOf(true) }
     val nightState = remember { mutableStateOf(false) }
@@ -167,15 +168,15 @@ internal fun ZenGrayscaleCard(appContext: Context) {
                 }
             )
 
-            // Toggle 2: Android 15 Zen DND Shield (alarms always allowed)
+            // Toggle 2: Managed Zen DND Shield (alarms always allowed)
             ZenToggleRow(
                 title = "ZEN DND SHIELD",
                 subtitle = when {
-                    !apiSupported -> "Requires Android 15 (API 35)+ for managed Zen rules."
+                    !apiSupported -> "Requires Android 10 (API 29)+ for managed Zen rules."
                     zenLockedOn -> "LOCKED ON · Alarms allowed until Core Timer expires."
-                    !snap.hasDndPerm -> "DND Notification Policy access not granted (manifest pending)."
+                    !snap.hasDndPerm -> "DND policy access needed (manifest slice pending) — Greyscale works independently."
                     snap.zenActive -> "Active (alarms & emergency calls always allowed)."
-                    else -> "API 35 managed Zen rule with alarms always allowed."
+                    else -> "Managed Zen DND rule with alarms always allowed."
                 },
                 checked = snap.zenActive,
                 lockedOn = zenLockedOn,
@@ -184,7 +185,11 @@ internal fun ZenGrayscaleCard(appContext: Context) {
                     busyState.value = true
                     feedbackState.value = null
                     val effects = ZenRulePolicyMath.normalizeEffects(
-                        ZenEffectSpec(grayscale = snap.grayscaleOn, dimWallpaper = dimWallState.value, nightMode = nightState.value)
+                        ZenEffectSpec(
+                            grayscale = snap.grayscaleOn,
+                            dimWallpaper = deviceEffectsSupported && dimWallState.value,
+                            nightMode = deviceEffectsSupported && nightState.value
+                        )
                     )
                     val eval = ZenEvaluationResult(true, listOf("manual_zen_shield"), effects, ZenInterruptionTier.ALARMS_ONLY, null)
                     scope.launch(Dispatchers.IO) {
@@ -210,13 +215,19 @@ internal fun ZenGrayscaleCard(appContext: Context) {
             )
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ShieldChip("DIM WALL", dimWallState.value, accent, !busyState.value, Modifier.weight(1f)) { dimWallState.value = !dimWallState.value }
-                ShieldChip("NIGHT", nightState.value, accent, !busyState.value, Modifier.weight(1f)) { nightState.value = !nightState.value }
+                if (deviceEffectsSupported) {
+                    ShieldChip("DIM WALL", dimWallState.value, accent, !busyState.value, Modifier.weight(1f)) { dimWallState.value = !dimWallState.value }
+                    ShieldChip("NIGHT", nightState.value, accent, !busyState.value, Modifier.weight(1f)) { nightState.value = !nightState.value }
+                }
                 ShieldActionButton(if (busyState.value) "SYNCING..." else "SYNC", accent, !busyState.value, Modifier.weight(1.1f)) {
                     busyState.value = true
                     feedbackState.value = null
                     val effects = ZenRulePolicyMath.normalizeEffects(
-                        ZenEffectSpec(grayscale = snap.grayscaleOn, dimWallpaper = dimWallState.value, nightMode = nightState.value)
+                        ZenEffectSpec(
+                            grayscale = snap.grayscaleOn,
+                            dimWallpaper = deviceEffectsSupported && dimWallState.value,
+                            nightMode = deviceEffectsSupported && nightState.value
+                        )
                     )
                     val eval = ZenEvaluationResult(true, listOf("manual_zen_shield"), effects, ZenInterruptionTier.ALARMS_ONLY, null)
                     scope.launch(Dispatchers.IO) {
@@ -230,10 +241,10 @@ internal fun ZenGrayscaleCard(appContext: Context) {
                             val zenRes = if (apiSupported) ZenRuleManager.applyEvaluation(appContext, eval) else null
                             val refreshed = readZenGrayscaleSnapshot(appContext)
                             val msg = when {
-                                zenRes == null -> gsMsg ?: "Synced (Zen requires Android 15+)."
+                                zenRes == null -> gsMsg ?: "Synced (Zen requires Android 10+)."
                                 zenRes.success -> if (gsMsg != null) "$gsMsg · ${zenRes.message}" else zenRes.message
                                 zenRes.status == ZenRuleStatus.PERMISSION_REQUIRED ->
-                                    if (gsMsg != null) "$gsMsg · DND access not granted yet." else zenRes.message
+                                    if (gsMsg != null) "$gsMsg · DND policy access needed." else zenRes.message
                                 else -> zenRes.message
                             }
                             val isErr = (zenRes != null && !zenRes.success && gsMsg == null) ||

@@ -69,6 +69,7 @@ fun ShieldsControlSection(context: Context, isDeviceOwner: Boolean, onPrivateDns
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         PrivateDnsDotCard(appContext = appContext, isDeviceOwner = isDeviceOwner, onPrivateDnsHostApplied = onPrivateDnsHostApplied)
         HistoryAccountabilityCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
+        CustomUrlBlocklistCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         ZenGrayscaleCard(appContext = appContext)
     }
 }

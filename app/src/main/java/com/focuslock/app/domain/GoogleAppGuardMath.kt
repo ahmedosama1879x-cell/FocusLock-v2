@@ -144,6 +144,14 @@ object GoogleAppGuardMath {
         "webappactivity"
     )
 
+    private val CHROME_OVERFLOW_POPUP_CLASS_TOKENS: List<String> = listOf(
+        "popupwindow",
+        "listpopupwindow",
+        "menupopupwindow",
+        "dropdownlistview",
+        "popupdecorview"
+    )
+
     private val CHROME_DELETE_DATA_TEXT_TOKENS: List<String> = listOf(
         "delete browsing data",
         "clear browsing data",
@@ -219,6 +227,11 @@ object GoogleAppGuardMath {
                 for (token in CHROME_FAST_ALLOW_CLASS_TOKENS) {
                     if (classLower.contains(token)) {
                         return FastPathDecision(FastPathAction.ALLOW, "fast_chrome_browsing:$token")
+                    }
+                }
+                for (token in CHROME_OVERFLOW_POPUP_CLASS_TOKENS) {
+                    if (classLower.contains(token)) {
+                        return FastPathDecision(FastPathAction.ALLOW, "fast_chrome_overflow_menu:$token")
                     }
                 }
                 FastPathDecision(FastPathAction.INSPECT_TREE, "chrome_inspect_tree")
@@ -375,6 +388,11 @@ object GoogleAppGuardMath {
         for (token in CHROME_FAST_ALLOW_CLASS_TOKENS) {
             if (classLower.contains(token)) {
                 return GoogleAppGuardDecision(GoogleAppGuardAction.ALLOW, "chrome_browsing_class:$token")
+            }
+        }
+        for (token in CHROME_OVERFLOW_POPUP_CLASS_TOKENS) {
+            if (classLower.contains(token)) {
+                return GoogleAppGuardDecision(GoogleAppGuardAction.ALLOW, "chrome_overflow_menu:$token")
             }
         }
         for (text in normalizedTexts) {

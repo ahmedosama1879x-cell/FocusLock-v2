@@ -739,6 +739,9 @@ object EmergencyRecoveryManager {
             BrowserDnsPolicyManager.setHistoryAccountabilityLock(appContext, enabled = false, forceEmergencyClear = true)
         }
         runCatching {
+            BrowserDnsPolicyManager.clearCustomUrlBlocklistForEmergencyRecovery(appContext)
+        }
+        runCatching {
             ZenRuleManager.setGrayscaleEnabled(appContext, enabled = false, forceEmergencyClear = true)
         }
         runCatching {

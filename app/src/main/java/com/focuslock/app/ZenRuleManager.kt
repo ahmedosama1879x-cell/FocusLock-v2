@@ -2,6 +2,7 @@ package com.focuslock.app
 
 import android.app.AutomaticZenRule
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
@@ -51,12 +52,14 @@ data class GrayscaleOperationResult(
 )
 
 /**
- * Direct-Boot-safe Android 15 (API 35) Zen & Samsung Colour Correction Grayscale manager.
+ * Direct-Boot-safe Zen DND & Samsung Colour Correction Grayscale manager.
  *
  * - Delegates schedule evaluation, effect union, and safety normalization (`allowAlarms = true`,
  *   `allowEmergency = true`) strictly to [ZenRulePolicyMath].
  * - Drives Grayscale directly via `Settings.Secure` (`accessibility_display_daltonizer = 0`,
  *   `accessibility_display_daltonizer_enabled = 1/0`) matching Samsung One UI Colour correction.
+ * - Guards optional API 35 `ZenDeviceEffects.Builder` behind reflection so Samsung One UI 7
+ *   devices lacking the public no-arg constructor never throw `NoSuchMethodError`.
  * - Enforces upward-only Core-Timer lock gating via [ResetTimerMath.evaluateCoreTimerLockedToggle].
  */
 object ZenRuleManager {
@@ -71,10 +74,32 @@ object ZenRuleManager {
     private const val CONDITION_URI_STRING = "condition://com.focuslock.app/zen/focus_shield"
     private const val DE_PREFS_NAME = "focuslock_zen_rule_de"
     private const val DE_KEY_RULE_ID = "managed_zen_rule_id_v1"
+    private const val DND_ACCESS_NEEDED_MESSAGE =
+        "DND policy access needed (manifest slice pending) — Greyscale works independently"
 
     private val managerLock = Any()
 
-    fun isApiSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
+    private val zenDeviceEffectsSupportedCached: Boolean by lazy {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            false
+        } else {
+            try {
+                val builderClass = Class.forName("android.service.notification.ZenDeviceEffects\$Builder")
+                builderClass.getConstructor()
+                true
+            } catch (_: NoSuchMethodError) {
+                false
+            } catch (_: LinkageError) {
+                false
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    fun isApiSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+    fun isZenDeviceEffectsSupported(): Boolean = zenDeviceEffectsSupportedCached
 
     fun hasNotificationPolicyAccess(context: Context): Boolean {
         return try {
@@ -261,10 +286,10 @@ object ZenRuleManager {
         val safeEffects = ZenRulePolicyMath.normalizeEffects(evaluation.effectiveEffects)
         val safeEvaluation = evaluation.copy(effectiveEffects = safeEffects)
 
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return failureResult(
                 status = ZenRuleStatus.UNSUPPORTED_API,
-                message = "ZenDeviceEffects and managed AutomaticZenRule require Android 15 (API 35)+.",
+                message = "Managed AutomaticZenRule requires Android 10 (API 29)+.",
                 evaluation = safeEvaluation
             )
         }
@@ -276,7 +301,7 @@ object ZenRuleManager {
             Log.w(TAG, "applyEvaluation: Notification Policy access not granted")
             return failureResult(
                 status = ZenRuleStatus.PERMISSION_REQUIRED,
-                message = "DND Notification Policy access not granted (manifest permission pending). Greyscale still works independently.",
+                message = DND_ACCESS_NEEDED_MESSAGE,
                 evaluation = safeEvaluation
             )
         }
@@ -284,7 +309,7 @@ object ZenRuleManager {
         synchronized(managerLock) {
             return try {
                 val conditionUri = Uri.parse(CONDITION_URI_STRING)
-                val rule = buildApi35Rule(safeEvaluation, safeEffects, conditionUri)
+                val rule = buildManagedRule(appContext, safeEvaluation, safeEffects, conditionUri)
                 val existingId = resolveExistingRuleIdLocked(appContext, nm, conditionUri)
                 val ruleId = if (existingId != null) {
                     val updated = nm.updateAutomaticZenRule(existingId, rule)
@@ -345,7 +370,7 @@ object ZenRuleManager {
     }
 
     /**
-     * Deactivates and removes FocusLock's managed API 35 [AutomaticZenRule], enforcing
+     * Deactivates and removes FocusLock's managed [AutomaticZenRule], enforcing
      * Monotonic Core Timer upward-only lock gating unless [forceEmergencyClear] is true.
      */
     fun clearManagedRule(
@@ -368,9 +393,9 @@ object ZenRuleManager {
             )
         }
 
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             WatchdogPreferences.setZenShieldEnabledDirectBoot(appContext, false)
-            return failureResult(ZenRuleStatus.UNSUPPORTED_API, "Managed AutomaticZenRule requires Android 15 (API 35)+.")
+            return failureResult(ZenRuleStatus.UNSUPPORTED_API, "Managed AutomaticZenRule requires Android 10 (API 29)+.")
         }
         val nm = runCatching { appContext.getSystemService(NotificationManager::class.java) }.getOrNull()
             ?: return failureResult(ZenRuleStatus.SERVICE_UNAVAILABLE, "NotificationManager unavailable.")
@@ -381,7 +406,7 @@ object ZenRuleManager {
             }
             return failureResult(
                 ZenRuleStatus.PERMISSION_REQUIRED,
-                "DND Notification Policy access not granted (manifest permission pending)."
+                DND_ACCESS_NEEDED_MESSAGE
             )
         }
 
@@ -422,36 +447,66 @@ object ZenRuleManager {
         }
     }
 
-    private fun buildApi35Rule(
+    private fun buildManagedRule(
+        appContext: Context,
         evaluation: ZenEvaluationResult,
         effects: ZenEffectSpec,
         conditionUri: Uri
     ): AutomaticZenRule {
         val normalized = ZenRulePolicyMath.normalizeEffects(effects)
-        val deviceEffects = ZenDeviceEffects.Builder()
-            .setShouldDisplayGrayscale(evaluation.isActive && normalized.grayscale)
-            .setShouldDimWallpaper(evaluation.isActive && normalized.dimWallpaper)
-            .setShouldUseNightMode(evaluation.isActive && normalized.nightMode)
-            .setShouldSuppressAmbientDisplay(evaluation.isActive && normalized.suppressAmbientDisplay)
-            .build()
-
         val interruptionFilter = mapInterruptionFilter(evaluation.isActive, evaluation.effectiveInterruptionTier)
         val zenPolicy = buildZenPolicy(evaluation.isActive, evaluation.effectiveInterruptionTier, normalized)
-        val triggerDesc = if (evaluation.isActive) {
-            "Active FocusLock Zen schedule"
-        } else {
-            "Scheduled by FocusLock"
+        val configActivity = ComponentName(appContext, MainActivity::class.java)
+
+        val rule = AutomaticZenRule(
+            RULE_NAME,
+            null,
+            configActivity,
+            conditionUri,
+            zenPolicy,
+            interruptionFilter,
+            true
+        )
+
+        if (isZenDeviceEffectsSupported() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            val deviceEffects = try {
+                buildZenDeviceEffectsSafe(evaluation, normalized)
+            } catch (_: LinkageError) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+            if (deviceEffects != null) {
+                try {
+                    rule.deviceEffects = deviceEffects
+                } catch (_: LinkageError) {
+                    Log.w(TAG, "AutomaticZenRule.setDeviceEffects unavailable on this device")
+                } catch (_: Throwable) {
+                    Log.w(TAG, "AutomaticZenRule.setDeviceEffects failed; keeping standard ZenPolicy")
+                }
+            }
         }
 
-        return AutomaticZenRule.Builder(RULE_NAME, conditionUri)
-            .setType(AutomaticZenRule.TYPE_MANAGED)
-            .setInterruptionFilter(interruptionFilter)
-            .setZenPolicy(zenPolicy)
-            .setDeviceEffects(deviceEffects)
-            .setEnabled(true)
-            .setTriggerDescription(triggerDesc)
-            .setManualInvocationAllowed(false)
-            .build()
+        return rule
+    }
+
+    private fun buildZenDeviceEffectsSafe(
+        evaluation: ZenEvaluationResult,
+        normalized: ZenEffectSpec
+    ): ZenDeviceEffects? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return null
+        return try {
+            ZenDeviceEffects.Builder()
+                .setShouldDisplayGrayscale(evaluation.isActive && normalized.grayscale)
+                .setShouldDimWallpaper(evaluation.isActive && normalized.dimWallpaper)
+                .setShouldUseNightMode(evaluation.isActive && normalized.nightMode)
+                .setShouldSuppressAmbientDisplay(evaluation.isActive && normalized.suppressAmbientDisplay)
+                .build()
+        } catch (_: LinkageError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun mapInterruptionFilter(isActive: Boolean, tier: ZenInterruptionTier): Int {
