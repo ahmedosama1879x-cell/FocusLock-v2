@@ -79,6 +79,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import com.focuslock.app.ui.QuickBlockSection
 import com.focuslock.app.ui.components.PixelCrownSprite
 import com.focuslock.app.ui.components.PixelLockSprite
 import com.focuslock.app.ui.components.PixelShieldSprite
@@ -1952,6 +1953,9 @@ private fun FocusLockApp(
                     watchdogCooldownRemainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_WATCHDOG] ?: 0L,
                     isOverlayGuardLockArmed = systemPolicyStatus.isOverlayGuardLockArmed ||
                         pendingCooldowns.containsKey(CooldownManager.LOCK_KEY_OVERLAY_GUARD),
+                    isBrowserLockArmed = systemPolicyStatus.isBrowserLockArmed,
+                    installedApps = installedApps,
+                    onQuickBlockReconciled = { triggerAppsRefresh(showSystemApps) },
                     packageName = appContext.packageName,
                     installedServices = installedServices,
                     guardedServices = guardedServices,
@@ -3947,6 +3951,9 @@ private fun WatchdogTab(
     watchdogPendingCooldown: PendingCooldown?,
     watchdogCooldownRemainingMs: Long,
     isOverlayGuardLockArmed: Boolean,
+    isBrowserLockArmed: Boolean,
+    installedApps: List<InstalledAppItem>,
+    onQuickBlockReconciled: () -> Unit,
     packageName: String,
     installedServices: List<InstalledAccessibilityItem>,
     guardedServices: Set<String>,
@@ -3988,6 +3995,16 @@ private fun WatchdogTab(
 
         item(key = "focus_reset_timer") {
             FocusResetTimerCard(context = LocalContext.current)
+        }
+
+        item(key = "quick_block_section") {
+            QuickBlockSection(
+                context = LocalContext.current,
+                isDeviceOwner = isDeviceOwner,
+                installedApps = installedApps,
+                isBrowserLockArmed = isBrowserLockArmed,
+                onQuickBlockReconciled = onQuickBlockReconciled
+            )
         }
 
         item(key = "watchdog_diagnostics") {
