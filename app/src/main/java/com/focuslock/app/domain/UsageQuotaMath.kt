@@ -1,5 +1,7 @@
 package com.focuslock.app.domain
 
+import java.time.LocalDate
+
 /**
  * Daily active-engagement quota configuration for a single package.
  */
@@ -82,4 +84,82 @@ object UsageQuotaMath {
         }
         return rawPercent.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
     }
+
+    const val DEFAULT_CIRCADIAN_RESET_MINUTE_OF_DAY: Int = 270
+    const val MIN_RESET_MINUTE_OF_DAY: Int = 0
+    const val MAX_RESET_MINUTE_OF_DAY: Int = 1439
+    const val MILLIS_PER_MINUTE: Long = 60_000L
+    const val MILLIS_PER_DAY: Long = 86_400_000L
+    const val MIN_ZONE_OFFSET_MINUTES: Int = -18 * 60
+    const val MAX_ZONE_OFFSET_MINUTES: Int = 18 * 60
+
+    /**
+     * Computes the circadian daily quota window for [nowWallMs] in a deterministic fixed
+     * [zoneOffsetMinutes] using [resetMinuteOfDay] (default `270` = `04:30`, clamped to `0..1439`).
+     *
+     * Timestamps between `00:00` and the circadian reset hour remain on the previous logical day
+     * so waiting past midnight never grants a premature fresh quota.
+     */
+    fun circadianDayWindow(
+        nowWallMs: Long,
+        zoneOffsetMinutes: Int = 0,
+        resetMinuteOfDay: Int = DEFAULT_CIRCADIAN_RESET_MINUTE_OF_DAY
+    ): CircadianDayWindow {
+        require(nowWallMs >= 0L) { "nowWallMs must be >= 0" }
+        val clampedResetMinute = resetMinuteOfDay.coerceIn(
+            MIN_RESET_MINUTE_OF_DAY,
+            MAX_RESET_MINUTE_OF_DAY
+        )
+        val clampedOffsetMinutes = zoneOffsetMinutes.coerceIn(
+            MIN_ZONE_OFFSET_MINUTES,
+            MAX_ZONE_OFFSET_MINUTES
+        )
+        val offsetMs = clampedOffsetMinutes.toLong() * MILLIS_PER_MINUTE
+        val resetOffsetMs = clampedResetMinute.toLong() * MILLIS_PER_MINUTE
+        val shiftedLocalMs = nowWallMs + offsetMs - resetOffsetMs
+        val logicalEpochDay = Math.floorDiv(shiftedLocalMs, MILLIS_PER_DAY)
+        val elapsedInLogicalDayMs = Math.floorMod(shiftedLocalMs, MILLIS_PER_DAY)
+        val windowStartWallMs = nowWallMs - elapsedInLogicalDayMs
+        val remainingUntilResetMs = MILLIS_PER_DAY - elapsedInLogicalDayMs
+        val nextResetWallMs = windowStartWallMs + MILLIS_PER_DAY
+
+        return CircadianDayWindow(
+            logicalDayKey = LocalDate.ofEpochDay(logicalEpochDay).toString(),
+            windowStartWallMs = windowStartWallMs,
+            nextResetWallMs = nextResetWallMs,
+            remainingUntilResetMs = remainingUntilResetMs,
+            effectiveResetMinuteOfDay = clampedResetMinute
+        )
+    }
+
+    fun circadianQuotaDayKey(
+        nowWallMs: Long,
+        zoneOffsetMinutes: Int = 0,
+        resetMinuteOfDay: Int = DEFAULT_CIRCADIAN_RESET_MINUTE_OF_DAY
+    ): String = circadianDayWindow(
+        nowWallMs = nowWallMs,
+        zoneOffsetMinutes = zoneOffsetMinutes,
+        resetMinuteOfDay = resetMinuteOfDay
+    ).logicalDayKey
+
+    fun remainingMsUntilCircadianReset(
+        nowWallMs: Long,
+        zoneOffsetMinutes: Int = 0,
+        resetMinuteOfDay: Int = DEFAULT_CIRCADIAN_RESET_MINUTE_OF_DAY
+    ): Long = circadianDayWindow(
+        nowWallMs = nowWallMs,
+        zoneOffsetMinutes = zoneOffsetMinutes,
+        resetMinuteOfDay = resetMinuteOfDay
+    ).remainingUntilResetMs
 }
+
+/**
+ * Logical circadian quota day bounds and countdown to the next circadian reset.
+ */
+data class CircadianDayWindow(
+    val logicalDayKey: String,
+    val windowStartWallMs: Long,
+    val nextResetWallMs: Long,
+    val remainingUntilResetMs: Long,
+    val effectiveResetMinuteOfDay: Int
+)
