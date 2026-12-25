@@ -79,7 +79,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import com.focuslock.app.ui.BehaviorGuardSection
 import com.focuslock.app.ui.QuickBlockSection
+import com.focuslock.app.ui.ShieldsControlSection
 import com.focuslock.app.ui.components.PixelCrownSprite
 import com.focuslock.app.ui.components.PixelLockSprite
 import com.focuslock.app.ui.components.PixelShieldSprite
@@ -4007,6 +4009,10 @@ private fun WatchdogTab(
             )
         }
 
+        item(key = "behavior_guard_section") {
+            BehaviorGuardSection(context = LocalContext.current)
+        }
+
         item(key = "watchdog_diagnostics") {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -4437,6 +4443,13 @@ private fun LocksTab(
             recoveryStatus = recoveryStatus,
             bootShieldEnabled = bootShieldEnabled,
             hideBootShieldExitButton = hideBootShieldExitButton
+        )
+
+        LockSectionHeader("TACTICAL SHIELDS & ZEN")
+
+        ShieldsControlSection(
+            context = LocalContext.current,
+            isDeviceOwner = isDeviceOwner
         )
 
         LockSectionHeader("CORE SYSTEM & ANTI-TAMPER")

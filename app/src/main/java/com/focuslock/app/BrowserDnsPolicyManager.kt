@@ -141,6 +141,9 @@ object BrowserDnsPolicyManager {
     private const val CHROME_PREF_BUILTIN_DNS_CLIENT = "BuiltInDnsClientEnabled"
     private const val CHROME_PREF_SYNC_DISABLED = "SyncDisabled"
     private const val CHROME_PREF_BROWSER_SIGNIN = "BrowserSignin"
+    private const val CHROME_PREF_SAVING_HISTORY_DISABLED = "SavingBrowserHistoryDisabled"
+    private const val CHROME_PREF_ALLOW_DELETING_HISTORY = "AllowDeletingBrowserHistory"
+    private const val CHROME_PREF_GUEST_MODE_ENABLED = "BrowserGuestModeEnabled"
 
     private const val CHROME_PROXY_DIRECT_JSON = """{"ProxyMode":"direct"}"""
 
@@ -188,6 +191,18 @@ object BrowserDnsPolicyManager {
         "chrome://net-export",
         "chrome://download-internals",
         "chrome://chrome-urls"
+    )
+
+    val HISTORY_ACCOUNTABILITY_URL_BLOCKLIST: List<String> = listOf(
+        "myactivity.google.com",
+        "activitycontrols.google.com",
+        "myaccount.google.com/activitycontrols",
+        "myaccount.google.com/data-and-privacy"
+    )
+
+    private val HISTORY_ACCOUNTABILITY_PROTECTED_URLS: Set<String> = setOf(
+        "accounts.google.com",
+        "myaccount.google.com/security"
     )
 
     private val DNS_LABEL_REGEX = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -1938,5 +1953,169 @@ object BrowserDnsPolicyManager {
             isArmed = !restrictionsCleared,
             errorMessage = errorSummary
         )
+    }
+
+    internal fun mergeHistoryAccountabilityBlocklist(existingRules: List<String>): List<String> {
+        val reservedForRequired = HISTORY_ACCOUNTABILITY_URL_BLOCKLIST.size
+        val maxExisting = (MAX_CHROME_URL_RULES - reservedForRequired).coerceAtLeast(0)
+        val merged = LinkedHashSet<String>(MAX_CHROME_URL_RULES.coerceAtMost(256))
+        for (raw in existingRules) {
+            if (merged.size >= maxExisting) break
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed.lowercase(Locale.US) in HISTORY_ACCOUNTABILITY_PROTECTED_URLS) continue
+            merged.add(trimmed)
+        }
+        for (required in HISTORY_ACCOUNTABILITY_URL_BLOCKLIST) {
+            if (merged.size >= MAX_CHROME_URL_RULES) break
+            if (required.lowercase(Locale.US) in HISTORY_ACCOUNTABILITY_PROTECTED_URLS) continue
+            merged.add(required)
+        }
+        return merged.toList()
+    }
+
+    private fun readBundleBlocklist(bundle: Bundle?): List<String> {
+        if (bundle == null || bundle.isEmpty) return emptyList()
+        val fromJson = decodeJsonStringArray(bundle.getString(CHROME_PREF_URL_BLOCKLIST))
+        if (fromJson.isNotEmpty()) return fromJson
+        return bundle.getStringArray(CHROME_PREF_URL_BLOCKLIST)
+            ?.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            ?: emptyList()
+    }
+
+    private fun isHistoryAccountabilityBundleActive(bundle: Bundle?): Boolean {
+        if (bundle == null || bundle.isEmpty) return false
+        val historySaved = bundle.containsKey(CHROME_PREF_SAVING_HISTORY_DISABLED) &&
+            !bundle.getBoolean(CHROME_PREF_SAVING_HISTORY_DISABLED, true)
+        val deleteBlocked = bundle.containsKey(CHROME_PREF_ALLOW_DELETING_HISTORY) &&
+            !bundle.getBoolean(CHROME_PREF_ALLOW_DELETING_HISTORY, true)
+        val incognitoBlocked = bundle.getInt(CHROME_PREF_INCOGNITO_MODE, -1) == 1
+        val guestBlocked = bundle.containsKey(CHROME_PREF_GUEST_MODE_ENABLED) &&
+            !bundle.getBoolean(CHROME_PREF_GUEST_MODE_ENABLED, true)
+        if (!historySaved || !deleteBlocked || !incognitoBlocked || !guestBlocked) return false
+        val currentRules = readBundleBlocklist(bundle).mapTo(HashSet()) { it.lowercase(Locale.US) }
+        return HISTORY_ACCOUNTABILITY_URL_BLOCKLIST.all { it.lowercase(Locale.US) in currentRules }
+    }
+
+    fun isHistoryAccountabilityLockActive(context: Context): Boolean {
+        val appContext = context.applicationContext
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) return false
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return false
+        if (!isPackageInstalled(appContext.packageManager, CHROME_PACKAGE)) return false
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val bundle = runCatching {
+            dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
+        }.getOrNull()
+        return isHistoryAccountabilityBundleActive(bundle)
+    }
+
+    fun applyHistoryAccountabilityLock(context: Context): BrowserDnsMutationResult =
+        setHistoryAccountabilityLock(context, enabled = true)
+
+    fun setHistoryAccountabilityLock(
+        context: Context,
+        enabled: Boolean
+    ): BrowserDnsMutationResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return BrowserDnsMutationResult(
+                success = false,
+                isArmed = false,
+                errorMessage = "DevicePolicyManager unavailable."
+            )
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = false,
+                errorMessage = "FocusLock is not set as Device Owner."
+            )
+        }
+        if (!isPackageInstalled(appContext.packageManager, CHROME_PACKAGE)) {
+            return BrowserDnsMutationResult(
+                success = false,
+                isArmed = false,
+                errorMessage = "Google Chrome (com.android.chrome) is not installed."
+            )
+        }
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+
+        synchronized(chromePolicyLock) {
+            val previousBundle = runCatching {
+                dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
+            }.getOrNull() ?: Bundle()
+            val targetBundle = Bundle(previousBundle)
+            val existingRules = readBundleBlocklist(previousBundle)
+
+            if (enabled) {
+                targetBundle.putBoolean(CHROME_PREF_SAVING_HISTORY_DISABLED, false)
+                targetBundle.putBoolean(CHROME_PREF_ALLOW_DELETING_HISTORY, false)
+                targetBundle.putInt(CHROME_PREF_INCOGNITO_MODE, 1)
+                targetBundle.putBoolean(CHROME_PREF_GUEST_MODE_ENABLED, false)
+                val mergedRules = mergeHistoryAccountabilityBlocklist(existingRules)
+                targetBundle.putString(CHROME_PREF_URL_BLOCKLIST, encodeJsonStringArray(mergedRules))
+            } else {
+                targetBundle.remove(CHROME_PREF_SAVING_HISTORY_DISABLED)
+                targetBundle.remove(CHROME_PREF_ALLOW_DELETING_HISTORY)
+                targetBundle.remove(CHROME_PREF_GUEST_MODE_ENABLED)
+                val keepIncognito =
+                    WatchdogPreferences.isChromePolicyLockEnabledDirectBoot(appContext) ||
+                        WatchdogPreferences.isChromeAccountGuardLockEnabledDirectBoot(appContext) ||
+                        isChromeRestrictionsBundleActive(previousBundle) ||
+                        isChromeAccountGuardBundleActive(previousBundle)
+                if (!keepIncognito) {
+                    targetBundle.remove(CHROME_PREF_INCOGNITO_MODE)
+                }
+                val requiredLower = HISTORY_ACCOUNTABILITY_URL_BLOCKLIST.mapTo(HashSet()) { it.lowercase(Locale.US) }
+                val remainingRules = existingRules.filterNot { it.trim().lowercase(Locale.US) in requiredLower }
+                if (remainingRules.isEmpty() && !isChromeRestrictionsBundleActive(previousBundle)) {
+                    targetBundle.remove(CHROME_PREF_URL_BLOCKLIST)
+                } else {
+                    targetBundle.putString(CHROME_PREF_URL_BLOCKLIST, encodeJsonStringArray(remainingRules))
+                }
+            }
+
+            return try {
+                dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, targetBundle)
+                val applied = runCatching {
+                    dpm.getApplicationRestrictions(admin, CHROME_PACKAGE)
+                }.getOrNull()
+                val activeNow = isHistoryAccountabilityBundleActive(applied)
+                if (activeNow != enabled) {
+                    runCatching {
+                        dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, previousBundle)
+                    }
+                    BrowserDnsMutationResult(
+                        success = false,
+                        isArmed = isHistoryAccountabilityBundleActive(previousBundle),
+                        errorMessage = if (enabled) {
+                            "History Accountability Lock verification failed."
+                        } else {
+                            "Failed to verify History Accountability Lock removal."
+                        }
+                    )
+                } else {
+                    Log.i(TAG, "setHistoryAccountabilityLock($enabled): applied & verified")
+                    BrowserDnsMutationResult(
+                        success = true,
+                        isArmed = enabled,
+                        noticeMessage = if (enabled) {
+                            "History Accountability Lock active — activity deletion pages blocked."
+                        } else {
+                            "History Accountability Lock cleared."
+                        }
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "setHistoryAccountabilityLock($enabled) failed", e)
+                runCatching {
+                    dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, previousBundle)
+                }
+                BrowserDnsMutationResult(
+                    success = false,
+                    isArmed = isHistoryAccountabilityBundleActive(previousBundle),
+                    errorMessage = "History Accountability Lock failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                )
+            }
+        }
     }
 }

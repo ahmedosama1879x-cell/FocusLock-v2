@@ -23,9 +23,10 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
   - `LockControlsUi.kt` — System lock cards, 3x3/2x3 duration/ratchet grids, recovery vault UI.
   - `SuspendControlsUi.kt` — Universal per-app `SUSPEND` dialer, inline timers, batch cooldowns.
   - `M8HardeningUi.kt` — WebView shield, assist/keyguard, OEM escape, One UI persistence checklist.
+  - `ui/QuickBlockSection.kt`, `ui/ShieldsControlSection.kt`, & `ui/BehaviorGuardSection.kt` — Modular Tactical Pixel HUD sections (`ui/theme/TacticalTokens.kt`, `ui/components/TacticalChrome.kt`, `ui/components/PixelHudSprites.kt`).
 - **Policy & Core Logic:**
   - `SystemPolicyManager.kt` — DPM restrictions, companion shield, assist/keyguard, OEM escape locks.
-  - `BrowserDnsPolicyManager.kt` — `browser_lock`, `chrome_policy_lock` v2, Private DNS (`dns_lock`).
+  - `BrowserDnsPolicyManager.kt` — `browser_lock`, `chrome_policy_lock` v2, History Accountability Lock, Private DNS (`dns_lock`).
   - `PrivateDnsManager.kt` — API 35 Device Owner Private DNS DoT manager (`PrivateDnsPolicyMath`).
   - `ZenRuleManager.kt` — API 35 `AutomaticZenRule` + `ZenDeviceEffects` manager (`ZenRulePolicyMath`).
   - `QuickBlockManager.kt` — Direct-Boot Quick Block engine & non-clobbering suspension reconciler.
@@ -41,10 +42,12 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
   - `domain/ResetTimerMath.kt` — Reset timer & 4-4-4-4 box-breathing cue math (`ResetTimerMathTest.kt`).
   - `domain/QuickBlockMath.kt` & `domain/QuickBlockReconcileMath.kt` — Extend-only Quick Block engine, denylist, & reconcile math (`QuickBlockMathTest.kt`, `QuickBlockReconcileMathTest.kt`).
   - `domain/DarkRoomGuardMath.kt` — Pure Dark-Room Guard tilt/lux/debounce state machine (`DarkRoomGuardMathTest.kt`).
-  - `domain/UsageSessionReconstructor.kt`, `domain/UsageQuotaMath.kt`, & `domain/UsageDigestMath.kt` — Dual-bucket usage sessions, active-only quotas, & pseudonymized digests (`UsageSessionReconstructorTest.kt`, `UsageDigestMathTest.kt`).
+  - `domain/UsageSessionReconstructor.kt`, `domain/UsageQuotaMath.kt`, & `domain/UsageDigestMath.kt` — Dual-bucket usage sessions, active-only quotas & 04:30 circadian reset, & pseudonymized digests (`UsageSessionReconstructorTest.kt`, `UsageQuotaMathTest.kt`, `UsageDigestMathTest.kt`).
   - `domain/PrivateDnsPolicyMath.kt` — DoT hostname validation, 30-day bounded lock, & drift reconciliation (`PrivateDnsPolicyMathTest.kt`).
   - `domain/ZenRulePolicyMath.kt` — Zen schedule union, strictest-tier selection, & alarm/emergency safety invariants (`ZenRulePolicyMathTest.kt`).
   - `domain/NotificationDigestMath.kt` — Quiet-window notification batching & critical bypass rules (`NotificationDigestMathTest.kt`).
+  - `domain/AkrasiaRuleMath.kt` — Asymmetric 7-day rule-loosening horizon & 1-per-7-day emergency override token math (`AkrasiaRuleMathTest.kt`).
+  - `domain/BingeVelocityMath.kt` — Rolling-window binge-velocity circuit breaker & cooldown/grayscale recommendation math (`BingeVelocityMathTest.kt`).
 - **Services & Receivers:**
   - `SettingsGuardAccessibilityService.kt` — Anti-race Settings/Device Care & overlay guard.
   - `AccessibilityWatchdogService.kt` — Accessibility self-healing watchdog.
