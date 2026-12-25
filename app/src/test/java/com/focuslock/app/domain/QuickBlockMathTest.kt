@@ -1,0 +1,358 @@
+package com.focuslock.app.domain
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class QuickBlockMathTest {
+
+    private val chromePkg = "com.android.chrome"
+    private val notebookPkg = "com.google.android.apps.labs.language.tailwind"
+    private val youtubePkg = "com.google.android.youtube"
+
+    @Test
+    fun defaultLoopholeProfileTargetsChromeAndNotebookFor30Minutes() {
+        val profile = QuickBlockProfile.DEFAULT_LOOPHOLE_PROFILE
+        assertEquals(profile, QuickBlockEngine.DEFAULT_LOOPHOLE_PROFILE)
+        assertEquals("chrome_notebook", profile.id)
+        assertEquals("Browser + Notebook", profile.label)
+        assertEquals(setOf(chromePkg, notebookPkg), profile.packages)
+        assertEquals(30L * 60L * 1_000L, profile.defaultDurationMs)
+        assertEquals("Dim room / urge cue", profile.cueLabel)
+    }
+
+    @Test
+    fun startOrExtendStartsCleanlyAndClampsDurationBounds() {
+        val now = 100_000L
+
+        val normal = QuickBlockEngine.startOrExtend(
+            existing = null,
+            profileId = "chrome_notebook",
+            packages = setOf(chromePkg),
+            nowElapsedMs = now,
+            requestedDurationMs = 15L * 60L * 1_000L,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals("chrome_notebook", normal.profileId)
+        assertEquals(setOf(chromePkg), normal.packages)
+        assertEquals(now, normal.startedAtElapsedMs)
+        assertEquals(now + 15L * 60L * 1_000L, normal.endsAtElapsedMs)
+        assertEquals(QuickBlockSource.MANUAL, normal.source)
+
+        val clampedLow = QuickBlockEngine.startOrExtend(
+            existing = null,
+            profileId = "short",
+            packages = setOf(chromePkg),
+            nowElapsedMs = now,
+            requestedDurationMs = 5_000L,
+            source = QuickBlockSource.RESET_TIMER
+        )
+        assertEquals(now + QuickBlockEngine.MIN_DURATION_MS, clampedLow.endsAtElapsedMs)
+
+        val clampedHigh = QuickBlockEngine.startOrExtend(
+            existing = null,
+            profileId = "forever_attempt",
+            packages = setOf(chromePkg),
+            nowElapsedMs = now,
+            requestedDurationMs = 7L * 24L * 60L * 60L * 1_000L,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        assertEquals(now + QuickBlockEngine.MAX_DURATION_MS, clampedHigh.endsAtElapsedMs)
+    }
+
+    @Test
+    fun extendOnlyRatchetKeepsLongerRemainingAndExtendsOnLongerRequest() {
+        val start = 10_000L
+        val minute = 60L * 1_000L
+        val initial = QuickBlockEngine.startOrExtend(
+            existing = null,
+            profileId = "chrome_notebook",
+            packages = setOf(chromePkg),
+            nowElapsedMs = start,
+            requestedDurationMs = 60L * minute,
+            source = QuickBlockSource.MANUAL
+        )
+
+        // 15 minutes later -> 45 minutes remain. Requesting 15 minutes must keep 45 minutes.
+        val nowAfter15m = start + 15L * minute
+        val shorterRequest = QuickBlockEngine.startOrExtend(
+            existing = initial,
+            profileId = "chrome_notebook",
+            packages = setOf(chromePkg),
+            nowElapsedMs = nowAfter15m,
+            requestedDurationMs = 15L * minute,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals(initial.endsAtElapsedMs, shorterRequest.endsAtElapsedMs)
+        assertEquals(45L * minute, QuickBlockEngine.remainingMs(shorterRequest, nowAfter15m))
+
+        // Requesting 60 minutes at the same timestamp must extend to now + 60 minutes.
+        val longerRequest = QuickBlockEngine.startOrExtend(
+            existing = shorterRequest,
+            profileId = "chrome_notebook",
+            packages = setOf(chromePkg),
+            nowElapsedMs = nowAfter15m,
+            requestedDurationMs = 60L * minute,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        assertEquals(nowAfter15m + 60L * minute, longerRequest.endsAtElapsedMs)
+        assertEquals(60L * minute, QuickBlockEngine.remainingMs(longerRequest, nowAfter15m))
+    }
+
+    @Test
+    fun extendingActiveSessionUnionsPackagesWithoutDroppingExisting() {
+        val now = 50_000L
+        val activeChrome = QuickBlockEngine.startOrExtend(
+            existing = null,
+            profileId = "chrome_only",
+            packages = setOf(chromePkg),
+            nowElapsedMs = now,
+            requestedDurationMs = 30L * 60L * 1_000L,
+            source = QuickBlockSource.MANUAL
+        )
+
+        val extended = QuickBlockEngine.startOrExtend(
+            existing = activeChrome,
+            profileId = "chrome_notebook",
+            packages = setOf(chromePkg, notebookPkg),
+            nowElapsedMs = now + 60_000L,
+            requestedDurationMs = 15L * 60L * 1_000L,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        assertEquals(setOf(chromePkg, notebookPkg), extended.packages)
+        assertEquals(activeChrome.endsAtElapsedMs, extended.endsAtElapsedMs)
+
+        // Even if a subsequent call only names notebookPkg, chromePkg stays locked.
+        val subsetCall = QuickBlockEngine.startOrExtend(
+            existing = extended,
+            profileId = "notebook_only",
+            packages = setOf(notebookPkg),
+            nowElapsedMs = now + 120_000L,
+            requestedDurationMs = 45L * 60L * 1_000L,
+            source = QuickBlockSource.RESET_TIMER
+        )
+        assertEquals(setOf(chromePkg, notebookPkg), subsetCall.packages)
+    }
+
+    @Test
+    fun isActiveAndRemainingMsRespectBoundaries() {
+        val session = QuickBlockSession(
+            profileId = "chrome_notebook",
+            packages = setOf(chromePkg),
+            startedAtElapsedMs = 10_000L,
+            endsAtElapsedMs = 40_000L,
+            source = QuickBlockSource.MANUAL
+        )
+
+        assertFalse(QuickBlockEngine.isActive(null, 10_000L))
+        assertEquals(0L, QuickBlockEngine.remainingMs(null, 10_000L))
+
+        assertTrue(QuickBlockEngine.isActive(session, 10_000L))
+        assertEquals(30_000L, QuickBlockEngine.remainingMs(session, 10_000L))
+
+        assertTrue(QuickBlockEngine.isActive(session, 39_999L))
+        assertEquals(1L, QuickBlockEngine.remainingMs(session, 39_999L))
+
+        assertFalse(QuickBlockEngine.isActive(session, 40_000L))
+        assertEquals(0L, QuickBlockEngine.remainingMs(session, 40_000L))
+
+        assertFalse(QuickBlockEngine.isActive(session, 50_000L))
+        assertEquals(0L, QuickBlockEngine.remainingMs(session, 50_000L))
+    }
+
+    @Test
+    fun activePackagesMergesOverlappingSessionsAndDropsExpiredOnes() {
+        val activeOne = QuickBlockSession(
+            profileId = "p1",
+            packages = setOf(chromePkg),
+            startedAtElapsedMs = 1_000L,
+            endsAtElapsedMs = 60_000L,
+            source = QuickBlockSource.MANUAL
+        )
+        val activeTwo = QuickBlockSession(
+            profileId = "p2",
+            packages = setOf(chromePkg, notebookPkg),
+            startedAtElapsedMs = 10_000L,
+            endsAtElapsedMs = 90_000L,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        val expired = QuickBlockSession(
+            profileId = "p3",
+            packages = setOf(youtubePkg),
+            startedAtElapsedMs = 1_000L,
+            endsAtElapsedMs = 30_000L,
+            source = QuickBlockSource.RESET_TIMER
+        )
+        val all = listOf(activeOne, activeTwo, expired)
+
+        assertEquals(setOf(chromePkg, notebookPkg), QuickBlockEngine.activePackages(all, 45_000L))
+        assertEquals(listOf(activeOne, activeTwo), QuickBlockEngine.pruneExpired(all, 45_000L))
+
+        assertEquals(setOf(chromePkg, notebookPkg), QuickBlockEngine.activePackages(all, 60_000L))
+        assertEquals(listOf(activeTwo), QuickBlockEngine.pruneExpired(all, 60_000L))
+
+        assertTrue(QuickBlockEngine.activePackages(all, 90_000L).isEmpty())
+        assertTrue(QuickBlockEngine.pruneExpired(all, 90_000L).isEmpty())
+    }
+
+    @Test
+    fun regressiveMonotonicTimestampDoesNotShortenOrReopenExpiredSession() {
+        val expiredBeforeReboot = QuickBlockSession(
+            profileId = "chrome_notebook",
+            packages = setOf(chromePkg, notebookPkg),
+            startedAtElapsedMs = 500_000L,
+            endsAtElapsedMs = 800_000L,
+            source = QuickBlockSource.MANUAL
+        )
+
+        // Simulate monotonic clock reset (e.g. reboot) where now < startedAt.
+        val regressiveNow = 10_000L
+        assertFalse(QuickBlockEngine.isActive(expiredBeforeReboot, regressiveNow))
+        assertEquals(0L, QuickBlockEngine.remainingMs(expiredBeforeReboot, regressiveNow))
+        assertTrue(QuickBlockEngine.activePackages(listOf(expiredBeforeReboot), regressiveNow).isEmpty())
+
+        // startOrExtend with a regressive timestamp must never shorten endsAtElapsedMs
+        // and must not drop already-locked packages.
+        val extended = QuickBlockEngine.startOrExtend(
+            existing = expiredBeforeReboot,
+            profileId = "chrome_notebook",
+            packages = setOf(chromePkg),
+            nowElapsedMs = regressiveNow,
+            requestedDurationMs = 60_000L,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals(expiredBeforeReboot.endsAtElapsedMs, extended.endsAtElapsedMs)
+        assertEquals(expiredBeforeReboot.startedAtElapsedMs, extended.startedAtElapsedMs)
+        assertEquals(setOf(chromePkg, notebookPkg), extended.packages)
+        assertFalse(QuickBlockEngine.isActive(extended, regressiveNow))
+    }
+
+    @Test
+    fun startOrExtendRejectsEmptyPackagesAndNegativeTimestamp() {
+        try {
+            QuickBlockEngine.startOrExtend(
+                existing = null,
+                profileId = "empty",
+                packages = emptySet(),
+                nowElapsedMs = 1_000L,
+                requestedDurationMs = 60_000L,
+                source = QuickBlockSource.MANUAL
+            )
+            fail("Expected IllegalArgumentException for empty packages")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+
+        try {
+            QuickBlockEngine.startOrExtend(
+                existing = null,
+                profileId = "blank_pkgs",
+                packages = setOf("   ", ""),
+                nowElapsedMs = 1_000L,
+                requestedDurationMs = 60_000L,
+                source = QuickBlockSource.MANUAL
+            )
+            fail("Expected IllegalArgumentException for blank-only packages")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+
+        try {
+            QuickBlockEngine.startOrExtend(
+                existing = null,
+                profileId = "neg_now",
+                packages = setOf(chromePkg),
+                nowElapsedMs = -1L,
+                requestedDurationMs = 60_000L,
+                source = QuickBlockSource.MANUAL
+            )
+            fail("Expected IllegalArgumentException for negative nowElapsedMs")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun codecRoundTripPreservesAllFieldsAndEscapesDelimiters() {
+        val sessions = listOf(
+            QuickBlockSession(
+                profileId = "chrome_notebook",
+                packages = setOf(chromePkg, notebookPkg),
+                startedAtElapsedMs = 12_345L,
+                endsAtElapsedMs = 1_812_345L,
+                source = QuickBlockSource.MANUAL
+            ),
+            QuickBlockSession(
+                profileId = "cue|with%delims,and\nlines\r",
+                packages = setOf(youtubePkg),
+                startedAtElapsedMs = 50_000L,
+                endsAtElapsedMs = 950_000L,
+                source = QuickBlockSource.DARK_ROOM_GUARD
+            ),
+            QuickBlockSession(
+                profileId = "reset_guard",
+                packages = setOf(chromePkg),
+                startedAtElapsedMs = 100_000L,
+                endsAtElapsedMs = 700_000L,
+                source = QuickBlockSource.RESET_TIMER
+            )
+        )
+
+        val encoded = QuickBlockEngine.encodeSessions(sessions)
+        assertEquals(3, encoded.lines().size)
+        assertEquals(sessions, QuickBlockEngine.decodeSessions(encoded))
+    }
+
+    @Test
+    fun codecSkipsMalformedLinesAndEnforcesMaxDurationSanityGuard() {
+        assertTrue(QuickBlockEngine.decodeSessions(null).isEmpty())
+        assertTrue(QuickBlockEngine.decodeSessions("").isEmpty())
+        assertTrue(QuickBlockEngine.decodeSessions("   \n\r\n  ").isEmpty())
+
+        val start = 10_000L
+        val corruptForeverEndsAt = start + 365L * 24L * 60L * 60L * 1_000L
+
+        val raw = listOf(
+            "valid|$chromePkg,$notebookPkg|1000|61000|MANUAL",
+            "too|few|fields",
+            "too|many|fields|1|2|3",
+            "|com.android.chrome|1000|61000|MANUAL",
+            "no_pkgs||1000|61000|MANUAL",
+            "bad_start|$chromePkg|abc|61000|MANUAL",
+            "bad_end|$chromePkg|1000|xyz|MANUAL",
+            "neg_start|$chromePkg|-5|61000|MANUAL",
+            "inverted|$chromePkg|61000|1000|MANUAL",
+            "equal_bounds|$chromePkg|1000|1000|MANUAL",
+            "bad_source|$chromePkg|1000|61000|UNKNOWN_SRC",
+            "corrupt_forever|$chromePkg|$start|$corruptForeverEndsAt|DARK_ROOM_GUARD"
+        ).joinToString("\n")
+
+        val decoded = QuickBlockEngine.decodeSessions(raw)
+        assertEquals(2, decoded.size)
+
+        assertEquals(
+            QuickBlockSession(
+                profileId = "valid",
+                packages = setOf(chromePkg, notebookPkg),
+                startedAtElapsedMs = 1_000L,
+                endsAtElapsedMs = 61_000L,
+                source = QuickBlockSource.MANUAL
+            ),
+            decoded[0]
+        )
+
+        // Corrupt 365-day record must be clamped to MAX_DURATION_MS so it can never brick forever.
+        assertEquals(
+            QuickBlockSession(
+                profileId = "corrupt_forever",
+                packages = setOf(chromePkg),
+                startedAtElapsedMs = start,
+                endsAtElapsedMs = start + QuickBlockEngine.MAX_DURATION_MS,
+                source = QuickBlockSource.DARK_ROOM_GUARD
+            ),
+            decoded[1]
+        )
+    }
+}
