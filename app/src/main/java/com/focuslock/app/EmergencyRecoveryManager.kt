@@ -76,6 +76,7 @@ object EmergencyRecoveryManager {
         CooldownManager.LOCK_KEY_RECENTS,
         CooldownManager.LOCK_KEY_LAUNCHER,
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
         CooldownManager.LOCK_KEY_CHROME_POLICY,
         CooldownManager.LOCK_KEY_BROWSER,
         CooldownManager.LOCK_KEY_DNS
@@ -90,6 +91,7 @@ object EmergencyRecoveryManager {
         CooldownManager.LOCK_KEY_INSTALL,
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
         CooldownManager.LOCK_KEY_RECENTS,
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
         CooldownManager.LOCK_KEY_DNS
     )
@@ -709,6 +711,9 @@ object EmergencyRecoveryManager {
 
                 CooldownManager.LOCK_KEY_WEBVIEW_SHIELD ->
                     !WebViewPolicySyncManager.setWebViewShieldLock(appContext, false).isArmed
+
+                CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD ->
+                    !SystemPolicyManager.setChromeAccountGuardLock(appContext, false).status.isChromeAccountGuardLockArmed
 
                 CooldownManager.LOCK_KEY_CHROME_POLICY ->
                     !BrowserDnsPolicyManager.setChromePolicyLock(appContext, false).isArmed

@@ -74,6 +74,7 @@ internal data class LockFeatureSpec(
     val canDisarm: Boolean,
     val isHighSecurity: Boolean = CooldownManager.HIGH_SECURITY_LOCK_KEYS.contains(lockKey),
     val excludedFromSafeBatch: Boolean = CooldownManager.SAFE_BATCH_EXCLUDED_LOCK_KEYS.contains(lockKey),
+    val isOptIn: Boolean = false,
     val livePreviewText: String? = null,
     val activeNoticeTitle: String? = null,
     val activeNoticeBody: String? = null
@@ -103,6 +104,10 @@ internal sealed interface PendingArmConfirmation {
     ) : PendingArmConfirmation
 
     data class SingleAppsControl(
+        val resolvedDurationMs: Long
+    ) : PendingArmConfirmation
+
+    data class SingleChromeAccountGuard(
         val resolvedDurationMs: Long
     ) : PendingArmConfirmation
 
@@ -503,6 +508,26 @@ internal fun buildLockFeatureSpecs(
             canDisarm = isDeviceOwner
         ),
         LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
+            section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
+            title = "Chrome & Account Lock",
+            shortLabel = "ACCOUNT GUARD",
+            description = "Sign into all Google accounts you need BEFORE arming. Blocks adding/removing Google accounts system-wide without affecting Play Store. Also enforces Chrome BrowserSignin=2 (forced sign-in) + Incognito off.",
+            statusSummary = "Status: ${if (policyStatus.isChromeAccountGuardLockArmed) "LOCKED" else "OPEN"} · " +
+                "OS Accounts: ${if (policyStatus.modifyAccountsRestricted) "LOCKED" else "OPEN"} · " +
+                "Chrome Policy: ${if (policyStatus.chromeAccountGuardPolicyActive) "ENFORCED" else "OFF"}",
+            isArmed = policyStatus.isChromeAccountGuardLockArmed,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner,
+            isOptIn = true,
+            activeNoticeTitle = if (policyStatus.isChromeAccountGuardLockArmed) "Google Accounts Locked" else null,
+            activeNoticeBody = if (policyStatus.isChromeAccountGuardLockArmed) {
+                "Adding or removing Google accounts is blocked system-wide (DISALLOW_MODIFY_ACCOUNTS) and Chrome forced sign-in (BrowserSignin=2) is active. Play Store remains unaffected."
+            } else {
+                null
+            }
+        ),
+        LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
             section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
             title = "Per-App System WebView Shield",
@@ -619,6 +644,13 @@ internal fun GuardedLockCard(
                                 text = "MIN 12H",
                                 textColor = TacticalTokens.AccentReset,
                                 bgColor = TacticalTokens.AccentReset.copy(alpha = 0.14f)
+                            )
+                        }
+                        if (spec.isOptIn) {
+                            LockSmallTag(
+                                text = "OPT-IN",
+                                textColor = TacticalTokens.AccentReady,
+                                bgColor = TacticalTokens.AccentReady.copy(alpha = 0.14f)
                             )
                         }
                     }
@@ -2499,6 +2531,14 @@ internal fun HighImpactLockConfirmDialog(
             bodyText = "System-wide Android restriction (DISALLOW_APPS_CONTROL) blocking Force Stop, Clear Data/Cache, Uninstall, and (where enforced by One UI 7) toggling \"Appear on top\" across ALL apps.\n\n" +
                 "Test with 30s first — malfunctioning apps cannot be force-stopped while active."
             confirmButtonText = "Lock App Control ($label)"
+        }
+
+        is PendingArmConfirmation.SingleChromeAccountGuard -> {
+            val label = CooldownManager.formatDurationShort(confirmation.resolvedDurationMs)
+            titleText = "Arm Chrome & Account Lock ($label)?"
+            bodyText = "Sign into all Google accounts you need BEFORE arming. Blocks adding/removing Google accounts system-wide without affecting Play Store.\n\n" +
+                "Also enforces Chrome BrowserSignin=2 (forced sign-in) and IncognitoModeAvailability=1. Reversible after the $label cooldown or via Emergency Recovery Vault."
+            confirmButtonText = "Lock Accounts ($label)"
         }
 
         is PendingArmConfirmation.SingleDns -> {

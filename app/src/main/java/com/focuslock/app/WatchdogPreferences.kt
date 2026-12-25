@@ -57,6 +57,7 @@ object WatchdogPreferences {
     private const val DE_KEY_USER_SUSPENDED_PACKAGES = "user_suspended_packages"
     private const val DE_KEY_CHROME_POLICY_LOCK_ENABLED = "chrome_policy_lock_enabled"
     private const val DE_KEY_CHROME_POLICY_CONFIG_JSON = "chrome_policy_config_json"
+    private const val DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED = "chrome_account_guard_lock_enabled"
     private const val DE_KEY_DNS_LOCK_ENABLED = "dns_lock_enabled"
     private const val DE_KEY_DNS_PROVIDER_HOSTNAME = "dns_provider_hostname"
     private const val DE_KEY_DEFAULT_APP_LOCK_DURATION_MS = "default_app_lock_duration_ms"
@@ -1133,6 +1134,17 @@ object WatchdogPreferences {
             DE_KEY_APPS_CONTROL_LOCK_ENABLED,
             enabled,
             "appsControlLockEnabled"
+        )
+
+    fun isChromeAccountGuardLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED)
+
+    fun setChromeAccountGuardLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED,
+            enabled,
+            "chromeAccountGuardLockEnabled"
         )
 
     data class StoredRecoveryState(

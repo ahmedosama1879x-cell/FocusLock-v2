@@ -745,7 +745,8 @@ private val HIGH_IMPACT_RATCHET_KEYS: Set<String> = setOf(
     CooldownManager.LOCK_KEY_INSTALL,
     CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
     CooldownManager.LOCK_KEY_DNS,
-    CooldownManager.LOCK_KEY_APPS_CONTROL
+    CooldownManager.LOCK_KEY_APPS_CONTROL,
+    CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD
 )
 
 private fun lockDisplayTitle(lockKey: String): String {
@@ -771,6 +772,7 @@ private fun lockDisplayTitle(lockKey: String): String {
         CooldownManager.LOCK_KEY_RECENTS -> "Block Recent Apps"
         CooldownManager.LOCK_KEY_BROWSER -> "Chrome-Only Browser Lock"
         CooldownManager.LOCK_KEY_CHROME_POLICY -> "Managed Chrome Policy Lock v2"
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> "Chrome & Account Lock"
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> "Per-App System WebView Shield"
         CooldownManager.LOCK_KEY_DNS -> "Custom Private DNS & VPN Lock"
         CooldownManager.LOCK_KEY_RECOVERY_KEY -> "Offline Emergency Recovery Key"
@@ -784,6 +786,7 @@ private fun batchExecutionOrder(lockKey: String): Int {
         CooldownManager.LOCK_KEY_BROWSER -> 20
         CooldownManager.LOCK_KEY_CHROME_POLICY -> 25
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> 26
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> 27
         CooldownManager.LOCK_KEY_DNS -> 30
         CooldownManager.LOCK_KEY_DEFAULT_APPS -> 40
         CooldownManager.LOCK_KEY_RECENTS -> 50
@@ -1189,6 +1192,15 @@ private fun armLockKeyOnIo(
             )
         }
 
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> {
+            val res = SystemPolicyManager.setChromeAccountGuardLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isChromeAccountGuardLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> {
             val res = WebViewPolicySyncManager.setWebViewShieldLock(appContext, true)
             LockMutationOutcome(
@@ -1346,6 +1358,12 @@ private fun unlockLockKeyOnIo(
         CooldownManager.LOCK_KEY_CHROME_POLICY -> {
             val res = BrowserDnsPolicyManager.setChromePolicyLock(appContext, false)
             (!res.isArmed && res.success) to (res.errorMessage ?: "Failed to unlock Managed Chrome Policy Lock")
+        }
+
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> {
+            val res = SystemPolicyManager.setChromeAccountGuardLock(appContext, false)
+            (!res.status.isChromeAccountGuardLockArmed && res.success) to
+                (res.errorMessage ?: "Failed to unlock Chrome & Account Lock")
         }
 
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> {
@@ -2842,6 +2860,7 @@ private fun FocusLockApp(
                             val isHighImpactOp = when {
                                 spec.lockKey == CooldownManager.LOCK_KEY_ADB -> true
                                 spec.lockKey == CooldownManager.LOCK_KEY_APPS_CONTROL -> true
+                                spec.lockKey == CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> true
                                 spec.isArmed && HIGH_IMPACT_RATCHET_KEYS.contains(spec.lockKey) -> true
                                 spec.lockKey == CooldownManager.LOCK_KEY_INSTALL &&
                                     targetMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS -> true
@@ -2971,6 +2990,12 @@ private fun FocusLockApp(
 
                                 lockKey == CooldownManager.LOCK_KEY_APPS_CONTROL -> {
                                     pendingConfirmation = PendingArmConfirmation.SingleAppsControl(
+                                        resolvedDurationMs = resolvedMs
+                                    )
+                                }
+
+                                lockKey == CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> {
+                                    pendingConfirmation = PendingArmConfirmation.SingleChromeAccountGuard(
                                         resolvedDurationMs = resolvedMs
                                     )
                                 }
@@ -3483,6 +3508,13 @@ private fun FocusLockApp(
                     is PendingArmConfirmation.SingleAppsControl -> {
                         executeSingleArm(
                             CooldownManager.LOCK_KEY_APPS_CONTROL,
+                            confirmation.resolvedDurationMs
+                        )
+                    }
+
+                    is PendingArmConfirmation.SingleChromeAccountGuard -> {
+                        executeSingleArm(
+                            CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
                             confirmation.resolvedDurationMs
                         )
                     }
