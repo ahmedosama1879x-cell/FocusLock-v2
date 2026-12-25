@@ -423,4 +423,29 @@ class DarkRoomGuardMathTest {
         assertEquals(DarkRoomState.DISABLED, dDisabled.state)
         assertFalse(dDisabled.shouldTriggerQuickBlock)
     }
+
+    @Test
+    fun unitNormExactEnterLuxAndExactMinTiltBoundaries() {
+        // Unit vector (norm == 1.0f) must compute 90 degrees, not collapse to 0f
+        assertEquals(90f, computeTiltDegFromFlatFaceUp(1f, 0f, 0f), 0.01f)
+
+        // Exact enterLuxThreshold (14f) when not latched dark remains BRIGHT (strict <)
+        val config = DarkRoomConfig(enterLuxThreshold = 14f, minHandheldTiltDeg = 90f)
+        val atEnterLux = DarkRoomGuardEvaluator.step(
+            prevState = DarkRoomInternalState(),
+            sample = sample(tMs = 1_000L, lux = 14f, ax = 9.81f, ay = 0f, az = 0f),
+            existingSession = null,
+            config = config
+        )
+        assertEquals(DarkRoomState.BRIGHT, atEnterLux.state)
+
+        // Exact minHandheldTiltDeg (90.0f) qualifies as handheld (>=) -> ARMED_COUNTDOWN
+        val atExactTilt = DarkRoomGuardEvaluator.step(
+            prevState = DarkRoomInternalState(),
+            sample = sample(tMs = 2_000L, lux = 5f, ax = 9.81f, ay = 0f, az = 0f),
+            existingSession = null,
+            config = config
+        )
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, atExactTilt.state)
+    }
 }

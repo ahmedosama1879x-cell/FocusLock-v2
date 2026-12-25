@@ -293,4 +293,46 @@ class QuickBlockReconcileMathTest {
 
         assertEquals(setOf(notebookPkg), toSuspend)
     }
+
+    @Test
+    fun bootCountZeroExactStartAndUnsuspendSafetyGuardRegressions() {
+        val session = QuickBlockSession(
+            profileId = "p1",
+            packages = setOf(youtubePkg),
+            startedAtElapsedMs = 10_000L,
+            endsAtElapsedMs = 70_000L,
+            source = QuickBlockSource.MANUAL
+        )
+
+        // Boot count 0 -> 1 is a valid reboot transition and must prune sessions
+        val (afterZeroReboot, zeroReset) = QuickBlockReconcileMath.pruneForBootAndExpiry(
+            sessions = listOf(session),
+            nowElapsedMs = 20_000L,
+            savedBootCount = 0,
+            currentBootCount = 1
+        )
+        assertTrue(zeroReset)
+        assertTrue(afterZeroReboot.isEmpty())
+
+        // Exact start timestamp (now == startedAtElapsedMs) is NOT clock regression
+        val (atExactStart, regressedAtStart) = QuickBlockReconcileMath.pruneForBootAndExpiry(
+            sessions = listOf(session),
+            nowElapsedMs = 10_000L,
+            savedBootCount = 1,
+            currentBootCount = 1
+        )
+        assertFalse(regressedAtStart)
+        assertEquals(1, atExactStart.size)
+
+        // computePackagesToUnsuspend must exclude BOTH externally locked AND hard-denylisted packages
+        val toUnsuspend = QuickBlockReconcileMath.computePackagesToUnsuspend(
+            previouslyAppliedPackages = setOf(youtubePkg, redditPkg, "com.android.vending"),
+            expiredOrClearedSessionPackages = emptySet(),
+            activePackages = emptySet(),
+            externallyLockedPackages = setOf(redditPkg),
+            extraProtectedPackages = emptySet(),
+            browserLockArmed = false
+        )
+        assertEquals(setOf(youtubePkg), toUnsuspend)
+    }
 }

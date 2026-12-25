@@ -355,4 +355,40 @@ class QuickBlockMathTest {
             decoded[1]
         )
     }
+
+    @Test
+    fun exactDurationBoundsAndExactExpiryStartsFreshSession() {
+        // Concrete constant guards (30s min, 24h max)
+        val minSession = QuickBlockEngine.startOrExtend(
+            existing = null,
+            profileId = "min_bound",
+            packages = setOf(chromePkg),
+            nowElapsedMs = 10_000L,
+            requestedDurationMs = 1_000L,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals(40_000L, minSession.endsAtElapsedMs)
+
+        val maxSession = QuickBlockEngine.startOrExtend(
+            existing = null,
+            profileId = "max_bound",
+            packages = setOf(chromePkg),
+            nowElapsedMs = 10_000L,
+            requestedDurationMs = 48L * 60L * 60L * 1_000L,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals(10_000L + 86_400_000L, maxSession.endsAtElapsedMs)
+
+        // At exact expiry (now == existing.endsAtElapsedMs), start a fresh session without merging old packages
+        val freshAfterExpiry = QuickBlockEngine.startOrExtend(
+            existing = minSession,
+            profileId = "min_bound",
+            packages = setOf(youtubePkg),
+            nowElapsedMs = minSession.endsAtElapsedMs,
+            requestedDurationMs = 60_000L,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals(setOf(youtubePkg), freshAfterExpiry.packages)
+        assertEquals(minSession.endsAtElapsedMs, freshAfterExpiry.startedAtElapsedMs)
+    }
 }

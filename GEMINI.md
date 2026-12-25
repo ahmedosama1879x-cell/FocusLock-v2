@@ -26,14 +26,25 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
 - **Policy & Core Logic:**
   - `SystemPolicyManager.kt` — DPM restrictions, companion shield, assist/keyguard, OEM escape locks.
   - `BrowserDnsPolicyManager.kt` — `browser_lock`, `chrome_policy_lock` v2, Private DNS (`dns_lock`).
+  - `PrivateDnsManager.kt` — API 35 Device Owner Private DNS DoT manager (`PrivateDnsPolicyMath`).
+  - `ZenRuleManager.kt` — API 35 `AutomaticZenRule` + `ZenDeviceEffects` manager (`ZenRulePolicyMath`).
+  - `QuickBlockManager.kt` — Direct-Boot Quick Block engine & non-clobbering suspension reconciler.
   - `WebViewPolicySyncManager.kt` — Managed WebView URL/DoH restrictions across installed apps.
   - `WatchdogPreferences.kt` — Direct-Boot (`focuslock_watchdog_de`) persistent state & preferences.
   - `CooldownManager.kt` — Lock states, upward-only ratchets, cooldown timers, bidirectional interlocks.
   - `EmergencyRecoveryManager.kt` — Offline Crockford Base32 recovery vault & reverse-order teardown.
   - `AppSuspensionManager.kt` — App suspension/hiding with `com.sec.android.*` safety filter.
-- **Pure Kotlin Domain (`domain/`):**
+- **Pure Kotlin Domain (`domain/` — zero `android.*` imports, verified via `scripts/run_domain_tests.sh`):**
   - `domain/CooldownMath.kt` — Pure duration, ratchet, and cooldown math (`CooldownMathTest.kt`).
   - `domain/RecoveryMath.kt` — Pure recovery code & lockout math (`RecoveryMathTest.kt`).
+  - `domain/ScheduleMath.kt` & `domain/ScheduleCodec.kt` — Schedule window evaluation & wire codec (`ScheduleMathTest.kt`, `ScheduleCodecTest.kt`).
+  - `domain/ResetTimerMath.kt` — Reset timer & 4-4-4-4 box-breathing cue math (`ResetTimerMathTest.kt`).
+  - `domain/QuickBlockMath.kt` & `domain/QuickBlockReconcileMath.kt` — Extend-only Quick Block engine, denylist, & reconcile math (`QuickBlockMathTest.kt`, `QuickBlockReconcileMathTest.kt`).
+  - `domain/DarkRoomGuardMath.kt` — Pure Dark-Room Guard tilt/lux/debounce state machine (`DarkRoomGuardMathTest.kt`).
+  - `domain/UsageSessionReconstructor.kt`, `domain/UsageQuotaMath.kt`, & `domain/UsageDigestMath.kt` — Dual-bucket usage sessions, active-only quotas, & pseudonymized digests (`UsageSessionReconstructorTest.kt`, `UsageDigestMathTest.kt`).
+  - `domain/PrivateDnsPolicyMath.kt` — DoT hostname validation, 30-day bounded lock, & drift reconciliation (`PrivateDnsPolicyMathTest.kt`).
+  - `domain/ZenRulePolicyMath.kt` — Zen schedule union, strictest-tier selection, & alarm/emergency safety invariants (`ZenRulePolicyMathTest.kt`).
+  - `domain/NotificationDigestMath.kt` — Quiet-window notification batching & critical bypass rules (`NotificationDigestMathTest.kt`).
 - **Services & Receivers:**
   - `SettingsGuardAccessibilityService.kt` — Anti-race Settings/Device Care & overlay guard.
   - `AccessibilityWatchdogService.kt` — Accessibility self-healing watchdog.
@@ -56,7 +67,7 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
 ## 4. Workflow & Scoped Docs Routing Table
 - **Locate-then-read:** Use `rg -n` and bounded `sed -n` slices (<= 100 lines) instead of full-file reads on large files.
 - **Branch discipline:** Always work on and push only to `ai/<short-task-name>` branches; never commit or push directly to `main`.
-- **Offline VM & CI hygiene:** Run `python3 scripts/focuslock_audit.py` locally. Never run local `gradle` or `local_verify.sh`, and never poll GitHub Actions CI in a loop.
+- **Offline VM & CI hygiene:** Run `bash scripts/run_domain_tests.sh` and `python3 scripts/focuslock_audit.py` locally. Never run local `gradle` or `local_verify.sh`, and never poll GitHub Actions CI in a loop.
 - **Docs-only branches:** Skip CI dispatch when only Markdown files are modified.
 
 | When editing... | Read first |

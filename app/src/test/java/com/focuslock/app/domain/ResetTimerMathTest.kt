@@ -160,4 +160,24 @@ class ResetTimerMathTest {
         assertEquals("00:00", ResetTimerMath.formatMmSs(-1L))
         assertEquals("00:00", ResetTimerMath.formatMmSs(-600_000L))
     }
+
+    @Test fun elapsedAtExactStartUsesSameBootPathEvenIfWallClockJumped() {
+        val state = activeState(
+            durationMs = tenMinMs,
+            startedElapsedMs = 5_000L,
+            startedWallMs = 1_000_000L,
+            startedBootCount = 2
+        )
+        assertEquals(0L, ResetTimerMath.elapsedMs(state, nowElapsedMs = 5_000L, nowWallMs = 1_050_000L, currentBootCount = 2))
+    }
+
+    @Test fun breathingCueAtClampsToOneSecondMinimumAndHonorsPhaseSecOne() {
+        val clamped = ResetTimerMath.breathingCueAt(elapsedInSessionMs = 0L, phaseSec = 0)
+        assertEquals(1, clamped.phaseDurationSec)
+        assertEquals(BreathingPhase.INHALE, clamped.phase)
+
+        val oneSecHold = ResetTimerMath.breathingCueAt(elapsedInSessionMs = 1_000L, phaseSec = 1)
+        assertEquals(1, oneSecHold.phaseDurationSec)
+        assertEquals(BreathingPhase.HOLD_IN, oneSecHold.phase)
+    }
 }

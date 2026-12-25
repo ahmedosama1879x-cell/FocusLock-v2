@@ -83,4 +83,10 @@ class RecoveryMathTest {
         assertEquals(lock, lockRem(3, 4, 9_999_999, 50_000 + lock, 10, 0))
         assertEquals(0L, lockRem(3, 4, 9_999_999, 50_000 + lock, 10, 50_000 + 2 * lock))
     }
+
+    @Test fun lockoutDurationIsExact15MinutesAndZeroElapsedStillUsesWallFallback() {
+        assertEquals(900_000L, RecoveryMath.LOCKOUT_DURATION_MS)
+        // Even if targetElapsedMs == 0L (e.g. restored wall-only record after reboot), targetWallMs must still enforce lockout
+        assertEquals(600_000L, lockRem(3, 4, 0L, 1_000_000L + 600_000L, 10L, 1_000_000L))
+    }
 }

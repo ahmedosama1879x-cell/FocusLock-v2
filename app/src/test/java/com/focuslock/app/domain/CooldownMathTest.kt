@@ -79,4 +79,16 @@ class CooldownMathTest {
     @Test fun ratchetAcceptsLongerDuration() {
         assertTrue(CooldownMath.isUpwardRatchet(12 * hour, 6 * hour))
     }
+
+    @Test fun zeroTargetElapsedFallsBackToWallClockOnSameBoot() {
+        val rem = remaining(
+            recBoot = 7,
+            curBoot = 7,
+            targetElapsed = 0L,
+            targetWall = 1_000_000L + 2 * hour,
+            nowElapsed = 500_000L,
+            nowWall = 1_000_000L
+        )
+        assertEquals(2 * hour, rem)
+    }
 }

@@ -187,4 +187,35 @@ class ScheduleMathTest {
         assertTrue(endTransition!!.instant.isAfter(startTransition.instant))
         assertFalse(endTransition.targetActive)
     }
+
+    @Test
+    fun nextTransitionCoversYesterdayOvernightAndSevenDaysAhead() {
+        // Overnight rule started Monday 22:00 -> ends Tuesday 06:00 (requires dayOffset = -1)
+        val mondayOnlyOvernight = ScheduleRule(
+            id = "mon_night",
+            enabled = true,
+            startMinuteOfDay = hm(22, 0),
+            endMinuteOfDay = hm(6, 0),
+            daysOfWeekMask = ScheduleMath.dayBit(DayOfWeek.MONDAY)
+        )
+        val tuesdayEarly = zdt(2026, 12, 22, 3, 0, utc) // Tuesday
+        val endFromYesterday = ScheduleMath.nextTransitionAfter(listOf(mondayOnlyOvernight), tuesdayEarly)
+        assertNotNull(endFromYesterday)
+        assertEquals(zdt(2026, 12, 22, 6, 0, utc), endFromYesterday!!.instant)
+        assertFalse(endFromYesterday.targetActive)
+
+        // Single-day rule after today's end transitions next week (requires dayOffset >= 7)
+        val tuesdayDay = ScheduleRule(
+            id = "tue_day",
+            enabled = true,
+            startMinuteOfDay = hm(9, 0),
+            endMinuteOfDay = hm(10, 0),
+            daysOfWeekMask = ScheduleMath.dayBit(DayOfWeek.TUESDAY)
+        )
+        val tuesdayAfternoon = zdt(2026, 12, 22, 15, 0, utc)
+        val nextWeek = ScheduleMath.nextTransitionAfter(listOf(tuesdayDay), tuesdayAfternoon)
+        assertNotNull(nextWeek)
+        assertEquals(zdt(2026, 12, 29, 9, 0, utc), nextWeek!!.instant)
+        assertTrue(nextWeek.targetActive)
+    }
 }

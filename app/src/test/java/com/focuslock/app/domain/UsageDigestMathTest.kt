@@ -324,4 +324,19 @@ class UsageDigestMathTest {
     fun hourlyRiskCountsLongerThan24ThrowsIllegalArgumentException() {
         snapshot(hourlyRisk = List(25) { 0 })
     }
+
+    @Test
+    fun zeroActiveHistoryReturnsNullDeltaAndEscapeJsonPreservesSpace() {
+        val today = snapshot(dateIso = "2026-12-25", apps = listOf(summary("com.example.app", activeMin = 30L)))
+        val zeroHistory = listOf(
+            snapshot(dateIso = "2026-12-24", apps = listOf(summary("com.example.app", activeMin = 0L))),
+            snapshot(dateIso = "2026-12-23", apps = emptyList())
+        )
+        val baseline = UsageDigestMath.computeBaseline(today, zeroHistory)
+        assertEquals(0L, baseline.avgActiveMs7d)
+        assertNull(baseline.activeDeltaPctVs7d)
+
+        // ASCII space (0x20) must remain literal and not be unicode-escaped
+        assertEquals("hello world", UsageDigestMath.escapeJson("hello world"))
+    }
 }

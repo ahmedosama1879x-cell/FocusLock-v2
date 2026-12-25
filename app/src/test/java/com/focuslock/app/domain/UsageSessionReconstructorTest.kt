@@ -347,4 +347,52 @@ class UsageSessionReconstructorTest {
         assertEquals(0L, zeroEval.remainingActiveMs)
         assertEquals(100, zeroEval.percentUsed)
     }
+
+    @Test
+    fun zeroDurationWindowEndKeyguardAndWarnClampRegressions() {
+        // 1. Zero-length session (endedAtMs == startedAtMs) must be dropped
+        val zeroLen = UsageSessionReconstructor.reconstruct(
+            events = listOf(
+                RawUsageEvent(1_000L, UsageSessionReconstructor.ACTIVITY_RESUMED, chromePkg),
+                RawUsageEvent(1_000L, UsageSessionReconstructor.ACTIVITY_PAUSED, chromePkg)
+            ),
+            windowEndMs = 5_000L
+        )
+        assertTrue(zeroLen.isEmpty())
+
+        // 2. Event at exact windowEndMs must be included (marks closedByScreenOrLock = true)
+        val atBoundary = UsageSessionReconstructor.reconstruct(
+            events = listOf(
+                RawUsageEvent(1_000L, UsageSessionReconstructor.ACTIVITY_RESUMED, chromePkg),
+                RawUsageEvent(5_000L, UsageSessionReconstructor.SCREEN_NON_INTERACTIVE, "android")
+            ),
+            windowEndMs = 5_000L
+        )
+        assertEquals(1, atBoundary.size)
+        assertTrue(atBoundary[0].isClosedByScreenOrLock)
+
+        // 3. ACTIVITY_RESUMED while screen is interactive BUT keyguard is shown must be ignored
+        val behindKeyguard = UsageSessionReconstructor.reconstruct(
+            events = listOf(
+                RawUsageEvent(1_000L, UsageSessionReconstructor.SCREEN_INTERACTIVE, "android"),
+                RawUsageEvent(1_500L, UsageSessionReconstructor.KEYGUARD_SHOWN, "android"),
+                RawUsageEvent(2_000L, UsageSessionReconstructor.ACTIVITY_RESUMED, chromePkg),
+                RawUsageEvent(4_000L, UsageSessionReconstructor.ACTIVITY_PAUSED, chromePkg)
+            ),
+            windowEndMs = 5_000L
+        )
+        assertTrue(behindKeyguard.isEmpty())
+
+        // 4. warnAtPercent > 100 must clamp to 100 at Long.MAX_VALUE overflow-safe boundary
+        val largeQuota = DailyAppQuota(packageName = notebookPkg, limitActiveMs = Long.MAX_VALUE, warnAtPercent = 150)
+        val largeSummary = AppUsageSummary(
+            packageName = notebookPkg,
+            activeEngagedMs = Long.MAX_VALUE - 1L,
+            passiveIdleMs = 0L,
+            sessionCount = 1,
+            longestActiveMs = Long.MAX_VALUE - 1L
+        )
+        val clampedEval = UsageQuotaMath.evaluate(largeQuota, largeSummary)
+        assertEquals(QuotaStatus.WARNING, clampedEval.status)
+    }
 }
