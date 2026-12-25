@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +52,7 @@ import com.focuslock.app.ui.components.PixelLockSprite
 import com.focuslock.app.ui.components.PixelShieldSprite
 import com.focuslock.app.ui.components.TacticalCard
 import com.focuslock.app.ui.theme.HudMood
+import com.focuslock.app.ui.theme.LocalTacticalPalette
 import com.focuslock.app.ui.theme.TacticalTokens
 import java.time.DayOfWeek
 import java.time.ZonedDateTime
@@ -120,8 +122,11 @@ internal fun SuspendAppsTab(
     onConfirmAppCooldownUnlock: (InstalledAppItem, Boolean) -> Unit,
     onCancelAppCooldown: (String, Boolean) -> Unit,
     onScheduleReconciled: () -> Unit = {},
+    expandOvernightRequestNonce: Int = 0,
     modifier: Modifier = Modifier
 ) {
+    val appContext = LocalContext.current.applicationContext
+    val palette = LocalTacticalPalette.current
     val dialerExpandedState = rememberSaveable { mutableStateOf(false) }
     val dialerDurationMsState = rememberSaveable(defaultAppLockDurationMs) {
         mutableLongStateOf(defaultAppLockDurationMs)
@@ -130,6 +135,14 @@ internal fun SuspendAppsTab(
     val batchActionSuspendState = rememberSaveable { mutableStateOf(true) }
     val selectedPackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
     val expandedRowDialersState = remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val scheduleRefreshTickState = remember { mutableIntStateOf(0) }
+    val nightTargetPackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(appContext, scheduleRefreshTickState.intValue, expandOvernightRequestNonce) {
+        nightTargetPackagesState.value = withContext(Dispatchers.IO) {
+            WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext)
+        }
+    }
 
     val suspendedCount = remember(apps) {
         apps.count { it.isSuspended }
@@ -222,7 +235,11 @@ internal fun SuspendAppsTab(
                 isBrowserLockArmed = isBrowserLockArmed,
                 managedSecondaryBrowserPackages = managedSecondaryBrowserPackages,
                 armedDurations = armedDurations,
-                onScheduleReconciled = onScheduleReconciled
+                onScheduleReconciled = {
+                    scheduleRefreshTickState.intValue++
+                    onScheduleReconciled()
+                },
+                expandRequestNonce = expandOvernightRequestNonce
             )
         }
 
@@ -311,32 +328,46 @@ internal fun SuspendAppsTab(
         }
 
         item(key = "summary_row", contentType = "summary_row") {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "APP SHIELDS (MANUAL + NIGHT)",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (isRefreshing) {
+                        Text(
+                            text = "REFRESHING...",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.accent,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
                 Text(
-                    text = "SUSPENDED: $suspendedCount / ${apps.size}  |  Frozen: ${hiddenPackages.size}",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
+                    text = "SUSPENDED: $suspendedCount / ${apps.size}  |  NIGHT: ${nightTargetPackagesState.value.size}  |  FROZEN: ${hiddenPackages.size}",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
                     fontFamily = FontFamily.Monospace,
                     color = if (hiddenPackages.isNotEmpty()) TacticalTokens.AccentReset else TacticalTokens.TextSecondary,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                    overflow = TextOverflow.Ellipsis
                 )
-                if (isRefreshing) {
-                    Text(
-                        text = "REFRESHING...",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = TacticalTokens.AccentShield,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
             }
         }
 
@@ -391,6 +422,7 @@ internal fun SuspendAppsTab(
                 VaultAppControlRow(
                     item = app,
                     showSystemBadge = showSystemApps && app.isSystemApp,
+                    isNightScheduled = nightTargetPackagesState.value.contains(app.packageName),
                     enabled = isDeviceOwner && !isRowBusy,
                     batchSelectMode = batchSelectModeState.value,
                     isBatchSelected = effectiveSelectedPackages.contains(app.packageName),
@@ -738,6 +770,7 @@ private fun UniversalAppDialerCard(
 private fun VaultAppControlRow(
     item: InstalledAppItem,
     showSystemBadge: Boolean,
+    isNightScheduled: Boolean,
     enabled: Boolean,
     batchSelectMode: Boolean,
     isBatchSelected: Boolean,
@@ -765,10 +798,15 @@ private fun VaultAppControlRow(
     onCancelSuspendCooldown: () -> Unit,
     onCancelFreezeCooldown: () -> Unit
 ) {
+    val palette = LocalTacticalPalette.current
     val hasIndependentSuspendSnapshot = armedSuspendMs != null
     val isSuspendLocked = (item.isSuspended && (!isBrowserLockManaged || hasIndependentSuspendSnapshot)) ||
         suspendPending != null
     val isFreezeLocked = item.isHidden || freezePending != null
+    val isProtectedApp = item.isProtectedFromFreeze ||
+        item.packageName == "com.android.vending" ||
+        item.packageName == SCHEDULE_GOOGLE_SEARCH_PACKAGE
+    val isManualLock = (hasIndependentSuspendSnapshot || isFreezeLocked || (item.isSuspended && !isBrowserLockManaged && !isNightScheduled))
 
     val effectiveSuspendMs = CooldownManager.resolveLockDurationMs(
         CooldownManager.appSuspendLockKey(item.packageName),
@@ -800,14 +838,15 @@ private fun VaultAppControlRow(
     val isHighlighted = item.isHidden || item.isSuspended || suspendPending != null || freezePending != null
     val rowMood: HudMood? = when {
         isHighlighted -> HudMood.LOCKED
-        isChromeBlockedByBrowserLock -> HudMood.FOCUS
+        isNightScheduled || isChromeBlockedByBrowserLock -> HudMood.FOCUS
+        isProtectedApp -> HudMood.READY
         else -> null
     }
 
     TacticalCard(
         mood = rowMood,
         containerColor = TacticalTokens.BgSurface,
-        borderColor = TacticalTokens.BorderHairline,
+        borderColor = if (isHighlighted) TacticalTokens.AccentLocked.copy(alpha = 0.4f) else TacticalTokens.BorderHairline,
         contentPadding = PaddingValues(horizontal = TacticalTokens.CardPadding, vertical = 10.dp)
     ) {
         Column(
@@ -832,7 +871,8 @@ private fun VaultAppControlRow(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(end = 8.dp)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -841,28 +881,84 @@ private fun VaultAppControlRow(
                         if (isHighlighted) {
                             PixelLockSprite(
                                 tint = TacticalTokens.AccentLocked,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(13.dp)
                             )
-                        } else if (isChromeBlockedByBrowserLock) {
+                        } else if (isProtectedApp) {
                             PixelShieldSprite(
-                                tint = TacticalTokens.AccentShield,
-                                modifier = Modifier.size(14.dp)
+                                tint = TacticalTokens.AccentReady,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        } else if (isNightScheduled || isChromeBlockedByBrowserLock) {
+                            PixelShieldSprite(
+                                tint = palette.accent,
+                                modifier = Modifier.size(13.dp)
                             )
                         }
                         Text(
                             text = item.label,
                             color = if (isHighlighted) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
+                    }
+                    Text(
+                        text = item.packageName,
+                        color = TacticalTokens.TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (isProtectedApp && !item.isHidden) {
+                            SuspendStatusPill(
+                                text = "PROTECTED",
+                                textColor = TacticalTokens.AccentReady,
+                                borderColor = TacticalTokens.AccentReady.copy(alpha = 0.55f),
+                                bgColor = TacticalTokens.AccentReady.copy(alpha = 0.14f)
+                            )
+                        }
+                        if (isNightScheduled) {
+                            SuspendStatusPill(
+                                text = "NIGHT",
+                                textColor = palette.secondary,
+                                borderColor = palette.secondary.copy(alpha = 0.55f),
+                                bgColor = palette.secondary.copy(alpha = 0.14f)
+                            )
+                        }
+                        if (isManualLock && !item.isHidden) {
+                            SuspendStatusPill(
+                                text = "MANUAL",
+                                textColor = palette.accent,
+                                borderColor = palette.accent.copy(alpha = 0.55f),
+                                bgColor = palette.accent.copy(alpha = 0.14f)
+                            )
+                        }
+                        if (item.isSuspended && !item.isHidden) {
+                            SuspendStatusPill(
+                                text = "SUSPENDED",
+                                textColor = TacticalTokens.AccentLocked,
+                                borderColor = TacticalTokens.AccentLocked.copy(alpha = 0.55f),
+                                bgColor = TacticalTokens.AccentLocked.copy(alpha = 0.14f)
+                            )
+                        }
                         if (item.isHidden) {
                             SuspendStatusPill(
                                 text = "FROZEN",
                                 textColor = TacticalTokens.AccentLocked,
-                                borderColor = TacticalTokens.AccentLocked.copy(alpha = 0.45f),
+                                borderColor = TacticalTokens.AccentLocked.copy(alpha = 0.55f),
                                 bgColor = TacticalTokens.AccentLocked.copy(alpha = 0.14f)
                             )
                         }
@@ -874,76 +970,59 @@ private fun VaultAppControlRow(
                                 bgColor = TacticalTokens.AccentReset.copy(alpha = 0.14f)
                             )
                         }
-                        if (item.isProtectedFromFreeze && !item.isHidden) {
-                            SuspendStatusPill(
-                                text = "Protected",
-                                textColor = TacticalTokens.TextSecondary,
-                                borderColor = TacticalTokens.BorderHairline,
-                                bgColor = TacticalTokens.BgElevated
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 32.dp)
+                                .clip(SuspendControlShape)
+                                .background(
+                                    when {
+                                        item.isHidden && freezePending == null -> TacticalTokens.AccentReady.copy(alpha = 0.18f)
+                                        else -> TacticalTokens.BgElevated
+                                    }
+                                )
+                                .border(
+                                    width = TacticalTokens.BorderWidth,
+                                    color = when {
+                                        item.isHidden && freezePending == null -> TacticalTokens.AccentReady.copy(alpha = 0.5f)
+                                        canTriggerFreeze -> TacticalTokens.BorderStrong
+                                        else -> TacticalTokens.BorderHairline
+                                    },
+                                    shape = SuspendControlShape
+                                )
+                                .clickable(enabled = canTriggerFreeze) {
+                                    onToggleFreeze(!item.isHidden)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = freezeLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = when {
+                                    item.isHidden && canTriggerFreeze -> TacticalTokens.AccentReady
+                                    canTriggerFreeze -> TacticalTokens.AccentReset
+                                    else -> TacticalTokens.TextMuted
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                    }
-                    Text(
-                        text = item.packageName,
-                        color = TacticalTokens.TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 36.dp)
-                            .clip(SuspendControlShape)
-                            .background(
-                                when {
-                                    item.isHidden && freezePending == null -> TacticalTokens.AccentReady.copy(alpha = 0.18f)
-                                    canTriggerFreeze -> TacticalTokens.BgElevated
-                                    else -> TacticalTokens.BgElevated
-                                }
-                            )
-                            .border(
-                                width = TacticalTokens.BorderWidth,
-                                color = when {
-                                    item.isHidden && freezePending == null -> TacticalTokens.AccentReady.copy(alpha = 0.5f)
-                                    canTriggerFreeze -> TacticalTokens.BorderStrong
-                                    else -> TacticalTokens.BorderHairline
-                                },
-                                shape = SuspendControlShape
-                            )
-                            .clickable(enabled = canTriggerFreeze) {
-                                onToggleFreeze(!item.isHidden)
-                            }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = freezeLabel,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            color = when {
-                                item.isHidden && canTriggerFreeze -> TacticalTokens.AccentReady
-                                canTriggerFreeze -> TacticalTokens.AccentReset
-                                else -> TacticalTokens.TextMuted
-                            },
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
+                        Switch(
+                            checked = item.isSuspended,
+                            onCheckedChange = onToggleSuspend,
+                            enabled = suspendSwitchEnabled
                         )
                     }
-
-                    Switch(
-                        checked = item.isSuspended,
-                        onCheckedChange = onToggleSuspend,
-                        enabled = suspendSwitchEnabled
-                    )
                 }
             }
 
@@ -1339,7 +1418,8 @@ private fun OvernightScheduleCard(
     isBrowserLockArmed: Boolean,
     managedSecondaryBrowserPackages: Set<String>,
     armedDurations: Map<String, Long>,
-    onScheduleReconciled: () -> Unit
+    onScheduleReconciled: () -> Unit,
+    expandRequestNonce: Int = 0
 ) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
@@ -1351,6 +1431,12 @@ private fun OvernightScheduleCard(
     val targetPackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
     val nowState = remember { mutableStateOf(ZonedDateTime.now()) }
     val isReconcilingState = remember { mutableStateOf(false) }
+
+    LaunchedEffect(expandRequestNonce) {
+        if (expandRequestNonce > 0) {
+            expandedState.value = true
+        }
+    }
 
     LaunchedEffect(Unit) {
         val (loadedRules, loadedTargets) = withContext(Dispatchers.IO) {

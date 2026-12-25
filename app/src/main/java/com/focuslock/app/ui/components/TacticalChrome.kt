@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.focuslock.app.ui.theme.HudMood
+import com.focuslock.app.ui.theme.LocalTacticalPalette
 import com.focuslock.app.ui.theme.TacticalTokens
 
 /**
@@ -50,18 +51,21 @@ fun clampShieldSegments(active: Int, total: Int): Int {
 
 /**
  * Sharp 1dp hairline bordered container with optional 2dp left accent bar colored
- * by [HudMood]. Strictly zero drop-shadow and zero blur.
+ * by [LocalTacticalPalette] / [HudMood]. Strictly zero drop-shadow and zero blur.
  */
 @Composable
 fun TacticalCard(
     modifier: Modifier = Modifier,
     mood: HudMood? = null,
+    accentOverride: Color? = null,
     containerColor: Color = TacticalTokens.BgSurface,
     borderColor: Color = TacticalTokens.BorderHairline,
     contentPadding: PaddingValues = PaddingValues(TacticalTokens.CardPadding),
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val palette = LocalTacticalPalette.current
     val shape = RoundedCornerShape(TacticalTokens.CardRadius)
+    val barColor = accentOverride ?: mood?.let { palette.accentFor(it) }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -70,12 +74,12 @@ fun TacticalCard(
             .background(containerColor)
             .border(TacticalTokens.BorderWidth, borderColor, shape)
     ) {
-        if (mood != null) {
+        if (barColor != null) {
             Box(
                 modifier = Modifier
                     .width(2.dp)
                     .fillMaxHeight()
-                    .background(TacticalTokens.accentFor(mood))
+                    .background(barColor)
             )
         }
         Column(
@@ -89,18 +93,18 @@ fun TacticalCard(
 
 /**
  * 360dp-safe segmented pixel integrity meter with crisp rectangular cells
- * separated by 2dp gaps.
+ * separated by 2dp gaps. Reads its active fill from [LocalTacticalPalette].
  */
 @Composable
 fun ShieldIntegrityBar(
     activeSegments: Int,
     totalSegments: Int = 10,
     mood: HudMood,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeColor: Color = LocalTacticalPalette.current.accent
 ) {
     if (totalSegments <= 0) return
     val clampedActive = clampShieldSegments(activeSegments, totalSegments)
-    val activeColor = TacticalTokens.accentFor(mood)
 
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -129,7 +133,8 @@ fun AnthemInlayStrip(
     mood: HudMood,
     modifier: Modifier = Modifier
 ) {
-    val accent = TacticalTokens.accentFor(mood)
+    val palette = LocalTacticalPalette.current
+    val accent = palette.accentFor(mood)
     val shape = RoundedCornerShape(TacticalTokens.CardRadius)
 
     Row(
@@ -161,3 +166,4 @@ fun AnthemInlayStrip(
         )
     }
 }
+

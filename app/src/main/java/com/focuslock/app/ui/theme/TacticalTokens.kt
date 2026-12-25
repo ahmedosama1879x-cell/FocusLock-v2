@@ -1,6 +1,8 @@
 package com.focuslock.app.ui.theme
 
+import android.content.Context
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
@@ -14,6 +16,85 @@ enum class HudMood {
     RESET,
     LOCKED
 }
+
+/**
+ * Persisted 3-theme palette selector for the Tactical Pixel HUD.
+ * Stored in Direct-Boot storage so theme choice survives restarts cleanly.
+ */
+enum class TacticalThemeId(
+    val displayName: String,
+    val accent: Color,
+    val secondary: Color,
+    val tagline: String,
+    val subtitle: String
+) {
+    FAINT(
+        displayName = "FAINT",
+        accent = Color(0xFF00F0FF),
+        secondary = Color(0xFF00E5A0),
+        tagline = "LP // FAINT",
+        subtitle = "DON'T TURN AWAY // STAY IN THE ROOM"
+    ),
+    CROWN(
+        displayName = "CROWN",
+        accent = Color(0xFFFF2A5F),
+        secondary = Color(0xFFFF6B8A),
+        tagline = "LP // HEAVY IS THE CROWN",
+        subtitle = "HOLD THE LINE // EARN THE WEIGHT"
+    ),
+    NUMB(
+        displayName = "NUMB",
+        accent = Color(0xFFFFB020),
+        secondary = Color(0xFFFFD166),
+        tagline = "LP // NUMB",
+        subtitle = "BREAK THE STATIC // OWN YOUR GROUND"
+    );
+
+    companion object {
+        private const val DE_PREFS_NAME = "focuslock_watchdog_de"
+        private const val DE_KEY_THEME_ID = "tactical_theme_id"
+
+        val DEFAULT: TacticalThemeId = FAINT
+
+        fun fromStorageKey(raw: String?): TacticalThemeId =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: DEFAULT
+
+        fun loadDirectBoot(context: Context): TacticalThemeId = runCatching {
+            val prefs = context.applicationContext
+                .createDeviceProtectedStorageContext()
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            fromStorageKey(prefs.getString(DE_KEY_THEME_ID, DEFAULT.name))
+        }.getOrDefault(DEFAULT)
+
+        fun saveDirectBoot(context: Context, themeId: TacticalThemeId): Boolean = runCatching {
+            val prefs = context.applicationContext
+                .createDeviceProtectedStorageContext()
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString(DE_KEY_THEME_ID, themeId.name).commit()
+        }.getOrDefault(false)
+    }
+}
+
+/**
+ * Active live theme palette exposed through [LocalTacticalPalette].
+ */
+@Immutable
+data class TacticalPalette(
+    val themeId: TacticalThemeId = TacticalThemeId.DEFAULT,
+    val accent: Color = themeId.accent,
+    val secondary: Color = themeId.secondary,
+    val tagline: String = themeId.tagline,
+    val subtitle: String = themeId.subtitle
+) {
+    fun accentFor(mood: HudMood): Color = when (mood) {
+        HudMood.FOCUS -> accent
+        HudMood.READY -> TacticalTokens.AccentReady
+        HudMood.RESET -> TacticalTokens.AccentReset
+        HudMood.LOCKED -> TacticalTokens.AccentLocked
+    }
+}
+
+val LocalTacticalPalette = compositionLocalOf { TacticalPalette() }
 
 /**
  * 3-tier OLED-first semantic design tokens for the FocusLock Tactical Pixel HUD.
@@ -57,3 +138,4 @@ object TacticalTokens {
         HudMood.LOCKED -> AccentLocked
     }
 }
+

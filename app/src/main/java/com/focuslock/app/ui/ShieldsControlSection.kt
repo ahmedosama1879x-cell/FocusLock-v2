@@ -118,7 +118,7 @@ private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean, onPri
     val remainingMs = lockUntil?.let { (it - nowMsState.longValue).coerceAtLeast(0L) } ?: 0L
     val isLockedBounded = effectiveDo && remainingMs > 0L && (policyState.value.desiredMode == PrivateDnsMode.STRICT_HOST || observedState.value.mode == PrivateDnsMode.STRICT_HOST)
     val mood = when { !effectiveDo -> HudMood.RESET; isLockedBounded -> HudMood.LOCKED; observedState.value.mode == PrivateDnsMode.STRICT_HOST -> HudMood.FOCUS; else -> HudMood.READY }
-    val accent = TacticalTokens.accentFor(mood)
+    val accent = com.focuslock.app.ui.theme.LocalTacticalPalette.current.accentFor(mood)
     val badge = when { !effectiveDo -> "NOT DEVICE OWNER"; isLockedBounded -> "LOCKED · BOUNDED"; observedState.value.mode == PrivateDnsMode.STRICT_HOST -> "STRICT"; else -> "OPPORTUNISTIC" }
 
     TacticalCard(mood = mood, containerColor = TacticalTokens.BgSurface, borderColor = if (isLockedBounded) accent.copy(alpha = 0.55f) else TacticalTokens.BorderHairline, contentPadding = PaddingValues(TacticalTokens.CardPadding)) {
@@ -156,7 +156,7 @@ private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean, onPri
                         if (r.success) (p.desiredHost ?: host).takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
                     }
                 }
-                ShieldActionButton("RECONCILE", TacticalTokens.AccentShield, !busyState.value && effectiveDo, Modifier.weight(1f)) {
+                ShieldActionButton("RECONCILE", com.focuslock.app.ui.theme.LocalTacticalPalette.current.accent, !busyState.value && effectiveDo, Modifier.weight(1f)) {
                     busyState.value = true; feedbackState.value = null
                     scope.launch {
                         val (r, p, o) = withContext(Dispatchers.IO) { Triple(PrivateDnsManager.reconcile(appContext), PrivateDnsManager.getDesiredPolicy(appContext), PrivateDnsManager.readObservedState(appContext)) }
@@ -184,7 +184,7 @@ private fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boolea
 
     val isLocked = isDeviceOwner && lockedState.value
     val mood = when { !isDeviceOwner -> HudMood.RESET; isLocked -> HudMood.LOCKED; else -> HudMood.FOCUS }
-    val accent = TacticalTokens.accentFor(mood)
+    val accent = com.focuslock.app.ui.theme.LocalTacticalPalette.current.accentFor(mood)
 
     TacticalCard(mood = mood, containerColor = TacticalTokens.BgSurface, borderColor = if (isLocked) accent.copy(alpha = 0.55f) else TacticalTokens.BorderHairline, contentPadding = PaddingValues(TacticalTokens.CardPadding)) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {

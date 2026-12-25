@@ -124,7 +124,7 @@ private fun AkrasiaHorizonCard(appContext: Context, nowWallMs: Long, nowElapsedM
     val overrideAvailable = AkrasiaRuleMath.canUseEmergencyOverride(overrideState.value, bootCount, nowElapsedMs, nowWallMs)
     val hasPending = pending.isNotEmpty()
     val mood = if (hasPending) HudMood.RESET else HudMood.FOCUS
-    val accent = TacticalTokens.accentFor(mood)
+    val accent = com.focuslock.app.ui.theme.LocalTacticalPalette.current.accentFor(mood)
     val overrideBadgeColor = if (overrideAvailable) TacticalTokens.AccentReady else TacticalTokens.AccentReset
     val overrideBadgeText = if (overrideAvailable) "OVERRIDE 1/7D READY" else "OVERRIDE ${formatCompactDaysCountdown(overrideRemMs)}"
 

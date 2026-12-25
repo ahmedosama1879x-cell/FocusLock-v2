@@ -147,7 +147,7 @@ fun QuickBlockSection(
     }
     val isActive = activePackages.isNotEmpty() && remainingMs > 0L
     val mood = if (isActive) HudMood.LOCKED else HudMood.FOCUS
-    val accent = TacticalTokens.accentFor(mood)
+    val accent = com.focuslock.app.ui.theme.LocalTacticalPalette.current.accentFor(mood)
 
     val triggerActivate: () -> Unit = {
         when {
