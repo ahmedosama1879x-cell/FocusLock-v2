@@ -1,0 +1,451 @@
+package com.focuslock.app.domain
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DarkRoomGuardMathTest {
+
+    private val chromePkg = "com.android.chrome"
+    private val notebookPkg = "com.google.android.apps.labs.language.tailwind"
+    private val mapsPkg = "com.google.android.apps.maps"
+    private val phonePkg = "com.samsung.android.dialer"
+
+    private val defaultConfig = DarkRoomConfig()
+
+    private fun sample(
+        tMs: Long,
+        lux: Float = 5f,
+        ax: Float = 9.5f,
+        ay: Float = 0.5f,
+        az: Float = 2.0f,
+        stdDev: Float = 0.3f,
+        screenInteractive: Boolean = true,
+        foregroundPackage: String? = chromePkg,
+        isGuardEnabled: Boolean = true,
+        isInAllowedStudyWindow: Boolean = false
+    ) = SensorSample(
+        elapsedRealtimeMs = tMs,
+        lux = lux,
+        ax = ax,
+        ay = ay,
+        az = az,
+        accelStdDevMs2 = stdDev,
+        screenInteractive = screenInteractive,
+        foregroundPackage = foregroundPackage,
+        isGuardEnabled = isGuardEnabled,
+        isInAllowedStudyWindow = isInAllowedStudyWindow
+    )
+
+    @Test
+    fun flatFaceUpOnDeskAt2LuxIsRejectedAsFlatOrMoving() {
+        var state = DarkRoomInternalState()
+        val d1 = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 1_000L, lux = 2f, ax = 0f, ay = 0f, az = 9.81f, stdDev = 0.1f),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.FLAT_OR_MOVING, d1.state)
+        assertEquals(0f, d1.tiltDegFromFlatFaceUp, 0.05f)
+        assertEquals(0L, d1.countdownRemainingMs)
+        assertFalse(d1.shouldTriggerQuickBlock)
+        assertNull(d1.updatedSession)
+
+        state = d1.nextInternalState
+        val d2 = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 15_000L, lux = 2f, ax = 0f, ay = 0f, az = 9.81f, stdDev = 0.1f),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.FLAT_OR_MOVING, d2.state)
+        assertFalse(d2.shouldTriggerQuickBlock)
+        assertNull(d2.updatedSession)
+    }
+
+    @Test
+    fun sideLyingInBedInChromeFor8SecondsTriggers30MinDarkRoomSession() {
+        var state = DarkRoomInternalState()
+        val start = 10_000L
+
+        val d0 = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = start, lux = 5f, ax = 9.5f, ay = 0.5f, az = 2.0f, foregroundPackage = chromePkg),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, d0.state)
+        assertEquals(8_000L, d0.countdownRemainingMs)
+        assertTrue(d0.tiltDegFromFlatFaceUp > 70f)
+        assertFalse(d0.shouldTriggerQuickBlock)
+        assertNull(d0.updatedSession)
+
+        state = d0.nextInternalState
+        val dMid = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = start + 5_000L, lux = 5f, ax = 9.5f, ay = 0.5f, az = 2.0f, foregroundPackage = chromePkg),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dMid.state)
+        assertEquals(3_000L, dMid.countdownRemainingMs)
+        assertFalse(dMid.shouldTriggerQuickBlock)
+
+        state = dMid.nextInternalState
+        val triggerTime = start + 8_000L
+        val dTrigger = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = triggerTime, lux = 5f, ax = 9.5f, ay = 0.5f, az = 2.0f, foregroundPackage = chromePkg),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.TRIGGER_LOCK, dTrigger.state)
+        assertEquals(0L, dTrigger.countdownRemainingMs)
+        assertTrue(dTrigger.shouldTriggerQuickBlock)
+
+        val session = dTrigger.updatedSession
+        assertNotNull(session)
+        assertEquals(QuickBlockProfile.DEFAULT_LOOPHOLE_PROFILE.id, session!!.profileId)
+        assertEquals(setOf(chromePkg, notebookPkg), session.packages)
+        assertEquals(triggerTime, session.startedAtElapsedMs)
+        assertEquals(triggerTime + 30L * 60L * 1_000L, session.endsAtElapsedMs)
+        assertEquals(QuickBlockSource.DARK_ROOM_GUARD, session.source)
+    }
+
+    @Test
+    fun proppedUpInBedInNotebookLmFor8SecondsTriggers30MinSession() {
+        var state = DarkRoomInternalState()
+        val start = 20_000L
+
+        val d0 = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = start, lux = 12f, ax = 0f, ay = 6.9f, az = 6.9f, foregroundPackage = notebookPkg),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, d0.state)
+        assertEquals(45f, d0.tiltDegFromFlatFaceUp, 0.5f)
+        assertFalse(d0.shouldTriggerQuickBlock)
+
+        state = d0.nextInternalState
+        val triggerTime = start + 8_000L
+        val dTrigger = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = triggerTime, lux = 12f, ax = 0f, ay = 6.9f, az = 6.9f, foregroundPackage = notebookPkg),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.TRIGGER_LOCK, dTrigger.state)
+        assertTrue(dTrigger.shouldTriggerQuickBlock)
+        val session = dTrigger.updatedSession!!
+        assertEquals(QuickBlockSource.DARK_ROOM_GUARD, session.source)
+        assertEquals(setOf(chromePkg, notebookPkg), session.packages)
+        assertEquals(triggerTime + 30L * 60L * 1_000L, session.endsAtElapsedMs)
+    }
+
+    @Test
+    fun briefDipBelow14LuxFollowedBy25LuxResetsDebounceCleanly() {
+        var state = DarkRoomInternalState()
+
+        val d0 = DarkRoomGuardEvaluator.step(state, sample(tMs = 1_000L, lux = 8f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, d0.state)
+        assertEquals(8_000L, d0.countdownRemainingMs)
+
+        state = d0.nextInternalState
+        val d4s = DarkRoomGuardEvaluator.step(state, sample(tMs = 5_000L, lux = 8f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, d4s.state)
+        assertEquals(4_000L, d4s.countdownRemainingMs)
+
+        // Bright sample >= 22 lx must clear dark latch and reset debounce.
+        state = d4s.nextInternalState
+        val dBright = DarkRoomGuardEvaluator.step(state, sample(tMs = 6_000L, lux = 25f), null, defaultConfig)
+        assertEquals(DarkRoomState.BRIGHT, dBright.state)
+        assertEquals(0L, dBright.countdownRemainingMs)
+        assertFalse(dBright.shouldTriggerQuickBlock)
+
+        // Returning to dark must start a fresh 8s countdown (not resume from 4s).
+        state = dBright.nextInternalState
+        val dDarkAgain = DarkRoomGuardEvaluator.step(state, sample(tMs = 7_000L, lux = 8f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dDarkAgain.state)
+        assertEquals(8_000L, dDarkAgain.countdownRemainingMs)
+        assertFalse(dDarkAgain.shouldTriggerQuickBlock)
+    }
+
+    @Test
+    fun hysteresisBand16LuxStaysDarkUntilAtLeast22Lux() {
+        var state = DarkRoomInternalState()
+
+        // First enter darkness below 14 lx.
+        val dDark = DarkRoomGuardEvaluator.step(state, sample(tMs = 1_000L, lux = 10f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dDark.state)
+        assertTrue(dDark.nextInternalState.isDarkLatched)
+
+        // 16 lx is inside [14, 22) hysteresis band: must remain dark and keep counting down.
+        state = dDark.nextInternalState
+        val dBand1 = DarkRoomGuardEvaluator.step(state, sample(tMs = 5_000L, lux = 16f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dBand1.state)
+        assertEquals(4_000L, dBand1.countdownRemainingMs)
+        assertTrue(dBand1.nextInternalState.isDarkLatched)
+
+        // 21.9 lx is still below 22 lx: stays dark.
+        state = dBand1.nextInternalState
+        val dBand2 = DarkRoomGuardEvaluator.step(state, sample(tMs = 7_000L, lux = 21.9f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dBand2.state)
+        assertEquals(2_000L, dBand2.countdownRemainingMs)
+
+        // 22.0 lx reaches exitLuxThreshold: clears darkness immediately.
+        state = dBand2.nextInternalState
+        val dClear = DarkRoomGuardEvaluator.step(state, sample(tMs = 8_000L, lux = 22.0f), null, defaultConfig)
+        assertEquals(DarkRoomState.BRIGHT, dClear.state)
+        assertFalse(dClear.nextInternalState.isDarkLatched)
+        assertEquals(0L, dClear.countdownRemainingMs)
+
+        // Once bright, 16 lx must NOT re-enter darkness (since 16 >= enterLuxThreshold 14).
+        state = dClear.nextInternalState
+        val dStillBright = DarkRoomGuardEvaluator.step(state, sample(tMs = 9_000L, lux = 16f), null, defaultConfig)
+        assertEquals(DarkRoomState.BRIGHT, dStillBright.state)
+        assertFalse(dStillBright.nextInternalState.isDarkLatched)
+    }
+
+    @Test
+    fun walkingHighMotionVarianceAt5LuxIsRejected() {
+        var state = DarkRoomInternalState()
+        val d0 = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 1_000L, lux = 5f, stdDev = 4.0f),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.FLAT_OR_MOVING, d0.state)
+        assertFalse(d0.shouldTriggerQuickBlock)
+        assertNull(d0.updatedSession)
+
+        state = d0.nextInternalState
+        val dLater = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 20_000L, lux = 5f, stdDev = 4.0f),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.FLAT_OR_MOVING, dLater.state)
+        assertFalse(dLater.shouldTriggerQuickBlock)
+    }
+
+    @Test
+    fun screenInteractiveFalseImmediatelyReturnsScreenOffAndClearsCountdown() {
+        var state = DarkRoomInternalState()
+
+        val dArmed = DarkRoomGuardEvaluator.step(state, sample(tMs = 1_000L, lux = 5f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dArmed.state)
+
+        state = dArmed.nextInternalState
+        val dMid = DarkRoomGuardEvaluator.step(state, sample(tMs = 6_000L, lux = 5f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dMid.state)
+        assertEquals(3_000L, dMid.countdownRemainingMs)
+
+        // Screen turns off -> immediate SCREEN_OFF and countdown cleared.
+        state = dMid.nextInternalState
+        val dOff = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 7_000L, lux = 5f, screenInteractive = false),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.SCREEN_OFF, dOff.state)
+        assertEquals(0L, dOff.countdownRemainingMs)
+        assertFalse(dOff.shouldTriggerQuickBlock)
+        assertNull(dOff.nextInternalState.darkConditionStartedMs)
+
+        // Screen turns back on in dark -> countdown restarts from full 8s.
+        state = dOff.nextInternalState
+        val dResume = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 9_000L, lux = 5f, screenInteractive = true),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dResume.state)
+        assertEquals(8_000L, dResume.countdownRemainingMs)
+        assertFalse(dResume.shouldTriggerQuickBlock)
+    }
+
+    @Test
+    fun extendOnlyLockNeverShortensExistingLongerQuickBlockSession() {
+        val minute = 60L * 1_000L
+        val existingLongSession = QuickBlockEngine.startOrExtend(
+            existing = null,
+            profileId = QuickBlockProfile.DEFAULT_LOOPHOLE_PROFILE.id,
+            packages = setOf(chromePkg, notebookPkg, "com.android.vending"),
+            nowElapsedMs = 1_000L,
+            requestedDurationMs = 120L * minute, // 2 hours
+            source = QuickBlockSource.MANUAL
+        )
+
+        var state = DarkRoomInternalState()
+        val d0 = DarkRoomGuardEvaluator.step(state, sample(tMs = 10_000L, lux = 4f), existingLongSession, defaultConfig)
+        state = d0.nextInternalState
+        val dTrigger = DarkRoomGuardEvaluator.step(state, sample(tMs = 18_000L, lux = 4f), existingLongSession, defaultConfig)
+
+        assertEquals(DarkRoomState.TRIGGER_LOCK, dTrigger.state)
+        assertTrue(dTrigger.shouldTriggerQuickBlock)
+        val updated = dTrigger.updatedSession!!
+        // Existing 2-hour session ends much later than 18_000 + 30 min; must not be shortened.
+        assertEquals(existingLongSession.endsAtElapsedMs, updated.endsAtElapsedMs)
+        assertTrue(updated.packages.containsAll(setOf(chromePkg, notebookPkg, "com.android.vending")))
+        assertEquals(QuickBlockSource.DARK_ROOM_GUARD, updated.source)
+    }
+
+    @Test
+    fun nonTargetForegroundAppDoesNotTrigger() {
+        var state = DarkRoomInternalState()
+
+        val dPhone1 = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 1_000L, lux = 3f, foregroundPackage = phonePkg),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertFalse(dPhone1.shouldTriggerQuickBlock)
+        assertNull(dPhone1.updatedSession)
+
+        state = dPhone1.nextInternalState
+        val dMaps2 = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 20_000L, lux = 3f, foregroundPackage = mapsPkg),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertFalse(dMaps2.shouldTriggerQuickBlock)
+        assertNull(dMaps2.updatedSession)
+        assertFalse(dMaps2.state == DarkRoomState.TRIGGER_LOCK)
+
+        // Switching to Chrome after Maps must start a fresh 8s countdown rather than instant-triggering.
+        state = dMaps2.nextInternalState
+        val dChromeStart = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 21_000L, lux = 3f, foregroundPackage = chromePkg),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dChromeStart.state)
+        assertEquals(8_000L, dChromeStart.countdownRemainingMs)
+        assertFalse(dChromeStart.shouldTriggerQuickBlock)
+    }
+
+    @Test
+    fun zeroVectorAndNonFiniteAccelerometerDoNotProduceNaN() {
+        val zeroTilt = computeTiltDegFromFlatFaceUp(0f, 0f, 0f)
+        assertFalse(zeroTilt.isNaN())
+        assertEquals(0f, zeroTilt, 0.001f)
+
+        val tinyTilt = computeTiltDegFromFlatFaceUp(1e-6f, -1e-6f, 1e-6f)
+        assertFalse(tinyTilt.isNaN())
+        assertEquals(0f, tinyTilt, 0.001f)
+
+        val nanTilt = computeTiltDegFromFlatFaceUp(Float.NaN, 0f, 9.81f)
+        assertFalse(nanTilt.isNaN())
+        assertEquals(0f, nanTilt, 0.001f)
+
+        assertEquals(90f, computeTiltDegFromFlatFaceUp(9.81f, 0f, 0f), 0.05f)
+        assertEquals(180f, computeTiltDegFromFlatFaceUp(0f, 0f, -9.81f), 0.05f)
+
+        val decision = DarkRoomGuardEvaluator.step(
+            prevState = DarkRoomInternalState(),
+            sample = sample(tMs = 1_000L, lux = 2f, ax = 0f, ay = 0f, az = 0f),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertFalse(decision.tiltDegFromFlatFaceUp.isNaN())
+        assertEquals(DarkRoomState.FLAT_OR_MOVING, decision.state)
+        assertFalse(decision.shouldTriggerQuickBlock)
+    }
+
+    @Test
+    fun regressiveTimestampIsIgnoredAndCooldownSuppressesImmediateRetrigger() {
+        var state = DarkRoomInternalState()
+        val d0 = DarkRoomGuardEvaluator.step(state, sample(tMs = 10_000L, lux = 4f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, d0.state)
+        assertEquals(8_000L, d0.countdownRemainingMs)
+
+        // Regressive timestamp (< 10_000L) must be ignored without mutating state.
+        state = d0.nextInternalState
+        val dRegressive = DarkRoomGuardEvaluator.step(state, sample(tMs = 5_000L, lux = 100f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dRegressive.state)
+        assertEquals(8_000L, dRegressive.countdownRemainingMs)
+        assertEquals(state, dRegressive.nextInternalState)
+        assertFalse(dRegressive.shouldTriggerQuickBlock)
+
+        // Trigger at 18_000L -> enters cooldown until 18_000 + 300_000 = 318_000L.
+        val dTrigger = DarkRoomGuardEvaluator.step(state, sample(tMs = 18_000L, lux = 4f), null, defaultConfig)
+        assertEquals(DarkRoomState.TRIGGER_LOCK, dTrigger.state)
+        assertTrue(dTrigger.shouldTriggerQuickBlock)
+
+        state = dTrigger.nextInternalState
+        val dCooldown = DarkRoomGuardEvaluator.step(state, sample(tMs = 60_000L, lux = 4f), dTrigger.updatedSession, defaultConfig)
+        assertEquals(DarkRoomState.COOLDOWN, dCooldown.state)
+        assertFalse(dCooldown.shouldTriggerQuickBlock)
+
+        // After cooldown elapses, guard can arm countdown again.
+        state = dCooldown.nextInternalState
+        val dPostCooldown = DarkRoomGuardEvaluator.step(state, sample(tMs = 318_000L, lux = 4f), dTrigger.updatedSession, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dPostCooldown.state)
+        assertEquals(8_000L, dPostCooldown.countdownRemainingMs)
+    }
+
+    @Test
+    fun disabledOrAllowedStudyWindowReturnsDisabledAndClearsCountdown() {
+        var state = DarkRoomInternalState()
+        val dArmed = DarkRoomGuardEvaluator.step(state, sample(tMs = 1_000L, lux = 4f), null, defaultConfig)
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, dArmed.state)
+
+        state = dArmed.nextInternalState
+        val dStudy = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 5_000L, lux = 4f, isInAllowedStudyWindow = true),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.DISABLED, dStudy.state)
+        assertEquals(0L, dStudy.countdownRemainingMs)
+        assertFalse(dStudy.shouldTriggerQuickBlock)
+
+        state = dStudy.nextInternalState
+        val dDisabled = DarkRoomGuardEvaluator.step(
+            prevState = state,
+            sample = sample(tMs = 6_000L, lux = 4f, isGuardEnabled = false),
+            existingSession = null,
+            config = defaultConfig
+        )
+        assertEquals(DarkRoomState.DISABLED, dDisabled.state)
+        assertFalse(dDisabled.shouldTriggerQuickBlock)
+    }
+
+    @Test
+    fun unitNormExactEnterLuxAndExactMinTiltBoundaries() {
+        // Unit vector (norm == 1.0f) must compute 90 degrees, not collapse to 0f
+        assertEquals(90f, computeTiltDegFromFlatFaceUp(1f, 0f, 0f), 0.01f)
+
+        // Exact enterLuxThreshold (14f) when not latched dark remains BRIGHT (strict <)
+        val config = DarkRoomConfig(enterLuxThreshold = 14f, minHandheldTiltDeg = 90f)
+        val atEnterLux = DarkRoomGuardEvaluator.step(
+            prevState = DarkRoomInternalState(),
+            sample = sample(tMs = 1_000L, lux = 14f, ax = 9.81f, ay = 0f, az = 0f),
+            existingSession = null,
+            config = config
+        )
+        assertEquals(DarkRoomState.BRIGHT, atEnterLux.state)
+
+        // Exact minHandheldTiltDeg (90.0f) qualifies as handheld (>=) -> ARMED_COUNTDOWN
+        val atExactTilt = DarkRoomGuardEvaluator.step(
+            prevState = DarkRoomInternalState(),
+            sample = sample(tMs = 2_000L, lux = 5f, ax = 9.81f, ay = 0f, az = 0f),
+            existingSession = null,
+            config = config
+        )
+        assertEquals(DarkRoomState.ARMED_COUNTDOWN, atExactTilt.state)
+    }
+}

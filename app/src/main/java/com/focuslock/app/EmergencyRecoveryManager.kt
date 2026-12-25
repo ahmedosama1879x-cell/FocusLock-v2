@@ -3,16 +3,13 @@ package com.focuslock.app
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.focuslock.app.domain.RecoveryMath
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.security.MessageDigest
-import java.security.NoSuchAlgorithmException
 import java.security.SecureRandom
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.PBEKeySpec
 
 @Immutable
 enum class EmergencyScope(val logName: String) {
@@ -50,8 +47,6 @@ object EmergencyRecoveryManager {
     private const val KEY_LENGTH_CHARS = 16
     private const val GROUP_SIZE = 4
     private const val SALT_BYTES = 16
-    private const val PBKDF2_ITERATIONS = 100_000
-    private const val KEY_LENGTH_BITS = 256
 
     const val ALGO_PBKDF2_SHA256 = "PBKDF2WithHmacSHA256_100k"
     const val ALGO_ITERATED_SHA256 = "IteratedSHA256_100k"
@@ -81,6 +76,7 @@ object EmergencyRecoveryManager {
         CooldownManager.LOCK_KEY_RECENTS,
         CooldownManager.LOCK_KEY_LAUNCHER,
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
         CooldownManager.LOCK_KEY_CHROME_POLICY,
         CooldownManager.LOCK_KEY_BROWSER,
         CooldownManager.LOCK_KEY_DNS
@@ -95,6 +91,7 @@ object EmergencyRecoveryManager {
         CooldownManager.LOCK_KEY_INSTALL,
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
         CooldownManager.LOCK_KEY_RECENTS,
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
         CooldownManager.LOCK_KEY_DNS
     )
@@ -583,7 +580,7 @@ object EmergencyRecoveryManager {
                         salt = saltBytes,
                         requestedAlgo = state.algo.ifEmpty { ALGO_PBKDF2_SHA256 }
                     )
-                    val equal = MessageDigest.isEqual(expectedHashBytes, derivedBytes)
+                    val equal = RecoveryMath.constantTimeEquals(expectedHashBytes, derivedBytes)
                     derivedBytes.fill(0)
                     equal
                 }
@@ -606,7 +603,7 @@ object EmergencyRecoveryManager {
         }
 
         val newFailed = state.failedAttempts + 1
-        val triggerLockout = newFailed >= MAX_FAILED_ATTEMPTS && (newFailed % MAX_FAILED_ATTEMPTS == 0)
+        val triggerLockout = RecoveryMath.shouldTriggerLockout(newFailed)
         val bootCount = if (triggerLockout) {
             WatchdogPreferences.getCurrentBootCount(appContext)
         } else {
@@ -715,6 +712,9 @@ object EmergencyRecoveryManager {
                 CooldownManager.LOCK_KEY_WEBVIEW_SHIELD ->
                     !WebViewPolicySyncManager.setWebViewShieldLock(appContext, false).isArmed
 
+                CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD ->
+                    !SystemPolicyManager.setChromeAccountGuardLock(appContext, false).status.isChromeAccountGuardLockArmed
+
                 CooldownManager.LOCK_KEY_CHROME_POLICY ->
                     !BrowserDnsPolicyManager.setChromePolicyLock(appContext, false).isArmed
 
@@ -745,16 +745,15 @@ object EmergencyRecoveryManager {
         appContext: Context,
         state: WatchdogPreferences.StoredRecoveryState
     ): Long {
-        if (state.lockoutTargetElapsedMs <= 0L && state.lockoutTargetWallMs <= 0L) return 0L
-        val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
-        val sameBoot = state.lockoutBootCount != WatchdogPreferences.BOOT_COUNT_UNSET &&
-            currentBootCount == state.lockoutBootCount
-        return if (sameBoot) {
-            (state.lockoutTargetElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-        } else {
-            val rawWallRemaining = state.lockoutTargetWallMs - System.currentTimeMillis()
-            rawWallRemaining.coerceIn(0L, LOCKOUT_DURATION_MS)
-        }
+        return RecoveryMath.lockoutRemainingMs(
+            lockoutBootCount = state.lockoutBootCount,
+            currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext),
+            bootCountUnset = WatchdogPreferences.BOOT_COUNT_UNSET,
+            targetElapsedMs = state.lockoutTargetElapsedMs,
+            targetWallMs = state.lockoutTargetWallMs,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            nowWallMs = System.currentTimeMillis()
+        )
     }
 
     private fun deriveVerifier(
@@ -762,66 +761,14 @@ object EmergencyRecoveryManager {
         salt: ByteArray,
         requestedAlgo: String?
     ): Pair<String, ByteArray> {
-        if (requestedAlgo == ALGO_ITERATED_SHA256) {
-            return ALGO_ITERATED_SHA256 to deriveIteratedSha256(normalizedChars, salt)
-        }
-        return try {
-            val spec = PBEKeySpec(normalizedChars, salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
-            try {
-                val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                val encoded = factory.generateSecret(spec).encoded
-                ALGO_PBKDF2_SHA256 to encoded
-            } finally {
-                spec.clearPassword()
-            }
-        } catch (e: NoSuchAlgorithmException) {
-            if (requestedAlgo == ALGO_PBKDF2_SHA256) {
-                throw e
-            }
+        val result = RecoveryMath.deriveVerifier(normalizedChars, salt, requestedAlgo)
+        if (requestedAlgo != ALGO_ITERATED_SHA256 && result.first == ALGO_ITERATED_SHA256) {
             Log.w(TAG, "PBKDF2WithHmacSHA256 unavailable; falling back to iterated SHA-256")
-            ALGO_ITERATED_SHA256 to deriveIteratedSha256(normalizedChars, salt)
         }
+        return result
     }
 
-    private fun deriveIteratedSha256(normalizedChars: CharArray, salt: ByteArray): ByteArray {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val keyBytes = ByteArray(normalizedChars.size) { idx -> normalizedChars[idx].code.toByte() }
-        return try {
-            digest.update(salt)
-            digest.update(keyBytes)
-            var hash = digest.digest()
-            for (i in 1 until PBKDF2_ITERATIONS) {
-                digest.reset()
-                digest.update(salt)
-                digest.update(hash)
-                hash = digest.digest()
-            }
-            hash
-        } finally {
-            keyBytes.fill(0)
-        }
-    }
+    private fun bytesToHex(bytes: ByteArray): String = RecoveryMath.bytesToHex(bytes)
 
-    private fun bytesToHex(bytes: ByteArray): String {
-        val hexChars = "0123456789abcdef"
-        val out = CharArray(bytes.size * 2)
-        for (i in bytes.indices) {
-            val v = bytes[i].toInt() and 0xFF
-            out[i * 2] = hexChars[v ushr 4]
-            out[i * 2 + 1] = hexChars[v and 0x0F]
-        }
-        return String(out)
-    }
-
-    private fun hexToBytes(hex: String): ByteArray? {
-        if (hex.isEmpty() || hex.length % 2 != 0) return null
-        val out = ByteArray(hex.length / 2)
-        for (i in out.indices) {
-            val hi = Character.digit(hex[i * 2], 16)
-            val lo = Character.digit(hex[i * 2 + 1], 16)
-            if (hi < 0 || lo < 0) return null
-            out[i] = ((hi shl 4) or lo).toByte()
-        }
-        return out
-    }
+    private fun hexToBytes(hex: String): ByteArray? = RecoveryMath.hexToBytes(hex)
 }

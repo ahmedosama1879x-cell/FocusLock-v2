@@ -13,6 +13,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission
+        android:name="android.permission.SCHEDULE_EXACT_ALARM"
+        android:maxSdkVersion="32" />
 
     <queries>
         <intent>
@@ -58,7 +62,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- Restarts Watchdog on Direct Boot, Post-Unlock Boot, and APK Updates -->
+        <!-- Restarts Watchdog on Direct Boot, Post-Unlock Boot, APK Updates, and Time/Timezone Changes -->
         <receiver
             android:name=".BootReceiver"
             android:directBootAware="true"
@@ -67,8 +71,16 @@
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- Direct-Boot-Aware Schedule Transition Alarm Receiver -->
+        <receiver
+            android:name=".ScheduleAlarmReceiver"
+            android:directBootAware="true"
+            android:exported="false" />
 
         <!-- Direct-Boot-Aware Accessibility Watchdog Service -->
         <service

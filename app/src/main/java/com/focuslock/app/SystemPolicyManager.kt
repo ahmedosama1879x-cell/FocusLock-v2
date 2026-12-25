@@ -71,6 +71,9 @@ data class SystemPolicyStatus(
     val unknownSourcesOwnRestricted: Boolean = false,
     val appsControlRestricted: Boolean = false,
     val appsControlOwnRestricted: Boolean = false,
+    val modifyAccountsRestricted: Boolean = false,
+    val modifyAccountsOwnRestricted: Boolean = false,
+    val chromeAccountGuardPolicyActive: Boolean = false,
     val activeHomeDisplay: String = "Unset / Resolver",
     val activeHomePackage: String? = null,
     val focusLauncherInstalledAndReady: Boolean = false,
@@ -187,6 +190,9 @@ data class SystemPolicyStatus(
     val isChromePolicyLockArmed: Boolean
         get() = browserDns.isChromePolicyLockArmed
 
+    val isChromeAccountGuardLockArmed: Boolean
+        get() = modifyAccountsOwnRestricted || modifyAccountsRestricted
+
     val isDnsLockArmed: Boolean
         get() = browserDns.isDnsLockArmed
 }
@@ -228,8 +234,7 @@ object SystemPolicyManager {
         OemEscapeSpec("com.android.htmlviewer", "HTML Viewer"),
         OemEscapeSpec("com.sec.android.widgetapp.webmanual", "Samsung User Manual"),
         OemEscapeSpec("com.samsung.android.app.assistantmenu", "Assistant Menu", "Test on 30s"),
-        OemEscapeSpec("com.sec.android.app.samsungapps", "Galaxy Store", "Pauses Samsung updates"),
-        OemEscapeSpec("com.google.android.googlequicksearchbox", "Google App / Discover / Lens", "Breaks Gemini app & voice typing")
+        OemEscapeSpec("com.sec.android.app.samsungapps", "Galaxy Store", "Pauses Samsung updates")
     )
 
     private val CURATED_OEM_ESCAPE_PACKAGES: Set<String> =
@@ -241,6 +246,7 @@ object SystemPolicyManager {
         "com.android.settings",
         "com.google.android.gms",
         "com.android.vending",
+        "com.google.android.googlequicksearchbox",
         "com.focuslock.app",
         "com.google.android.webview",
         "com.android.webview",
@@ -342,6 +348,16 @@ object SystemPolicyManager {
 
         val appsControlOwnRestricted =
             ownRestrictions?.getBoolean(UserManager.DISALLOW_APPS_CONTROL, false) == true
+
+        val modifyAccountsRestricted = runCatching {
+            um?.hasUserRestriction(UserManager.DISALLOW_MODIFY_ACCOUNTS) == true
+        }.getOrDefault(false)
+
+        val modifyAccountsOwnRestricted =
+            ownRestrictions?.getBoolean(UserManager.DISALLOW_MODIFY_ACCOUNTS, false) == true
+
+        val chromeAccountGuardPolicyActive =
+            BrowserDnsPolicyManager.isChromeAccountGuardRestrictionsActive(appContext)
 
         val installRestricted = runCatching {
             um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_APPS) == true
@@ -521,6 +537,9 @@ object SystemPolicyManager {
             unknownSourcesOwnRestricted = unknownSourcesOwnRestricted,
             appsControlRestricted = appsControlRestricted,
             appsControlOwnRestricted = appsControlOwnRestricted,
+            modifyAccountsRestricted = modifyAccountsRestricted,
+            modifyAccountsOwnRestricted = modifyAccountsOwnRestricted,
+            chromeAccountGuardPolicyActive = chromeAccountGuardPolicyActive,
             activeHomeDisplay = activeHomeDisplay,
             activeHomePackage = activeHomePkg,
             focusLauncherInstalledAndReady = focusLauncherReady,
@@ -748,6 +767,7 @@ object SystemPolicyManager {
         if (status.isRecentsLockArmed) active.add(CooldownManager.LOCK_KEY_RECENTS)
         if (status.isBrowserLockArmed) active.add(CooldownManager.LOCK_KEY_BROWSER)
         if (status.isChromePolicyLockArmed) active.add(CooldownManager.LOCK_KEY_CHROME_POLICY)
+        if (status.isChromeAccountGuardLockArmed) active.add(CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD)
         if (status.isWebViewShieldLockArmed) active.add(CooldownManager.LOCK_KEY_WEBVIEW_SHIELD)
         if (status.isDnsLockArmed) active.add(CooldownManager.LOCK_KEY_DNS)
         return active
@@ -1995,6 +2015,63 @@ object SystemPolicyManager {
             TAG,
             "setAppsControlLock(enabled=$enabled): own=${verified.appsControlOwnRestricted}, " +
                 "effective=${verified.appsControlRestricted}, error=${errorSummary ?: "none"}"
+        )
+        return SystemPolicyResult(
+            success = ownMatches && effectiveMatches && errors.isEmpty(),
+            status = verified,
+            errorMessage = errorSummary
+        )
+    }
+
+    fun setChromeAccountGuardLock(context: Context, enabled: Boolean): SystemPolicyResult {
+        val appContext = context.applicationContext
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "DevicePolicyManager unavailable")
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+            return SystemPolicyResult(false, getSystemPolicyStatus(appContext), "FocusLock is not set as Device Owner")
+        }
+
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        val errors = ArrayList<String>()
+
+        try {
+            if (enabled) {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_MODIFY_ACCOUNTS)
+            } else {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_MODIFY_ACCOUNTS)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "setChromeAccountGuardLock($enabled) failed", e)
+            errors.add("DISALLOW_MODIFY_ACCOUNTS: ${e.localizedMessage ?: e.javaClass.simpleName}")
+        }
+
+        val preChromeVerified = getSystemPolicyStatus(appContext)
+        val ownMatches = preChromeVerified.modifyAccountsOwnRestricted == enabled
+        val effectiveMatches = preChromeVerified.modifyAccountsRestricted == enabled
+        if (ownMatches && effectiveMatches) {
+            WatchdogPreferences.setChromeAccountGuardLockEnabledDirectBoot(appContext, enabled)
+            BrowserDnsPolicyManager.reconcileChromeAccountGuardRestrictions(appContext, enabled)
+                .onFailure { err ->
+                    Log.w(
+                        TAG,
+                        "setChromeAccountGuardLock(enabled=$enabled): Chrome BrowserSignin policy warning",
+                        err
+                    )
+                }
+        } else {
+            errors.add(
+                "Verification mismatch: expected DISALLOW_MODIFY_ACCOUNTS=$enabled, " +
+                    "own=${preChromeVerified.modifyAccountsOwnRestricted}, effective=${preChromeVerified.modifyAccountsRestricted}"
+            )
+        }
+
+        val verified = getSystemPolicyStatus(appContext)
+        val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        Log.i(
+            TAG,
+            "setChromeAccountGuardLock(enabled=$enabled): own=${verified.modifyAccountsOwnRestricted}, " +
+                "effective=${verified.modifyAccountsRestricted}, chromePolicy=${verified.chromeAccountGuardPolicyActive}, " +
+                "error=${errorSummary ?: "none"}"
         )
         return SystemPolicyResult(
             success = ownMatches && effectiveMatches && errors.isEmpty(),

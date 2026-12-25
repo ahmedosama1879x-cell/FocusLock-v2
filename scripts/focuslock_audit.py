@@ -223,10 +223,68 @@ def get_changed_files(base_ref: str) -> list[str]:
     return sorted(changed)
 
 
+def detect_test_tamper(diff_text: str) -> list[str]:
+    """Inspect a unified=0 git diff under app/src/test/ for weakened or disabled tests."""
+    violations: list[str] = []
+    current_file = "app/src/test/"
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("diff --git "):
+            parts = raw_line.split()
+            if len(parts) >= 4 and parts[3].startswith("b/"):
+                current_file = parts[3][2:]
+            continue
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target.startswith("b/"):
+                current_file = target[2:]
+            continue
+        if raw_line.startswith("--- ") or raw_line.startswith("@@ "):
+            continue
+        if raw_line.startswith("-"):
+            content = raw_line[1:]
+            if re.search(r"@Test\b", content):
+                violations.append(
+                    f"TEST_TAMPER ({current_file}): removed @Test annotation — "
+                    "revert test edit or pass --allow-test-edit if explicitly instructed"
+                )
+            if re.search(r"\bassert\w*\s*\(", content):
+                violations.append(
+                    f"TEST_TAMPER ({current_file}): removed assert*() call — "
+                    "revert test edit or pass --allow-test-edit if explicitly instructed"
+                )
+        elif raw_line.startswith("+"):
+            content = raw_line[1:]
+            if re.search(r"@Ignore\b", content):
+                violations.append(
+                    f"TEST_TAMPER ({current_file}): added @Ignore annotation — "
+                    "revert test edit or pass --allow-test-edit if explicitly instructed"
+                )
+    return violations
+
+
+def check_test_tamper(base_ref: str) -> list[str]:
+    """Run git diff --unified=0 <base>..HEAD (and working tree) on app/src/test/."""
+    seen: set[str] = set()
+    violations: list[str] = []
+    for cmd in (
+        ["git", "diff", "--unified=0", f"{base_ref}..HEAD", "--", "app/src/test/"],
+        ["git", "diff", "--unified=0", base_ref, "--", "app/src/test/"],
+    ):
+        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        if res.returncode != 0 or not res.stdout:
+            continue
+        for item in detect_test_tamper(res.stdout):
+            if item not in seen:
+                seen.add(item)
+                violations.append(item)
+    return violations
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="origin/main")
     parser.add_argument("--allow-suspension-manager", action="store_true")
+    parser.add_argument("--allow-test-edit", action="store_true")
     parser.add_argument("--skip-javap", action="store_true")
     args = parser.parse_args()
 
@@ -283,6 +341,10 @@ def main() -> int:
             errors.append(
                 "SUSPENSION_MANAGER_MODIFIED: AppSuspensionManager.kt changed (pass --allow-suspension-manager only in Patch 2)"
             )
+
+    # 5b. Deterministic unit-test tamper guard
+    if not args.allow_test_edit:
+        errors.extend(check_test_tamper(args.base))
 
     # 6. Android API 35 javap check (runs automatically inside Antigravity container)
     javap_status = "SKIPPED"

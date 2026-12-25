@@ -19,6 +19,10 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import com.focuslock.app.domain.ResetTimerPreset
+import com.focuslock.app.domain.ResetTimerState
+import com.focuslock.app.domain.ScheduleCodec
+import com.focuslock.app.domain.ScheduleRule
 import org.json.JSONObject
 import java.io.IOException
 
@@ -53,6 +57,7 @@ object WatchdogPreferences {
     private const val DE_KEY_USER_SUSPENDED_PACKAGES = "user_suspended_packages"
     private const val DE_KEY_CHROME_POLICY_LOCK_ENABLED = "chrome_policy_lock_enabled"
     private const val DE_KEY_CHROME_POLICY_CONFIG_JSON = "chrome_policy_config_json"
+    private const val DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED = "chrome_account_guard_lock_enabled"
     private const val DE_KEY_DNS_LOCK_ENABLED = "dns_lock_enabled"
     private const val DE_KEY_DNS_PROVIDER_HOSTNAME = "dns_provider_hostname"
     private const val DE_KEY_DEFAULT_APP_LOCK_DURATION_MS = "default_app_lock_duration_ms"
@@ -77,6 +82,10 @@ object WatchdogPreferences {
     private const val DE_KEY_RECOVERY_LOCKOUT_BOOT_COUNT = "recovery_lockout_boot_count"
     private const val DE_KEY_RECOVERY_LOCKOUT_TARGET_ELAPSED_MS = "recovery_lockout_target_elapsed_ms"
     private const val DE_KEY_RECOVERY_LOCKOUT_TARGET_WALL_MS = "recovery_lockout_target_wall_ms"
+    private const val DE_KEY_SCHEDULE_RULES_SERIALIZED = "schedule_rules_serialized"
+    private const val DE_KEY_SCHEDULE_TARGET_PACKAGES = "schedule_target_packages"
+    private const val DE_KEY_SCHEDULE_APPLIED_ACTIVE = "schedule_applied_active"
+    private const val DE_KEY_RESET_TIMER_STATE_JSON = "reset_timer_state_json"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -1127,6 +1136,17 @@ object WatchdogPreferences {
             "appsControlLockEnabled"
         )
 
+    fun isChromeAccountGuardLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED)
+
+    fun setChromeAccountGuardLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED,
+            enabled,
+            "chromeAccountGuardLockEnabled"
+        )
+
     data class StoredRecoveryState(
         val enabled: Boolean = false,
         val saltHex: String = "",
@@ -1461,4 +1481,119 @@ object WatchdogPreferences {
             emptySet(),
             "oemEscapeHiddenPackages"
         )
+
+    fun getScheduleRulesDirectBoot(context: Context): List<ScheduleRule> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = dePrefs.getString(DE_KEY_SCHEDULE_RULES_SERIALIZED, "") ?: ""
+            return ScheduleCodec.decode(raw)
+        }
+    }
+
+    fun setScheduleRulesDirectBoot(context: Context, rules: List<ScheduleRule>): Boolean {
+        val appContext = context.applicationContext
+        val encoded = ScheduleCodec.encode(rules)
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_SCHEDULE_RULES_SERIALIZED, encoded)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist scheduleRules to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun getScheduleTargetPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_SCHEDULE_TARGET_PACKAGES)
+
+    fun setScheduleTargetPackagesDirectBoot(context: Context, packages: Set<String>): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_SCHEDULE_TARGET_PACKAGES,
+            packages,
+            "scheduleTargetPackages"
+        )
+
+    fun isScheduleAppliedActiveDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_SCHEDULE_APPLIED_ACTIVE, defaultValue = false)
+
+    fun setScheduleAppliedActiveDirectBoot(context: Context, active: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_SCHEDULE_APPLIED_ACTIVE,
+            active,
+            "scheduleAppliedActive"
+        )
+
+    fun getResetTimerStateDirectBoot(context: Context): ResetTimerState? {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = dePrefs.getString(DE_KEY_RESET_TIMER_STATE_JSON, null)
+            if (raw.isNullOrBlank()) return null
+            return try {
+                val obj = JSONObject(raw)
+                val presetName = obj.optString("preset", "")
+                val preset = ResetTimerPreset.entries.firstOrNull { it.name == presetName }
+                    ?: return null
+                val durationMs = obj.optLong("durationMs", preset.durationMs)
+                if (durationMs <= 0L) return null
+                ResetTimerState(
+                    preset = preset,
+                    durationMs = durationMs,
+                    startedElapsedMs = obj.optLong("startedElapsedMs", 0L),
+                    startedWallMs = obj.optLong("startedWallMs", 0L),
+                    startedBootCount = obj.optInt("startedBootCount", BOOT_COUNT_UNSET),
+                    active = obj.optBoolean("active", false)
+                )
+            } catch (e: Exception) {
+                Log.w(SHIELD_TAG, "Failed to parse resetTimerState from DE storage", e)
+                null
+            }
+        }
+    }
+
+    fun saveResetTimerStateDirectBoot(context: Context, state: ResetTimerState): Boolean {
+        val appContext = context.applicationContext
+        val json = JSONObject().apply {
+            put("preset", state.preset.name)
+            put("durationMs", state.durationMs)
+            put("startedElapsedMs", state.startedElapsedMs)
+            put("startedWallMs", state.startedWallMs)
+            put("startedBootCount", state.startedBootCount)
+            put("active", state.active)
+        }.toString()
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_RESET_TIMER_STATE_JSON, json)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist resetTimerState to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun clearResetTimerStateDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .remove(DE_KEY_RESET_TIMER_STATE_JSON)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to clear resetTimerState from DE storage")
+            }
+            return committed
+        }
+    }
 }

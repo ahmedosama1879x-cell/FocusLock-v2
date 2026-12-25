@@ -6,15 +6,19 @@ import android.content.ClipboardManager
 import android.os.Build
 import android.os.PersistableBundle
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -40,6 +44,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.focuslock.app.ui.components.AnthemInlayStrip
+import com.focuslock.app.ui.components.PixelLockSprite
+import com.focuslock.app.ui.components.PixelShieldSprite
+import com.focuslock.app.ui.components.TacticalCard
+import com.focuslock.app.ui.theme.HudMood
+import com.focuslock.app.ui.theme.TacticalTokens
+
+private val LockControlShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 @Immutable
 internal enum class LockSectionGroup {
@@ -62,6 +74,7 @@ internal data class LockFeatureSpec(
     val canDisarm: Boolean,
     val isHighSecurity: Boolean = CooldownManager.HIGH_SECURITY_LOCK_KEYS.contains(lockKey),
     val excludedFromSafeBatch: Boolean = CooldownManager.SAFE_BATCH_EXCLUDED_LOCK_KEYS.contains(lockKey),
+    val isOptIn: Boolean = false,
     val livePreviewText: String? = null,
     val activeNoticeTitle: String? = null,
     val activeNoticeBody: String? = null
@@ -91,6 +104,10 @@ internal sealed interface PendingArmConfirmation {
     ) : PendingArmConfirmation
 
     data class SingleAppsControl(
+        val resolvedDurationMs: Long
+    ) : PendingArmConfirmation
+
+    data class SingleChromeAccountGuard(
         val resolvedDurationMs: Long
     ) : PendingArmConfirmation
 
@@ -491,6 +508,26 @@ internal fun buildLockFeatureSpecs(
             canDisarm = isDeviceOwner
         ),
         LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
+            section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
+            title = "Chrome & Account Lock",
+            shortLabel = "ACCOUNT GUARD",
+            description = "Sign into all Google accounts you need BEFORE arming. Blocks adding/removing Google accounts system-wide without affecting Play Store. Also enforces Chrome BrowserSignin=2 (forced sign-in) + Incognito off.",
+            statusSummary = "Status: ${if (policyStatus.isChromeAccountGuardLockArmed) "LOCKED" else "OPEN"} · " +
+                "OS Accounts: ${if (policyStatus.modifyAccountsRestricted) "LOCKED" else "OPEN"} · " +
+                "Chrome Policy: ${if (policyStatus.chromeAccountGuardPolicyActive) "ENFORCED" else "OFF"}",
+            isArmed = policyStatus.isChromeAccountGuardLockArmed,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner,
+            isOptIn = true,
+            activeNoticeTitle = if (policyStatus.isChromeAccountGuardLockArmed) "Google Accounts Locked" else null,
+            activeNoticeBody = if (policyStatus.isChromeAccountGuardLockArmed) {
+                "Adding or removing Google accounts is blocked system-wide (DISALLOW_MODIFY_ACCOUNTS) and Chrome forced sign-in (BrowserSignin=2) is active. Play Store remains unaffected."
+            } else {
+                null
+            }
+        ),
+        LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_WEBVIEW_SHIELD,
             section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
             title = "Per-App System WebView Shield",
@@ -506,13 +543,13 @@ internal fun buildLockFeatureSpecs(
         LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_DNS,
             section = LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS,
-            title = "Custom Private DNS & VPN Lock",
-            shortLabel = "PRIVATE DNS LOCK",
-            description = "Locks Android Private DNS to a verified DoT host and disables Private DNS, VPN & Network Reset changes (DISALLOW_CONFIG_PRIVATE_DNS + DISALLOW_CONFIG_VPN + DISALLOW_NETWORK_RESET).",
+            title = "VPN & Network Settings Lock",
+            shortLabel = "VPN & NET LOCK",
+            description = "Locks Android Private DNS, VPN & Network Reset settings (DISALLOW_CONFIG_PRIVATE_DNS + DISALLOW_CONFIG_VPN + DISALLOW_NETWORK_RESET) using the DoT host configured in PRIVATE DNS (DoT) above.",
             statusSummary = when {
                 !browserDns.dnsLockSupported -> "Status: Requires Android 10+"
-                policyStatus.isDnsLockArmed -> "Status: LOCKED · Live OS DNS: $activeDnsDisplayHost"
-                else -> "Status: OPEN · Selected Host: ${browserDns.configuredDnsHost}"
+                policyStatus.isDnsLockArmed -> "Status: LOCKED · Active DoT: $activeDnsDisplayHost"
+                else -> "Status: OPEN · Target DoT: ${browserDns.configuredDnsHost}"
             },
             isArmed = policyStatus.isDnsLockArmed,
             isSupported = browserDns.dnsLockSupported,
@@ -554,192 +591,234 @@ internal fun GuardedLockCard(
         !isTimeTamperLockArmed &&
         spec.lockKey != CooldownManager.LOCK_KEY_TIME_TAMPER
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(if (spec.isArmed) Color(0xFF26171C) else BgSurface)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+    val cardMood = if (spec.isArmed) HudMood.LOCKED else HudMood.FOCUS
+
+    TacticalCard(
+        mood = cardMood,
+        containerColor = TacticalTokens.BgSurface,
+        borderColor = TacticalTokens.BorderHairline,
+        contentPadding = PaddingValues(TacticalTokens.CardPadding)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 12.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = spec.title,
-                        color = if (spec.isArmed) AccentRed else TextPrimary,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (spec.isHighSecurity) {
-                        LockSmallTag(
-                            text = "MIN 12H",
-                            textColor = AccentAmber,
-                            bgColor = Color(0xFF2B2418)
-                        )
-                    }
-                }
-                if (!spec.livePreviewText.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (spec.isArmed) Color(0xFF1D1318) else BgSurfaceAlt)
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = spec.livePreviewText,
-                            color = AccentGreen,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = spec.description,
-                    color = TextSecondary,
-                    fontSize = 11.sp
-                )
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = spec.statusSummary,
-                    color = if (spec.isArmed) AccentAmber else TextMuted,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-
-            Switch(
-                checked = spec.isArmed,
-                onCheckedChange = onToggleLock,
-                enabled = switchEnabled
-            )
-        }
-
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (spec.isArmed) Color(0xFF1D1318) else BgSurfaceAlt)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = TacticalTokens.MinTouchTarget),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                if (isTimerLocked) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (spec.isArmed) {
+                            PixelLockSprite(
+                                tint = TacticalTokens.AccentLocked,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        } else {
+                            PixelShieldSprite(
+                                tint = TacticalTokens.AccentShield,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Text(
+                            text = spec.title,
+                            color = if (spec.isArmed) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (spec.isHighSecurity) {
+                            LockSmallTag(
+                                text = "MIN 12H",
+                                textColor = TacticalTokens.AccentReset,
+                                bgColor = TacticalTokens.AccentReset.copy(alpha = 0.14f)
+                            )
+                        }
+                        if (spec.isOptIn) {
+                            LockSmallTag(
+                                text = "OPT-IN",
+                                textColor = TacticalTokens.AccentReady,
+                                bgColor = TacticalTokens.AccentReady.copy(alpha = 0.14f)
+                            )
+                        }
+                    }
+                    if (!spec.livePreviewText.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(LockControlShape)
+                                .background(TacticalTokens.BgElevated)
+                                .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, LockControlShape)
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = spec.livePreviewText,
+                                color = TacticalTokens.AccentReady,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = "Locked with ${CooldownManager.formatDurationShort(effectiveArmedMs)}",
-                        color = AccentAmber,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        text = spec.description,
+                        color = TacticalTokens.TextSecondary,
+                        fontSize = 11.sp
                     )
+                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = if (pendingCooldown != null) "COOLING DOWN" else "UPWARD ONLY",
-                        color = if (hasLongerSlot) AccentGreen else TextMuted,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                } else {
-                    Text(
-                        text = "Unlock Timer",
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "Selected: ${CooldownManager.formatDurationShort(resolvedPreferredMs)}",
-                        color = AccentGreen,
+                        text = spec.statusSummary,
+                        color = if (spec.isArmed) TacticalTokens.AccentReset else TacticalTokens.TextMuted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
                     )
                 }
-            }
 
-            CooldownPresetGrid(
-                presets = presets,
-                selectedDurationMs = displayedDurationMs,
-                enabled = chipsEnabled,
-                lockedFloorDurationMs = if (isTimerLocked) effectiveArmedMs else null,
-                onSelectDuration = onSelectDuration
-            )
-
-            if (isTimerLocked && hasLongerSlot) {
-                Text(
-                    text = "Tap a longer slot to extend immediately (upward only).",
-                    color = AccentGreen,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
+                Switch(
+                    checked = spec.isArmed,
+                    onCheckedChange = onToggleLock,
+                    enabled = switchEnabled
                 )
             }
 
-            if (showMultiDayTimeTip) {
-                Text(
-                    text = "Tip: Arm Time Tamper Lock so reboots cannot bypass multi-day timers.",
-                    color = AccentAmber,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-        }
-
-        extraContent?.invoke()
-
-        if (spec.activeNoticeTitle != null && spec.activeNoticeBody != null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF2B2418))
+                    .clip(LockControlShape)
+                    .background(TacticalTokens.BgElevated)
+                    .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, LockControlShape)
                     .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = spec.activeNoticeTitle,
-                    color = AccentAmber,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isTimerLocked) {
+                        Text(
+                            text = "Locked with ${CooldownManager.formatDurationShort(effectiveArmedMs)}",
+                            color = TacticalTokens.AccentReset,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Text(
+                            text = if (pendingCooldown != null) "COOLING DOWN" else "UPWARD ONLY",
+                            color = if (hasLongerSlot) TacticalTokens.AccentReady else TacticalTokens.TextMuted,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    } else {
+                        Text(
+                            text = "Unlock Timer",
+                            color = TacticalTokens.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Text(
+                            text = "Selected: ${CooldownManager.formatDurationShort(resolvedPreferredMs)}",
+                            color = TacticalTokens.AccentShield,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                CooldownPresetGrid(
+                    presets = presets,
+                    selectedDurationMs = displayedDurationMs,
+                    enabled = chipsEnabled,
+                    lockedFloorDurationMs = if (isTimerLocked) effectiveArmedMs else null,
+                    onSelectDuration = onSelectDuration
                 )
-                Text(
-                    text = spec.activeNoticeBody,
-                    color = TextPrimary,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
+
+                if (isTimerLocked && hasLongerSlot) {
+                    Text(
+                        text = "Tap a longer slot to extend immediately (upward only).",
+                        color = TacticalTokens.AccentReady,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+
+                if (showMultiDayTimeTip) {
+                    Text(
+                        text = "Tip: Arm Time Tamper Lock so reboots cannot bypass multi-day timers.",
+                        color = TacticalTokens.AccentReset,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+
+            extraContent?.invoke()
+
+            if (spec.activeNoticeTitle != null && spec.activeNoticeBody != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(LockControlShape)
+                        .background(TacticalTokens.AccentReset.copy(alpha = 0.12f))
+                        .border(
+                            width = TacticalTokens.BorderWidth,
+                            color = TacticalTokens.AccentReset.copy(alpha = 0.45f),
+                            shape = LockControlShape
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = spec.activeNoticeTitle,
+                        color = TacticalTokens.AccentReset,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = spec.activeNoticeBody,
+                        color = TacticalTokens.TextPrimary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+
+            if (pendingCooldown != null) {
+                InlineCooldownActionPanel(
+                    labelPrefix = spec.shortLabel,
+                    remainingMs = cooldownRemainingMs,
+                    canConfirm = spec.canDisarm && !isBusy,
+                    canCancel = !isBusy,
+                    onConfirm = onConfirmUnlock,
+                    onCancel = onCancelCooldown
                 )
             }
-        }
-
-        if (pendingCooldown != null) {
-            InlineCooldownActionPanel(
-                labelPrefix = spec.shortLabel,
-                remainingMs = cooldownRemainingMs,
-                canConfirm = spec.canDisarm && !isBusy,
-                canCancel = !isBusy,
-                onConfirm = onConfirmUnlock,
-                onCancel = onCancelCooldown
-            )
         }
     }
 }
@@ -1740,22 +1819,28 @@ private fun CooldownChip(
     onClick: () -> Unit
 ) {
     val bgColor = when {
-        selected && enabled -> Color(0xFF332615)
-        selected && !enabled -> Color(0xFF2E2116)
-        isUpwardRatchet && enabled -> Color(0xFF1A2B22)
-        else -> BgSurface
+        selected && enabled -> TacticalTokens.AccentReset.copy(alpha = 0.16f)
+        selected && !enabled -> TacticalTokens.AccentReset.copy(alpha = 0.10f)
+        isUpwardRatchet && enabled -> TacticalTokens.AccentReady.copy(alpha = 0.12f)
+        else -> TacticalTokens.BgSurface
+    }
+    val borderColor = when {
+        selected -> TacticalTokens.AccentReset.copy(alpha = 0.55f)
+        isUpwardRatchet && enabled -> TacticalTokens.AccentReady.copy(alpha = 0.45f)
+        else -> TacticalTokens.BorderHairline
     }
     val textColor = when {
-        selected -> AccentAmber
-        isUpwardRatchet && enabled -> AccentGreen
-        enabled -> TextSecondary
-        else -> TextMuted
+        selected -> TacticalTokens.AccentReset
+        isUpwardRatchet && enabled -> TacticalTokens.AccentReady
+        enabled -> TacticalTokens.TextSecondary
+        else -> TacticalTokens.TextMuted
     }
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(LockControlShape)
             .background(bgColor)
+            .border(TacticalTokens.BorderWidth, borderColor, LockControlShape)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(vertical = 7.dp, horizontal = 4.dp),
         contentAlignment = Alignment.Center
@@ -1786,8 +1871,13 @@ private fun InlineCooldownActionPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFF191115))
+            .clip(LockControlShape)
+            .background(TacticalTokens.BgElevated)
+            .border(
+                width = TacticalTokens.BorderWidth,
+                color = if (isReady) TacticalTokens.AccentReady.copy(alpha = 0.45f) else TacticalTokens.AccentLocked.copy(alpha = 0.45f),
+                shape = LockControlShape
+            )
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -1797,7 +1887,7 @@ private fun InlineCooldownActionPanel(
             } else {
                 "$labelPrefix UNLOCK COOLDOWN: ${CooldownManager.formatRemainingTime(remainingMs)}"
             },
-            color = if (isReady) AccentGreen else AccentAmber,
+            color = if (isReady) TacticalTokens.AccentReady else TacticalTokens.AccentReset,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
             fontSize = 12.sp
@@ -1805,7 +1895,10 @@ private fun InlineCooldownActionPanel(
         Button(
             onClick = onConfirm,
             enabled = canConfirm && isReady,
-            modifier = Modifier.fillMaxWidth(),
+            shape = LockControlShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = TacticalTokens.MinTouchTarget),
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
         ) {
             Text("Confirm Unlock Now")
@@ -1813,7 +1906,10 @@ private fun InlineCooldownActionPanel(
         OutlinedButton(
             onClick = onCancel,
             enabled = canCancel,
-            modifier = Modifier.fillMaxWidth()
+            shape = LockControlShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = TacticalTokens.MinTouchTarget)
         ) {
             Text("Cancel Unlock (Keep Locked)")
         }
@@ -1913,52 +2009,68 @@ internal fun BatchArmCard(
         effectiveSelectedKeys.isNotEmpty()
     val batchLabel = CooldownManager.formatDurationShort(batchDurationMs)
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(BgSurface),
-        verticalArrangement = Arrangement.spacedBy(0.dp)
+    val batchMood = if (armedCount > 0) HudMood.LOCKED else HudMood.FOCUS
+
+    TacticalCard(
+        mood = batchMood,
+        containerColor = TacticalTokens.BgSurface,
+        borderColor = TacticalTokens.BorderHairline,
+        contentPadding = PaddingValues(0.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = TacticalTokens.MinTouchTarget)
                 .clickable(onClick = onToggleExpanded)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = TacticalTokens.CardPadding, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "BATCH ARM & RATCHET UP",
-                        color = TextPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    LockSmallTag(
-                        text = "$armedCount/${specs.size} ARMED",
-                        textColor = if (armedCount > 0) AccentAmber else TextSecondary,
-                        bgColor = BgSurfaceAlt
-                    )
-                }
-                Spacer(modifier = Modifier.height(2.dp))
+            if (armedCount > 0) {
+                PixelLockSprite(
+                    tint = TacticalTokens.AccentLocked,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else {
+                PixelShieldSprite(
+                    tint = TacticalTokens.AccentShield,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
                 Text(
-                    text = "Arm unarmed protections or extend shorter armed locks upward together.",
-                    color = TextSecondary,
-                    fontSize = 11.sp
+                    text = "BATCH ARM & RATCHET",
+                    color = TacticalTokens.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                LockSmallTag(
+                    text = "$armedCount/${specs.size} ARMED",
+                    textColor = if (armedCount > 0) TacticalTokens.AccentLocked else TacticalTokens.TextSecondary,
+                    bgColor = if (armedCount > 0) TacticalTokens.AccentLocked.copy(alpha = 0.14f) else TacticalTokens.BgElevated
+                )
+                Text(
+                    text = "Arm unarmed protections or extend armed locks upward together.",
+                    color = TacticalTokens.TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Text(
                 text = if (expanded) "[HIDE]" else "[EXPAND]",
-                color = AccentAmber,
+                color = if (armedCount > 0) TacticalTokens.AccentLocked else TacticalTokens.AccentShield,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
             )
         }
 
@@ -1966,14 +2078,19 @@ internal fun BatchArmCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                    .padding(
+                        start = TacticalTokens.CardPadding,
+                        end = TacticalTokens.CardPadding,
+                        bottom = TacticalTokens.CardPadding
+                    ),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgSurfaceAlt)
+                        .clip(LockControlShape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, LockControlShape)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -2320,8 +2437,9 @@ internal fun BatchNoticeBox(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(LockControlShape)
             .background(bgColor)
+            .border(TacticalTokens.BorderWidth, accentColor.copy(alpha = 0.35f), LockControlShape)
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Text(
@@ -2347,9 +2465,11 @@ internal fun LockSmallTag(
         fontFamily = FontFamily.Monospace,
         maxLines = 1,
         softWrap = false,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
+            .clip(LockControlShape)
             .background(bgColor)
+            .border(TacticalTokens.BorderWidth, textColor.copy(alpha = 0.35f), LockControlShape)
             .padding(horizontal = 5.dp, vertical = 2.dp)
     )
 }
@@ -2407,6 +2527,14 @@ internal fun HighImpactLockConfirmDialog(
             bodyText = "System-wide Android restriction (DISALLOW_APPS_CONTROL) blocking Force Stop, Clear Data/Cache, Uninstall, and (where enforced by One UI 7) toggling \"Appear on top\" across ALL apps.\n\n" +
                 "Test with 30s first — malfunctioning apps cannot be force-stopped while active."
             confirmButtonText = "Lock App Control ($label)"
+        }
+
+        is PendingArmConfirmation.SingleChromeAccountGuard -> {
+            val label = CooldownManager.formatDurationShort(confirmation.resolvedDurationMs)
+            titleText = "Arm Chrome & Account Lock ($label)?"
+            bodyText = "Sign into all Google accounts you need BEFORE arming. Blocks adding/removing Google accounts system-wide without affecting Play Store.\n\n" +
+                "Also enforces Chrome BrowserSignin=2 (forced sign-in) and IncognitoModeAvailability=1. Reversible after the $label cooldown or via Emergency Recovery Vault."
+            confirmButtonText = "Lock Accounts ($label)"
         }
 
         is PendingArmConfirmation.SingleDns -> {
@@ -2546,21 +2674,100 @@ internal fun PolicyStatusOverviewCard(
     val suspendedBrowserCount = browserDns.suspendedSecondaryBrowserLabels.size
     val liveDnsHost = browserDns.livePrivateDnsHost ?: browserDns.configuredDnsHost
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(BgSurface)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+    val expandedState = rememberSaveable { mutableStateOf(false) }
+    val armedPolicyCount = listOf(
+        policyStatus.isInstallLockArmed,
+        policyStatus.isUnknownSourcesLockArmed,
+        policyStatus.isUninstallLockArmed,
+        bootShieldEnabled,
+        policyStatus.isTimeTamperLockArmed,
+        policyStatus.isUserControlLockArmed,
+        policyStatus.isCompanionShieldLockArmed,
+        policyStatus.isWatchdogLockArmed,
+        policyStatus.isOverlayGuardLockArmed,
+        policyStatus.isAssistKeyguardLockArmed,
+        policyStatus.isOemEscapeLockArmed,
+        policyStatus.isAppsControlLockArmed,
+        policyStatus.isSafeBootLockArmed,
+        policyStatus.isAdbLockArmed,
+        policyStatus.isLauncherLockArmed,
+        policyStatus.isDefaultAppsLockArmed,
+        policyStatus.isRecentsLockArmed,
+        policyStatus.isBrowserLockArmed,
+        policyStatus.isChromePolicyLockArmed,
+        policyStatus.isWebViewShieldLockArmed,
+        policyStatus.isDnsLockArmed
+    ).count { it }
+    val anyPolicyArmed = armedPolicyCount > 0
+    val overviewMood = if (anyPolicyArmed) HudMood.LOCKED else HudMood.FOCUS
+
+    TacticalCard(
+        mood = overviewMood,
+        containerColor = TacticalTokens.BgSurface,
+        borderColor = TacticalTokens.BorderHairline,
+        contentPadding = PaddingValues(0.dp)
     ) {
-        Text(
-            text = "VERIFIED POLICY STATUS",
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            color = TextSecondary
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = TacticalTokens.MinTouchTarget)
+                .clickable { expandedState.value = !expandedState.value }
+                .padding(horizontal = TacticalTokens.CardPadding, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (anyPolicyArmed) {
+                PixelLockSprite(
+                    tint = TacticalTokens.AccentLocked,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else {
+                PixelShieldSprite(
+                    tint = TacticalTokens.AccentShield,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = "VERIFIED POLICY STATUS",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = TacticalTokens.TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                LockSmallTag(
+                    text = "$armedPolicyCount ACTIVE",
+                    textColor = if (anyPolicyArmed) TacticalTokens.AccentLocked else TacticalTokens.TextSecondary,
+                    bgColor = if (anyPolicyArmed) TacticalTokens.AccentLocked.copy(alpha = 0.14f) else TacticalTokens.BgElevated
+                )
+            }
+            Text(
+                text = if (expandedState.value) "[HIDE]" else "[EXPAND]",
+                color = if (anyPolicyArmed) TacticalTokens.AccentLocked else TacticalTokens.AccentShield,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        if (expandedState.value) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = TacticalTokens.CardPadding,
+                        end = TacticalTokens.CardPadding,
+                        bottom = TacticalTokens.CardPadding
+                    ),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
         OverviewStatusLine(
             label = "Global Install Lock",
             value = if (policyStatus.isInstallLockArmed) "LOCKED" else "OPEN",
@@ -2720,11 +2927,15 @@ internal fun PolicyStatusOverviewCard(
             },
             valueColor = if (policyStatus.isDnsLockArmed) AccentRed else TextMuted
         )
-        OverviewStatusLine(
-            label = "Offline Emergency Recovery",
-            value = if (recoveryStatus.isEnabled) "CONFIGURED" else "NOT SET",
-            valueColor = if (recoveryStatus.isEnabled) AccentGreen else TextMuted
-        )
+            OverviewStatusLine(
+                label = "Offline Emergency Recovery",
+                value = if (recoveryStatus.isEnabled) "CONFIGURED" else "NOT SET",
+                valueColor = if (recoveryStatus.isEnabled) TacticalTokens.AccentReady else TacticalTokens.TextMuted
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            AnthemInlayStrip(mood = HudMood.LOCKED)
+            }
+        }
     }
 }
 
@@ -2736,21 +2947,27 @@ private fun OverviewStatusLine(
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
-            color = TextSecondary,
+            color = TacticalTokens.TextSecondary,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
         Text(
             text = value,
             color = valueColor,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -2785,223 +3002,282 @@ internal fun EmergencyRecoveryVaultCard(
     val isGuardLocked = recoveryStatus.isEnabled || guardPendingCooldown != null
     val hasLongerSlot = presets.any { it.durationMs > effectiveGuardMs }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RowShape)
-            .background(if (recoveryStatus.isEnabled) Color(0xFF17221E) else BgSurface)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+    val recoveryMood = if (recoveryStatus.isEnabled) HudMood.LOCKED else HudMood.READY
+
+    TacticalCard(
+        mood = recoveryMood,
+        containerColor = TacticalTokens.BgSurface,
+        borderColor = TacticalTokens.BorderHairline,
+        contentPadding = PaddingValues(TacticalTokens.CardPadding)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Offline Emergency Recovery Vault",
-                        color = TextPrimary,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp
-                    )
-                    LockSmallTag(
-                        text = if (recoveryStatus.isEnabled) "ARMED" else "OPT-IN",
-                        textColor = if (recoveryStatus.isEnabled) AccentGreen else TextSecondary,
-                        bgColor = if (recoveryStatus.isEnabled) Color(0xFF1A2B22) else BgSurfaceAlt
-                    )
-                }
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = "100% offline salted PBKDF2-HMAC-SHA256 recovery key stored without saving the code. Allows trusted emergency release of locks.",
-                    color = TextSecondary,
-                    fontSize = 11.sp
-                )
-            }
-        }
-
-        if (recoveryStatus.isLockedOut) {
-            BatchNoticeBox(
-                text = "BRUTE-FORCE LOCKOUT ACTIVE: ${CooldownManager.formatRemainingTime(recoveryStatus.lockoutRemainingMs)} remaining before next recovery attempt.",
-                accentColor = AccentRed,
-                bgColor = Color(0xFF3A1A20)
-            )
-        } else if (recoveryStatus.isEnabled && recoveryStatus.failedAttempts > 0) {
-            Text(
-                text = "${recoveryStatus.attemptsRemainingBeforeLockout} failed attempt(s) remaining before 15m lockout.",
-                color = AccentAmber,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(BgSurfaceAlt)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = if (isGuardLocked) {
-                        "Key Guard Locked (${CooldownManager.formatDurationShort(effectiveGuardMs)})"
-                    } else {
-                        "Key Removal / Rotation Guard"
-                    },
-                    color = if (isGuardLocked) AccentAmber else TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
-                Text(
-                    text = "MIN 12H",
-                    color = AccentAmber,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (recoveryStatus.isEnabled) {
+                            PixelLockSprite(
+                                tint = TacticalTokens.AccentLocked,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        } else {
+                            PixelShieldSprite(
+                                tint = TacticalTokens.AccentReady,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Text(
+                            text = "Offline Emergency Recovery Vault",
+                            color = if (recoveryStatus.isEnabled) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        LockSmallTag(
+                            text = if (recoveryStatus.isEnabled) "ARMED" else "OPT-IN",
+                            textColor = if (recoveryStatus.isEnabled) TacticalTokens.AccentLocked else TacticalTokens.AccentReady,
+                            bgColor = if (recoveryStatus.isEnabled) {
+                                TacticalTokens.AccentLocked.copy(alpha = 0.14f)
+                            } else {
+                                TacticalTokens.AccentReady.copy(alpha = 0.14f)
+                            }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = "100% offline salted PBKDF2-HMAC-SHA256 recovery key stored without saving the code. Allows trusted emergency release of locks.",
+                        color = TacticalTokens.TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
             }
-            CooldownPresetGrid(
-                presets = presets,
-                selectedDurationMs = if (isGuardLocked) effectiveGuardMs else resolvedPreferred,
-                enabled = !isBusy,
-                lockedFloorDurationMs = if (isGuardLocked) effectiveGuardMs else null,
-                onSelectDuration = onSelectGuardDuration
-            )
-            if (isGuardLocked && hasLongerSlot) {
+
+            if (recoveryStatus.isLockedOut) {
+                BatchNoticeBox(
+                    text = "BRUTE-FORCE LOCKOUT ACTIVE: ${CooldownManager.formatRemainingTime(recoveryStatus.lockoutRemainingMs)} remaining before next recovery attempt.",
+                    accentColor = TacticalTokens.AccentLocked,
+                    bgColor = TacticalTokens.AccentLocked.copy(alpha = 0.14f)
+                )
+            } else if (recoveryStatus.isEnabled && recoveryStatus.failedAttempts > 0) {
                 Text(
-                    text = "Tap a longer slot to extend recovery-key guard immediately (upward only).",
-                    color = AccentGreen,
+                    text = "${recoveryStatus.attemptsRemainingBeforeLockout} failed attempt(s) remaining before 15m lockout.",
+                    color = TacticalTokens.AccentReset,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
                 )
             }
-        }
 
-        if (!recoveryStatus.isEnabled) {
-            Button(
-                onClick = onOpenGenerateSetup,
-                enabled = !isBusy,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(LockControlShape)
+                    .background(TacticalTokens.BgElevated)
+                    .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, LockControlShape)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text("Generate Emergency Recovery Key")
-            }
-        } else {
-            Button(
-                onClick = onOpenEmergencyUnlock,
-                enabled = !isBusy && !recoveryStatus.isLockedOut,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
-            ) {
-                Text(
-                    if (recoveryStatus.isLockedOut) {
-                        "Emergency Unlock Locked (${CooldownManager.formatRemainingTime(recoveryStatus.lockoutRemainingMs)})"
-                    } else {
-                        "Use Emergency Recovery Code"
-                    }
-                )
-            }
-
-            Text(
-                text = "ANTI-TAMPER KEY MANAGEMENT",
-                color = TextMuted,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onOpenVerifyCurrentForRotate,
-                    enabled = !isBusy && !recoveryStatus.isLockedOut,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Rotate (With Key)", fontSize = 11.sp, maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = onOpenVerifyCurrentForDisable,
-                    enabled = !isBusy && !recoveryStatus.isLockedOut,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Disable (With Key)", fontSize = 11.sp, maxLines = 1)
-                }
-            }
-
-            if (guardPendingCooldown == null) {
-                OutlinedButton(
-                    onClick = onStartGuardCooldown,
-                    enabled = !isBusy,
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Lost Key? Start ${CooldownManager.formatDurationShort(effectiveGuardMs)} Disable/Rotate Cooldown",
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            } else {
-                val isReady = guardCooldownRemainingMs <= 0L
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF191115))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = if (isReady) {
-                            "RECOVERY KEY COOLDOWN READY (00:00)"
+                        text = if (isGuardLocked) {
+                            "Key Guard Locked (${CooldownManager.formatDurationShort(effectiveGuardMs)})"
                         } else {
-                            "RECOVERY KEY COOLDOWN: ${CooldownManager.formatRemainingTime(guardCooldownRemainingMs)}"
+                            "Key Removal / Rotation Guard"
                         },
-                        color = if (isReady) AccentGreen else AccentAmber,
+                        color = if (isGuardLocked) TacticalTokens.AccentReset else TacticalTokens.TextSecondary,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Text(
+                        text = "MIN 12H",
+                        color = TacticalTokens.AccentReset,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                CooldownPresetGrid(
+                    presets = presets,
+                    selectedDurationMs = if (isGuardLocked) effectiveGuardMs else resolvedPreferred,
+                    enabled = !isBusy,
+                    lockedFloorDurationMs = if (isGuardLocked) effectiveGuardMs else null,
+                    onSelectDuration = onSelectGuardDuration
+                )
+                if (isGuardLocked && hasLongerSlot) {
+                    Text(
+                        text = "Tap a longer slot to extend recovery-key guard immediately (upward only).",
+                        color = TacticalTokens.AccentReady,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+
+            if (!recoveryStatus.isEnabled) {
+                Button(
+                    onClick = onOpenGenerateSetup,
+                    enabled = !isBusy,
+                    shape = LockControlShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = TacticalTokens.MinTouchTarget),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+                ) {
+                    Text("Generate Emergency Recovery Key")
+                }
+            } else {
+                Button(
+                    onClick = onOpenEmergencyUnlock,
+                    enabled = !isBusy && !recoveryStatus.isLockedOut,
+                    shape = LockControlShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = TacticalTokens.MinTouchTarget),
+                    colors = ButtonDefaults.buttonColors(containerColor = TacticalTokens.AccentLocked)
+                ) {
+                    Text(
+                        if (recoveryStatus.isLockedOut) {
+                            "Emergency Unlock Locked (${CooldownManager.formatRemainingTime(recoveryStatus.lockoutRemainingMs)})"
+                        } else {
+                            "Use Emergency Recovery Code"
+                        }
+                    )
+                }
+
+                Text(
+                    text = "ANTI-TAMPER KEY MANAGEMENT",
+                    color = TacticalTokens.TextMuted,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenVerifyCurrentForRotate,
+                        enabled = !isBusy && !recoveryStatus.isLockedOut,
+                        shape = LockControlShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = TacticalTokens.MinTouchTarget)
                     ) {
-                        Button(
-                            onClick = onConfirmCooldownRotate,
-                            enabled = !isBusy && isReady,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF283044))
-                        ) {
-                            Text("Rotate Key", fontSize = 11.sp, maxLines = 1)
-                        }
-                        Button(
-                            onClick = onConfirmCooldownDisable,
-                            enabled = !isBusy && isReady,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
-                        ) {
-                            Text("Disable Key", fontSize = 11.sp, maxLines = 1)
-                        }
+                        Text("Rotate (With Key)", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
-                        onClick = onCancelGuardCooldown,
-                        enabled = !isBusy,
-                        modifier = Modifier.fillMaxWidth()
+                        onClick = onOpenVerifyCurrentForDisable,
+                        enabled = !isBusy && !recoveryStatus.isLockedOut,
+                        shape = LockControlShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = TacticalTokens.MinTouchTarget)
                     ) {
-                        Text("Cancel Cooldown (Keep Key)")
+                        Text("Disable (With Key)", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                if (guardPendingCooldown == null) {
+                    OutlinedButton(
+                        onClick = onStartGuardCooldown,
+                        enabled = !isBusy,
+                        shape = LockControlShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = TacticalTokens.MinTouchTarget)
+                    ) {
+                        Text(
+                            text = "Lost Key? Start ${CooldownManager.formatDurationShort(effectiveGuardMs)} Disable/Rotate Cooldown",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    val isReady = guardCooldownRemainingMs <= 0L
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(LockControlShape)
+                            .background(TacticalTokens.BgElevated)
+                            .border(
+                                width = TacticalTokens.BorderWidth,
+                                color = if (isReady) TacticalTokens.AccentReady.copy(alpha = 0.45f) else TacticalTokens.AccentLocked.copy(alpha = 0.45f),
+                                shape = LockControlShape
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isReady) {
+                                "RECOVERY KEY COOLDOWN READY (00:00)"
+                            } else {
+                                "RECOVERY KEY COOLDOWN: ${CooldownManager.formatRemainingTime(guardCooldownRemainingMs)}"
+                            },
+                            color = if (isReady) TacticalTokens.AccentReady else TacticalTokens.AccentReset,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onConfirmCooldownRotate,
+                                enabled = !isBusy && isReady,
+                                shape = LockControlShape,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = TacticalTokens.MinTouchTarget),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF283044))
+                            ) {
+                                Text("Rotate Key", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Button(
+                                onClick = onConfirmCooldownDisable,
+                                enabled = !isBusy && isReady,
+                                shape = LockControlShape,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = TacticalTokens.MinTouchTarget),
+                                colors = ButtonDefaults.buttonColors(containerColor = TacticalTokens.AccentLocked)
+                            ) {
+                                Text("Disable Key", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onCancelGuardCooldown,
+                            enabled = !isBusy,
+                            shape = LockControlShape,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = TacticalTokens.MinTouchTarget)
+                        ) {
+                            Text("Cancel Cooldown (Keep Key)")
+                        }
                     }
                 }
             }

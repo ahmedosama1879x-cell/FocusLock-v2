@@ -1,6 +1,7 @@
 package com.focuslock.app
 
 import android.content.Context
+import com.focuslock.app.domain.CooldownMath
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
@@ -54,6 +55,7 @@ object CooldownManager {
     const val LOCK_KEY_RECENTS = "recents_lock"
     const val LOCK_KEY_BROWSER = "browser_lock"
     const val LOCK_KEY_CHROME_POLICY = "chrome_policy_lock"
+    const val LOCK_KEY_CHROME_ACCOUNT_GUARD = "chrome_account_guard_lock"
     const val LOCK_KEY_WEBVIEW_SHIELD = "webview_shield_lock"
     const val LOCK_KEY_DNS = "dns_lock"
     const val LOCK_KEY_ASSIST_KEYGUARD = "assist_keyguard_lock"
@@ -92,6 +94,7 @@ object CooldownManager {
         LOCK_KEY_RECENTS,
         LOCK_KEY_BROWSER,
         LOCK_KEY_CHROME_POLICY,
+        LOCK_KEY_CHROME_ACCOUNT_GUARD,
         LOCK_KEY_WEBVIEW_SHIELD,
         LOCK_KEY_DNS
     )
@@ -130,7 +133,8 @@ object CooldownManager {
         LOCK_KEY_RECENTS,
         LOCK_KEY_DEFAULT_APPS,
         LOCK_KEY_DNS,
-        LOCK_KEY_OEM_ESCAPE
+        LOCK_KEY_OEM_ESCAPE,
+        LOCK_KEY_CHROME_ACCOUNT_GUARD
     )
 
     val STANDARD_PRESETS: List<CooldownPreset> = listOf(
@@ -336,7 +340,7 @@ object CooldownManager {
                 resolveLockDurationMs(lockKey, rawArmed),
                 pendingRecord?.durationMs ?: 0L
             )
-            if (effectiveRequested <= existingArmedMs) {
+            if (!CooldownMath.isUpwardRatchet(effectiveRequested, existingArmedMs)) {
                 Log.w(
                     TAG,
                     "Cooldown [$lockKey]: ratchet rejected (${formatDurationShort(effectiveRequested)} <= ${formatDurationShort(existingArmedMs)})"
@@ -495,6 +499,10 @@ object CooldownManager {
         )
     }
 
+    /**
+     * Clock model: targets are stored as SystemClock.elapsedRealtime() paired with
+     * Settings.Global.BOOT_COUNT. Wall-clock is used only after a reboot or when BOOT_COUNT is unavailable.
+     */
     fun startUnlockCooldown(
         context: Context,
         lockKey: String,
@@ -567,22 +575,7 @@ object CooldownManager {
         synchronized(cooldownLock) {
             val out = LinkedHashMap<String, Long>(records.size)
             for ((key, record) in records) {
-                val sameBoot = record.bootCount != WatchdogPreferences.BOOT_COUNT_UNSET &&
-                    currentBootCount == record.bootCount
-                out[key] = if (sameBoot) {
-                    (record.targetElapsedMs - nowElapsedMs).coerceAtLeast(0L)
-                } else {
-                    val maxDurationMs = resolveLockDurationMs(record.lockKey, record.durationMs)
-                    val rawWallRemaining = record.targetWallMs - nowWallMs
-                    val wallRemaining = rawWallRemaining.coerceIn(0L, maxDurationMs)
-                    if (loggedRebootFallbacks.add(record.lockKey)) {
-                        Log.i(
-                            TAG,
-                            "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, rawWallRemainingMs=$rawWallRemaining, clampedRemainingMs=$wallRemaining)"
-                        )
-                    }
-                    wallRemaining
-                }
+                out[key] = remainingForRecordLocked(record, currentBootCount, nowElapsedMs, nowWallMs)
             }
             return out
         }
@@ -708,25 +701,51 @@ object CooldownManager {
         }
     }
 
-    private fun computeRemainingMsLocked(appContext: Context, record: PendingCooldown): Long {
-        val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
+    private fun remainingForRecordLocked(
+        record: PendingCooldown,
+        currentBootCount: Int,
+        nowElapsedMs: Long,
+        nowWallMs: Long
+    ): Long {
+        val maxDurationMs = resolveLockDurationMs(record.lockKey, record.durationMs)
         val sameBoot = record.bootCount != WatchdogPreferences.BOOT_COUNT_UNSET &&
-            currentBootCount == record.bootCount
-
-        return if (sameBoot) {
-            (record.targetElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-        } else {
-            val maxDurationMs = resolveLockDurationMs(record.lockKey, record.durationMs)
-            val rawWallRemaining = record.targetWallMs - System.currentTimeMillis()
-            val wallRemaining = rawWallRemaining.coerceIn(0L, maxDurationMs)
-            if (loggedRebootFallbacks.add(record.lockKey)) {
-                Log.i(
-                    TAG,
-                    "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, rawWallRemainingMs=$rawWallRemaining, clampedRemainingMs=$wallRemaining)"
-                )
-            }
-            wallRemaining
+            currentBootCount == record.bootCount &&
+            record.targetElapsedMs > 0L
+        val result = CooldownMath.remainingMs(
+            recordBootCount = record.bootCount,
+            currentBootCount = currentBootCount,
+            bootCountUnset = WatchdogPreferences.BOOT_COUNT_UNSET,
+            targetElapsedMs = record.targetElapsedMs,
+            targetWallMs = record.targetWallMs,
+            startedWallMs = record.startedWallMs,
+            durationMs = record.durationMs,
+            maxDurationMs = maxDurationMs,
+            nowElapsedMs = nowElapsedMs,
+            nowWallMs = nowWallMs
+        )
+        if (sameBoot) return result
+        val wallRemaining = result
+        val rawWallRemaining = when {
+            record.targetWallMs > 0L -> record.targetWallMs
+            record.startedWallMs > 0L -> record.startedWallMs + record.durationMs
+            else -> 0L
+        } - nowWallMs
+        if (loggedRebootFallbacks.add(record.lockKey)) {
+            Log.i(
+                TAG,
+                "Cooldown [${record.lockKey}]: reboot fallback active (savedBootCount=${record.bootCount}, currentBootCount=$currentBootCount, rawWallRemainingMs=$rawWallRemaining, clampedRemainingMs=$wallRemaining)"
+            )
         }
+        return wallRemaining
+    }
+
+    private fun computeRemainingMsLocked(appContext: Context, record: PendingCooldown): Long {
+        return remainingForRecordLocked(
+            record,
+            WatchdogPreferences.getCurrentBootCount(appContext),
+            SystemClock.elapsedRealtime(),
+            System.currentTimeMillis()
+        )
     }
 
     private fun readAllLocked(appContext: Context): Map<String, PendingCooldown> {
