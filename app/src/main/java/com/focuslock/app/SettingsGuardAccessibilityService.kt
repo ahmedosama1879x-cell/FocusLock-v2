@@ -24,6 +24,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.focuslock.app.domain.GoogleAppGuardAction
+import com.focuslock.app.domain.GoogleAppGuardMath
 import java.util.ArrayDeque
 import java.util.Locale
 
@@ -51,8 +53,13 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             "com.samsung.accessibility"
         )
 
+        const val GOOGLE_APP_PACKAGE = GoogleAppGuardMath.GOOGLE_APP_PACKAGE
+
         val GUARDED_SETTINGS_PACKAGES: Set<String> =
             ACCESSIBILITY_SETTINGS_PACKAGES + DEVICE_CARE_PACKAGE
+
+        val MONITORED_PACKAGES: Set<String> =
+            GUARDED_SETTINGS_PACKAGES + GOOGLE_APP_PACKAGE
 
         private const val MAX_NODES = 120
         private const val MAX_DEPTH = 10
@@ -69,7 +76,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             WatchdogPreferences.DE_KEY_WATCHDOG_LOCK_ENABLED,
             WatchdogPreferences.DE_KEY_OVERLAY_GUARD_LOCK_ENABLED,
             WatchdogPreferences.DE_KEY_OVERLAY_GUARD_BLOCK_ENTIRE_SCREEN,
-            WatchdogPreferences.DE_KEY_PROTECTED_COMPANION_PACKAGES
+            WatchdogPreferences.DE_KEY_PROTECTED_COMPANION_PACKAGES,
+            WatchdogPreferences.DE_KEY_HISTORY_ACCOUNTABILITY_LOCK_ENABLED
         )
 
         private val ACCESSIBILITY_CLASS_SUBSTRINGS: List<String> = listOf(
@@ -232,6 +240,9 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     @Volatile
     private var protectedOverlayTokens: Set<String> = emptySet()
 
+    @Volatile
+    private var historyAccountabilityLockArmed: Boolean = false
+
     // Strong reference prevents SharedPreferences' WeakHashMap from collecting the listener
     private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var registeredPrefs: SharedPreferences? = null
@@ -255,6 +266,9 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     private var lastSettingsActivityClass: String = ""
     private var lastSettingsClassUpdatedElapsedMs: Long = 0L
     private var lastBounceElapsedMs: Long = 0L
+    private var lastGoogleActivityClass: String = ""
+    private var lastGoogleClassUpdatedElapsedMs: Long = 0L
+    private var lastGoogleBounceElapsedMs: Long = 0L
     private var lastLogElapsedMs: Long = 0L
     private var lastLoggedKey: String? = null
 
@@ -272,9 +286,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 info.flags = info.flags or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
-                if (info.packageNames.isNullOrEmpty()) {
-                    info.packageNames = GUARDED_SETTINGS_PACKAGES.toTypedArray()
-                }
+                info.packageNames = MONITORED_PACKAGES.toTypedArray()
                 serviceInfo = info
             }
         }.onFailure { err ->
@@ -286,7 +298,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         registerPrefsListener(dePrefs)
         Log.i(
             TAG,
-            "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, blockEntire=$overlayBlockEntireScreen)"
+            "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, historyGuard=$historyAccountabilityLockArmed, blockEntire=$overlayBlockEntireScreen)"
         )
     }
 
@@ -320,6 +332,10 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             WatchdogPreferences.DE_KEY_OVERLAY_GUARD_BLOCK_ENTIRE_SCREEN,
             true
         )
+        val historyPref = dePrefs.getBoolean(WatchdogPreferences.DE_KEY_HISTORY_ACCOUNTABILITY_LOCK_ENABLED, false)
+        val historyArmed = historyPref || runCatching {
+            BrowserDnsPolicyManager.isHistoryAccountabilityLockActive(applicationContext)
+        }.getOrDefault(false)
         val selfPkg = applicationContext.packageName.lowercase(Locale.US)
         val tokens = LinkedHashSet<String>()
         tokens.add("focuslock")
@@ -353,6 +369,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         overlayGuardLockArmed = overlay
         overlayBlockEntireScreen = blockEntire
         protectedOverlayTokens = tokens.toSet()
+        historyAccountabilityLockArmed = historyArmed
 
         if (!watchdog && !overlay) {
             dismissShieldOverlayImmediate("both_locks_disarmed")
@@ -363,7 +380,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         if (event == null) return
         val watchArmed = watchdogLockArmed
         val overlayArmed = overlayGuardLockArmed
-        if (!watchArmed && !overlayArmed) {
+        val historyArmed = historyAccountabilityLockArmed
+        if (!watchArmed && !overlayArmed && !historyArmed) {
             if (shieldAttached) {
                 dismissShieldOverlayImmediate("locks_inactive_event")
             }
@@ -385,6 +403,36 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
             eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         if (!isWindowEvent && !isClickEvent) return
+
+        if (eventPkg == GOOGLE_APP_PACKAGE) {
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                lastSettingsPackage = null
+                lastSettingsActivityClass = ""
+                lastSettingsClassUpdatedElapsedMs = 0L
+                if (shieldAttached) {
+                    scheduleShieldDismissAfterNonSettings()
+                }
+            }
+            if (historyArmed && isWindowEvent) {
+                handleGoogleAppEvent(event, eventType)
+            }
+            return
+        }
+
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPkg != null) {
+            lastGoogleActivityClass = ""
+            lastGoogleClassUpdatedElapsedMs = 0L
+        }
+
+        if (!watchArmed && !overlayArmed) {
+            if (shieldAttached) {
+                dismissShieldOverlayImmediate("settings_locks_inactive_event")
+            }
+            if (historyArmed && eventPkg == null && isWindowEvent) {
+                handleGoogleAppEvent(event, eventType)
+            }
+            return
+        }
 
         if (eventPkg != null && !GUARDED_SETTINGS_PACKAGES.contains(eventPkg)) {
             if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -754,6 +802,101 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             }
         }
 
+        return result
+    }
+
+    private fun handleGoogleAppEvent(event: AccessibilityEvent, eventType: Int) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val rawClass = event.className?.toString()?.trim().orEmpty()
+            if (rawClass.isNotEmpty() &&
+                !rawClass.startsWith("android.widget.") &&
+                !rawClass.startsWith("android.view.")
+            ) {
+                lastGoogleActivityClass = rawClass
+                lastGoogleClassUpdatedElapsedMs = nowElapsed
+            }
+        }
+        val activityClass = if (
+            lastGoogleClassUpdatedElapsedMs > 0L &&
+            (nowElapsed - lastGoogleClassUpdatedElapsedMs) <= CLASS_FRESHNESS_MS
+        ) {
+            lastGoogleActivityClass
+        } else {
+            ""
+        }
+
+        val roots = collectGoogleAppRoots()
+        if (roots.isEmpty()) return
+
+        var blockReason: String? = null
+        try {
+            for (root in roots) {
+                val scan = scanWindowBounded(root)
+                val decision = GoogleAppGuardMath.evaluate(
+                    packageName = GOOGLE_APP_PACKAGE,
+                    activityClassName = activityClass,
+                    nodeTexts = scan.textsLower
+                )
+                if (decision.action == GoogleAppGuardAction.ALLOW && decision.reason.startsWith("gemini_")) {
+                    return
+                }
+                if (decision.action == GoogleAppGuardAction.BLOCK && blockReason == null) {
+                    blockReason = decision.reason
+                }
+            }
+        } finally {
+            for (root in roots) {
+                recycleQuietly(root)
+            }
+        }
+
+        val reason = blockReason ?: return
+        if (!GoogleAppGuardMath.shouldBounce(nowElapsed, lastGoogleBounceElapsedMs)) {
+            return
+        }
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        lastGoogleActivityClass = ""
+        lastGoogleClassUpdatedElapsedMs = 0L
+        lastGoogleBounceElapsedMs = nowElapsed
+
+        val logKey = "google_guard:$reason"
+        if (lastLoggedKey != logKey || (nowElapsed - lastLogElapsedMs) >= LOG_RATE_LIMIT_MS) {
+            lastLoggedKey = logKey
+            lastLogElapsedMs = nowElapsed
+            Log.i(TAG, "Google App guard bounced to HOME (reason=$reason)")
+        }
+    }
+
+    private fun collectGoogleAppRoots(): List<AccessibilityNodeInfo> {
+        val result = ArrayList<AccessibilityNodeInfo>(2)
+        val interactiveWindows = runCatching { windows }.getOrNull()
+        if (!interactiveWindows.isNullOrEmpty()) {
+            for (win in interactiveWindows) {
+                val winType = win.type
+                if (winType != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    winType != AccessibilityWindowInfo.TYPE_SYSTEM
+                ) {
+                    continue
+                }
+                val root = runCatching { win.root }.getOrNull() ?: continue
+                if (root.packageName?.toString() == GOOGLE_APP_PACKAGE) {
+                    result.add(root)
+                } else {
+                    recycleQuietly(root)
+                }
+            }
+        }
+        if (result.isEmpty()) {
+            val fallback = runCatching { rootInActiveWindow }.getOrNull()
+            if (fallback != null) {
+                if (fallback.packageName?.toString() == GOOGLE_APP_PACKAGE) {
+                    result.add(fallback)
+                } else {
+                    recycleQuietly(fallback)
+                }
+            }
+        }
         return result
     }
 

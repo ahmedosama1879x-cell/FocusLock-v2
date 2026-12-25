@@ -182,55 +182,6 @@ private fun PrivateDnsDotCard(appContext: Context, isDeviceOwner: Boolean, onPri
 }
 
 @Composable
-private fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boolean) {
-    val scope = rememberCoroutineScope()
-    val lockedState = remember { mutableStateOf(false) }
-    val busyState = remember { mutableStateOf(false) }
-    val feedbackState = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-
-    LaunchedEffect(appContext, isDeviceOwner) {
-        lockedState.value = withContext(Dispatchers.IO) { BrowserDnsPolicyManager.isHistoryAccountabilityLockActive(appContext) }
-    }
-
-    val isLocked = isDeviceOwner && lockedState.value
-    val mood = when { !isDeviceOwner -> HudMood.RESET; isLocked -> HudMood.LOCKED; else -> HudMood.FOCUS }
-    val accent = com.focuslock.app.ui.theme.LocalTacticalPalette.current.accentFor(mood)
-
-    TacticalCard(mood = mood, containerColor = TacticalTokens.BgSurface, borderColor = if (isLocked) accent.copy(alpha = 0.55f) else TacticalTokens.BorderHairline, contentPadding = PaddingValues(TacticalTokens.CardPadding)) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {
-            ShieldCardHeader("HISTORY ACCOUNTABILITY", when { !isDeviceOwner -> "NOT DEVICE OWNER"; isLocked -> "LOCKED"; else -> "UNLOCKED" }, accent, lockedIcon = isLocked)
-            if (isLocked) {
-                Box(Modifier.fillMaxWidth().clip(ShieldShape).background(accent.copy(alpha = 0.14f)).border(TacticalTokens.BorderWidth, accent.copy(alpha = 0.55f), ShieldShape).padding(horizontal = 8.dp, vertical = 5.dp)) {
-                    Text("HISTORY LOCKED · ACTIVITY PAGES BLOCKED", color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 2)
-                }
-            }
-            Text("Chrome: Save ON · Delete/Incognito/Guest OFF · Blocks myactivity (accounts safe).", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 3)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ShieldActionButton(when { busyState.value -> "APPLYING..."; isLocked -> "RE-VERIFY LOCK"; else -> "APPLY HISTORY LOCK" }, accent, !busyState.value && isDeviceOwner, Modifier.weight(1f)) {
-                    busyState.value = true; feedbackState.value = null
-                    scope.launch {
-                        val res = withContext(Dispatchers.IO) { BrowserDnsPolicyManager.applyHistoryAccountabilityLock(appContext) }
-                        busyState.value = false; lockedState.value = res.isArmed
-                        feedbackState.value = (res.errorMessage ?: res.noticeMessage ?: "Updated.") to !res.success
-                    }
-                }
-                if (isLocked) {
-                    ShieldActionButton("CLEAR", TacticalTokens.TextSecondary, !busyState.value && isDeviceOwner, Modifier.weight(0.55f)) {
-                        busyState.value = true; feedbackState.value = null
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) { BrowserDnsPolicyManager.setHistoryAccountabilityLock(appContext, false) }
-                            busyState.value = false; lockedState.value = res.isArmed
-                            feedbackState.value = (res.errorMessage ?: res.noticeMessage ?: "Cleared.") to !res.success
-                        }
-                    }
-                }
-            }
-            ShieldFeedbackLine(feedbackState.value)
-        }
-    }
-}
-
-@Composable
 private fun ZenGrayscaleCard(appContext: Context) {
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -303,7 +254,7 @@ private fun ZenGrayscaleCard(appContext: Context) {
 }
 
 @Composable
-private fun ShieldCardHeader(title: String, badge: String, accent: Color, lockedIcon: Boolean = false, boltIcon: Boolean = false, badgeColor: Color = accent) {
+internal fun ShieldCardHeader(title: String, badge: String, accent: Color, lockedIcon: Boolean = false, boltIcon: Boolean = false, badgeColor: Color = accent) {
     Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
         Row(Modifier.weight(1f), Arrangement.spacedBy(TacticalTokens.CompactGap), Alignment.CenterVertically) {
             when { boltIcon -> PixelBoltSprite(accent, Modifier.size(16.dp)); lockedIcon -> PixelLockSprite(accent, Modifier.size(16.dp)); else -> PixelShieldSprite(accent, Modifier.size(16.dp)) }
@@ -316,27 +267,27 @@ private fun ShieldCardHeader(title: String, badge: String, accent: Color, locked
 }
 
 @Composable
-private fun ShieldChip(label: String, selected: Boolean, accent: Color, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+internal fun ShieldChip(label: String, selected: Boolean, accent: Color, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
     Box(modifier.heightIn(min = TacticalTokens.MinTouchTarget).clip(ShieldShape).background(if (selected) accent.copy(alpha = 0.16f) else TacticalTokens.BgElevated).border(TacticalTokens.BorderWidth, if (selected) accent else TacticalTokens.BorderHairline, ShieldShape).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 6.dp), contentAlignment = Alignment.Center) {
         Text(label, color = if (selected) accent else TacticalTokens.TextSecondary, fontSize = 10.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false, textAlign = TextAlign.Center)
     }
 }
 
 @Composable
-private fun ShieldActionButton(label: String, accent: Color, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+internal fun ShieldActionButton(label: String, accent: Color, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
     Box(modifier.heightIn(min = TacticalTokens.MinTouchTarget).clip(ShieldShape).background(if (enabled) accent.copy(alpha = 0.18f) else TacticalTokens.BgElevated).border(TacticalTokens.BorderWidth, if (enabled) accent else TacticalTokens.BorderHairline, ShieldShape).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
         Text(label, color = if (enabled) accent else TacticalTokens.TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
     }
 }
 
 @Composable
-private fun ShieldFeedbackLine(feedback: Pair<String, Boolean>?) {
+internal fun ShieldFeedbackLine(feedback: Pair<String, Boolean>?) {
     feedback?.let { (msg, isErr) -> Text(msg, color = if (isErr) TacticalTokens.AccentLocked else TacticalTokens.AccentReady, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 2, overflow = TextOverflow.Ellipsis) }
 }
 
 private fun clampDnsDuration(durationMs: Long): Long = durationMs.coerceIn(1L, PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS)
 
-private fun formatBoundedRemaining(remainingMs: Long): String {
+internal fun formatBoundedRemaining(remainingMs: Long): String {
     val totalSec = (remainingMs.coerceAtLeast(0L) + 999L) / 1_000L
     val days = totalSec / 86_400L; val hours = (totalSec % 86_400L) / 3_600L; val mins = (totalSec % 3_600L) / 60L; val secs = totalSec % 60L
     return when {
