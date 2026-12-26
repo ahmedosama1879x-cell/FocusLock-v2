@@ -37,7 +37,10 @@ object CooldownManager {
     private const val TAG = "FocusLock"
 
     const val LOCK_KEY_INSTALL = "install_lock"
+    const val LOCK_KEY_SELF_UPDATE = "self_update_lock"
+    const val LOCK_KEY_APP_STORES = "app_stores_lock"
     const val LOCK_KEY_UNINSTALL = "uninstall_lock"
+    const val LOCK_KEY_SELF_UNINSTALL = "self_uninstall_lock"
     const val LOCK_KEY_BOOT_SHIELD = "boot_shield_lock"
     const val LOCK_KEY_TIME_TAMPER = "time_lock"
     const val LOCK_KEY_USER_CONTROL = "user_control_lock"
@@ -61,6 +64,17 @@ object CooldownManager {
     const val LOCK_KEY_ASSIST_KEYGUARD = "assist_keyguard_lock"
     const val LOCK_KEY_OEM_ESCAPE = "oem_escape_lock"
     const val LOCK_KEY_RECOVERY_KEY = "recovery_key_lock"
+    const val LOCK_KEY_HISTORY_ACCOUNTABILITY = "history_accountability_lock"
+    const val LOCK_KEY_URL_BLOCKLIST = "url_blocklist_lock"
+    const val LOCK_KEY_ZEN_GRAYSCALE = "zen_grayscale_lock"
+
+    val SHIELD_CARD_LOCK_KEYS: Set<String> = setOf(
+        LOCK_KEY_HISTORY_ACCOUNTABILITY,
+        LOCK_KEY_URL_BLOCKLIST,
+        LOCK_KEY_ZEN_GRAYSCALE
+    )
+
+    fun isShieldCardLockKey(lockKey: String): Boolean = SHIELD_CARD_LOCK_KEYS.contains(lockKey)
 
     const val APP_SUSPEND_KEY_PREFIX = "app_suspend:"
     const val APP_FREEZE_KEY_PREFIX = "app_freeze:"
@@ -74,7 +88,10 @@ object CooldownManager {
 
     val ALL_LOCK_KEYS: List<String> = listOf(
         LOCK_KEY_INSTALL,
+        LOCK_KEY_SELF_UPDATE,
+        LOCK_KEY_APP_STORES,
         LOCK_KEY_UNINSTALL,
+        LOCK_KEY_SELF_UNINSTALL,
         LOCK_KEY_BOOT_SHIELD,
         LOCK_KEY_TIME_TAMPER,
         LOCK_KEY_USER_CONTROL,
@@ -128,6 +145,8 @@ object CooldownManager {
     val SAFE_BATCH_EXCLUDED_LOCK_KEYS: Set<String> = setOf(
         LOCK_KEY_ADB,
         LOCK_KEY_INSTALL,
+        LOCK_KEY_SELF_UPDATE,
+        LOCK_KEY_APP_STORES,
         LOCK_KEY_UNKNOWN_SOURCES,
         LOCK_KEY_APPS_CONTROL,
         LOCK_KEY_RECENTS,
@@ -221,8 +240,8 @@ object CooldownManager {
         val appContext = context.applicationContext
         synchronized(cooldownLock) {
             val stored = readPreferredDurationsLocked(appContext)
-            val resolved = LinkedHashMap<String, Long>(ALL_LOCK_KEYS.size + stored.size + 1)
-            for (lockKey in ALL_LOCK_KEYS + LOCK_KEY_RECOVERY_KEY) {
+            val resolved = LinkedHashMap<String, Long>(ALL_LOCK_KEYS.size + SHIELD_CARD_LOCK_KEYS.size + stored.size + 1)
+            for (lockKey in ALL_LOCK_KEYS + SHIELD_CARD_LOCK_KEYS + LOCK_KEY_RECOVERY_KEY) {
                 val raw = stored[lockKey]
                 val candidate = if (raw != null && raw > 0L) raw else defaultDurationForLockKey(lockKey)
                 resolved[lockKey] = resolveLockDurationMs(lockKey, candidate)

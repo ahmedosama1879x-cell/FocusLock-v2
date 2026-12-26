@@ -204,24 +204,56 @@ internal fun buildLockFeatureSpecs(
             section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
             title = "Global Install Lock",
             shortLabel = "INSTALL LOCK",
-            description = "Blocks Play Store downloads and local/ADB APK installs (DISALLOW_INSTALL_APPS).",
+            description = "Enforces DISALLOW_INSTALL_APPS + DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY to block new app installs.",
             statusSummary = "Status: ${if (policyStatus.isInstallLockArmed) "LOCKED" else "OPEN"}",
             isArmed = policyStatus.isInstallLockArmed,
             canArm = isDeviceOwner,
             canDisarm = isDeviceOwner,
-            activeNoticeTitle = if (policyStatus.isInstallLockArmed) "APK Update Reminder" else null,
+            activeNoticeTitle = if (policyStatus.isInstallLockArmed) "Self-Updater Notice" else null,
             activeNoticeBody = if (policyStatus.isInstallLockArmed) {
-                "Install Lock blocks local and adb install updates for FocusLock itself until unlocked after its cooldown."
+                "Verified FocusLock updates remain available via FocusLock Self-Updater while Self-Update Lock is OFF."
             } else {
                 null
             }
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_SELF_UPDATE,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "FocusLock Self-Update Lock",
+            shortLabel = "SELF-UPDATE LOCK",
+            description = "Locks the verified anti-downgrade in-app FocusLock APK updater until its bounded cooldown expires.",
+            statusSummary = "Status: ${if (policyStatus.isSelfUpdateLockArmed) "LOCKED" else "OPEN (Updater Ready)"}",
+            isArmed = policyStatus.isSelfUpdateLockArmed,
+            isOptIn = true,
+            canArm = isDeviceOwner,
+            canDisarm = true
+        ),
+        LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_APP_STORES,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "Google Play & App Stores Lock",
+            shortLabel = "APP STORES LOCK",
+            description = "Suspends Google Play, Galaxy Store, known 3rd-party stores, and non-system REQUEST_INSTALL_PACKAGES stores (never touches WebView restrictions on Play Store).",
+            statusSummary = buildString {
+                val appStores = policyStatus.appStoresLock
+                append("Status: ${if (appStores.isArmed) "LOCKED" else "OPEN"}")
+                append(" · Known: ${appStores.detectedKnownStores.size}")
+                append(" · 3rd-Party: ${appStores.detectedDynamicStores.size}")
+                if (appStores.suspendedPackages.isNotEmpty()) {
+                    append(" · Suspended: ${appStores.suspendedPackages.size}")
+                }
+            },
+            isArmed = policyStatus.isAppStoresLockArmed,
+            isOptIn = true,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner
         ),
         LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
             section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
             title = "Block APK Sideloading",
             shortLabel = "SIDELOAD LOCK",
-            description = "Blocks sideloading APKs from Chrome/My Files while keeping Google Play Store open. Warning: local FocusLock APK updates wait on this cooldown while ADB is locked.",
+            description = "Blocks sideloading APKs from Chrome/My Files while keeping Google Play Store open (DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY).",
             statusSummary = when {
                 !policyStatus.unknownSourcesSupported -> "Status: Requires Android 10+"
                 policyStatus.isUnknownSourcesLockArmed -> "Status: LOCKED"
@@ -233,11 +265,22 @@ internal fun buildLockFeatureSpecs(
             canDisarm = isDeviceOwner && policyStatus.unknownSourcesSupported
         ),
         LockFeatureSpec(
+            lockKey = CooldownManager.LOCK_KEY_SELF_UNINSTALL,
+            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
+            title = "FocusLock Uninstall Lock (Self-Protection)",
+            shortLabel = "SELF-UNINSTALL LOCK",
+            description = "Blocks uninstalling FocusLock itself (dpm.setUninstallBlocked) even when Global Uninstall Lock is OFF.",
+            statusSummary = "Status: ${if (policyStatus.isSelfUninstallLockArmed) "LOCKED" else "OPEN"}",
+            isArmed = policyStatus.isSelfUninstallLockArmed,
+            canArm = isDeviceOwner,
+            canDisarm = isDeviceOwner
+        ),
+        LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_UNINSTALL,
             section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
             title = "Global Uninstall Lock",
-            shortLabel = "UNINSTALL LOCK",
-            description = "Blocks uninstalling FocusLock and all other apps from Settings or launcher (DISALLOW_UNINSTALL_APPS + self-block).",
+            shortLabel = "GLOBAL UNINSTALL LOCK",
+            description = "Blocks uninstalling all apps from Settings or launcher (UserManager.DISALLOW_UNINSTALL_APPS) with its own independent timer.",
             statusSummary = "Status: ${if (policyStatus.isUninstallLockArmed) "LOCKED" else "OPEN"}",
             isArmed = policyStatus.isUninstallLockArmed,
             canArm = isDeviceOwner,

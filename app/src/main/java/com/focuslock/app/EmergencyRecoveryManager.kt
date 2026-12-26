@@ -64,8 +64,11 @@ object EmergencyRecoveryManager {
         CooldownManager.LOCK_KEY_ADB,
         CooldownManager.LOCK_KEY_SAFE_BOOT,
         CooldownManager.LOCK_KEY_INSTALL,
+        CooldownManager.LOCK_KEY_SELF_UPDATE,
+        CooldownManager.LOCK_KEY_APP_STORES,
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
         CooldownManager.LOCK_KEY_UNINSTALL,
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL,
         CooldownManager.LOCK_KEY_USER_CONTROL,
         CooldownManager.LOCK_KEY_COMPANION_SHIELD,
         CooldownManager.LOCK_KEY_TIME_TAMPER,
@@ -89,6 +92,8 @@ object EmergencyRecoveryManager {
         CooldownManager.LOCK_KEY_DEFAULT_APPS,
         CooldownManager.LOCK_KEY_ADB,
         CooldownManager.LOCK_KEY_INSTALL,
+        CooldownManager.LOCK_KEY_SELF_UPDATE,
+        CooldownManager.LOCK_KEY_APP_STORES,
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
         CooldownManager.LOCK_KEY_RECENTS,
         CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
@@ -675,11 +680,20 @@ object EmergencyRecoveryManager {
                 CooldownManager.LOCK_KEY_INSTALL ->
                     !SystemPolicyManager.setInstallLock(appContext, false).status.isInstallLockArmed
 
+                CooldownManager.LOCK_KEY_SELF_UPDATE ->
+                    !SystemPolicyManager.setSelfUpdateLock(appContext, false).status.isSelfUpdateLockArmed
+
+                CooldownManager.LOCK_KEY_APP_STORES ->
+                    !SystemPolicyManager.setAppStoresLock(appContext, false).status.isAppStoresLockArmed
+
                 CooldownManager.LOCK_KEY_UNKNOWN_SOURCES ->
                     !SystemPolicyManager.setUnknownSourcesLock(appContext, false).status.isUnknownSourcesLockArmed
 
                 CooldownManager.LOCK_KEY_UNINSTALL ->
                     !SystemPolicyManager.setUninstallLock(appContext, false).status.isUninstallLockArmed
+
+                CooldownManager.LOCK_KEY_SELF_UNINSTALL ->
+                    !SystemPolicyManager.setSelfUninstallLock(appContext, false).status.isSelfUninstallLockArmed
 
                 CooldownManager.LOCK_KEY_USER_CONTROL ->
                     !SystemPolicyManager.setUserControlLock(appContext, false).status.isUserControlLockArmed
@@ -735,6 +749,13 @@ object EmergencyRecoveryManager {
                 failed.add(lockKey)
             }
         }
+        for (shieldCardKey in CooldownManager.SHIELD_CARD_LOCK_KEYS) {
+            runCatching {
+                WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, shieldCardKey, false)
+                CooldownManager.consumeAndClearCooldown(appContext, shieldCardKey, bypassVerified = true)
+                CooldownManager.clearArmedDuration(appContext, shieldCardKey)
+            }
+        }
         runCatching {
             BrowserDnsPolicyManager.setHistoryAccountabilityLock(appContext, enabled = false, forceEmergencyClear = true)
         }
@@ -746,6 +767,9 @@ object EmergencyRecoveryManager {
         }
         runCatching {
             ZenRuleManager.clearManagedRule(appContext, forceEmergencyClear = true)
+        }
+        runCatching {
+            BrowserDnsPolicyManager.reconcileChromeDownloadRestrictionsIfActive(appContext)
         }
         runCatching {
             SystemPolicyManager.reconcileUserControlDisabledPackagesFromCurrentState(appContext)

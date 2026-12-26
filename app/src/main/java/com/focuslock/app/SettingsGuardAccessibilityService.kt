@@ -90,7 +90,16 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             WatchdogPreferences.DE_KEY_PROTECTED_COMPANION_PACKAGES,
             WatchdogPreferences.DE_KEY_HISTORY_ACCOUNTABILITY_LOCK_ENABLED,
             WatchdogPreferences.DE_KEY_GRAYSCALE_ENABLED,
-            WatchdogPreferences.DE_KEY_RESET_TIMER_STATE_JSON
+            WatchdogPreferences.DE_KEY_RESET_TIMER_STATE_JSON,
+            WatchdogPreferences.DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED,
+            WatchdogPreferences.DE_KEY_DND_ACCESS_EXEMPT_UNTIL_ELAPSED_MS
+        )
+
+        private val DND_ACCESS_SETTINGS_CLASS_MARKERS: List<String> = listOf(
+            "zenaccess",
+            "notificationpolicy",
+            "dndaccess",
+            "zenmodeaccess"
         )
 
         private val ACCESSIBILITY_CLASS_SUBSTRINGS: List<String> = listOf(
@@ -260,6 +269,12 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     private var grayscaleDesiredEnabled: Boolean = false
 
     @Volatile
+    private var zenGrayscaleCardLockArmed: Boolean = false
+
+    @Volatile
+    private var dndAccessExemptUntilElapsedMs: Long = 0L
+
+    @Volatile
     private var cachedCoreTimerState: ResetTimerState? = null
 
     @Volatile
@@ -302,6 +317,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         val dePrefs = WatchdogPreferences.getDirectBootSharedPreferences(applicationContext)
         refreshCachedPolicyState(dePrefs, forceUpdateServiceInfo = true)
         registerPrefsListener(dePrefs)
+        runCatching { SystemPolicyManager.reconcileInstallLockRestriction(applicationContext) }
         Log.i(
             TAG,
             "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, historyGuard=$historyAccountabilityLockArmed, grayscaleDesired=$grayscaleDesiredEnabled, blockEntire=$overlayBlockEntireScreen, pkgs=${lastAppliedPackageNames.size})"
@@ -337,6 +353,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
 
     private fun isGrayscaleCoreLockedNow(): Boolean {
         if (!grayscaleDesiredEnabled) return false
+        if (zenGrayscaleCardLockArmed) return true
         val timer = cachedCoreTimerState ?: return false
         return ResetTimerMath.isCoreTimerArmed(
             state = timer,
@@ -344,6 +361,16 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             nowWallMs = System.currentTimeMillis(),
             currentBootCount = cachedBootCount
         )
+    }
+
+    private fun isDndAccessSettingsTemporarilyExempt(activityClassLower: String): Boolean {
+        val until = dndAccessExemptUntilElapsedMs
+        if (until <= 0L || SystemClock.elapsedRealtime() > until) return false
+        if (ZenRuleManager.hasNotificationPolicyAccess(applicationContext)) {
+            dndAccessExemptUntilElapsedMs = 0L
+            return false
+        }
+        return DND_ACCESS_SETTINGS_CLASS_MARKERS.any { activityClassLower.contains(it) }
     }
 
     private fun registerPrefsListener(dePrefs: SharedPreferences) {
@@ -384,6 +411,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             BrowserDnsPolicyManager.isHistoryAccountabilityLockActive(applicationContext)
         }.getOrDefault(false)
         val grayscaleDesired = dePrefs.getBoolean(WatchdogPreferences.DE_KEY_GRAYSCALE_ENABLED, false)
+        val zenCardArmed = dePrefs.getBoolean(WatchdogPreferences.DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED, false)
+        val dndExemptUntil = dePrefs.getLong(WatchdogPreferences.DE_KEY_DND_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, 0L)
         val coreTimer = WatchdogPreferences.parseResetTimerStateJson(
             dePrefs.getString(WatchdogPreferences.DE_KEY_RESET_TIMER_STATE_JSON, null)
         )
@@ -422,6 +451,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         protectedOverlayTokens = tokens.toSet()
         historyAccountabilityLockArmed = historyArmed
         grayscaleDesiredEnabled = grayscaleDesired
+        zenGrayscaleCardLockArmed = zenCardArmed
+        dndAccessExemptUntilElapsedMs = dndExemptUntil
         cachedCoreTimerState = coreTimer
 
         applyDynamicServiceInfo(force = forceUpdateServiceInfo)
@@ -1086,6 +1117,12 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         protectedTokens: Set<String>
     ): MatchDecision? {
         val texts = scan.textsLower
+
+        if (ACCESSIBILITY_SETTINGS_PACKAGES.contains(windowPkg) &&
+            isDndAccessSettingsTemporarilyExempt(activityClassLower)
+        ) {
+            return null
+        }
 
         // Surface A: Accessibility Settings self-defense (watchdog_lock)
         if (watchArmed && ACCESSIBILITY_SETTINGS_PACKAGES.contains(windowPkg)) {

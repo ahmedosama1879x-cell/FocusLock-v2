@@ -12,7 +12,7 @@ android {
         applicationId = "com.focuslock.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.let { 1000 + it } ?: 1000
         versionName = "0.4.0-M4A"
     }
 

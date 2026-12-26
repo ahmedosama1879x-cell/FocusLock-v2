@@ -36,8 +36,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.focuslock.app.BrowserDnsMutationResult
 import com.focuslock.app.BrowserDnsPolicyManager
+import com.focuslock.app.CooldownManager
 import com.focuslock.app.CustomUrlBlocklistState
 import com.focuslock.app.WatchdogPreferences
+import com.focuslock.app.domain.ShieldCardLockMath
 import com.focuslock.app.domain.UrlBlocklistMath
 import com.focuslock.app.ui.components.TacticalCard
 import com.focuslock.app.ui.theme.HudMood
@@ -51,31 +53,32 @@ import kotlinx.coroutines.withContext
 private val UrlRowShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Core-Timer-locked Custom URL Blocklist & Adult-Game Hubs Preset card:
- * - Adult-Game Hubs Preset switch: upward-only tighten while Core Timer is armed (LOCKED ON).
- * - Add Custom Domain / Pattern input + ADD button: always allowed even while Core Timer is armed.
- * - Active custom entries list: shows remove ('×') ONLY when Core Timer is disarmed; LOCKED when armed.
+ * Per-card CooldownManager + Core Timer OR-gated Custom URL Blocklist card:
+ * - Turning OFF preset or removing entries is blocked while EITHER card timer OR Core Timer is armed.
+ * - Adding new rules or turning ON preset is always allowed (upward-only tighten).
  */
 @Composable
 internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean) {
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val state = remember { mutableStateOf(CustomUrlBlocklistState()) }
+    val refreshTick = remember { mutableStateOf(0) }
     val inputState = remember { mutableStateOf("") }
     val busyState = remember { mutableStateOf(false) }
     val feedbackState = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
-    fun runPolicyWrite(
-        fallbackErr: String,
-        clearInputOnSuccess: Boolean = false,
-        action: () -> BrowserDnsMutationResult
-    ) {
+    fun refreshState() {
+        scope.launch(Dispatchers.IO) {
+            val refreshed = runCatching { BrowserDnsPolicyManager.getCustomUrlBlocklistState(appContext) }.getOrNull()
+            if (refreshed != null) withContext(Dispatchers.Main) { state.value = refreshed }
+        }
+    }
+
+    fun runPolicyWrite(fallbackErr: String, clearInputOnSuccess: Boolean = false, action: () -> BrowserDnsMutationResult) {
         busyState.value = true
         feedbackState.value = null
         scope.launch(Dispatchers.IO) {
-            val outcome = runCatching {
-                action() to BrowserDnsPolicyManager.getCustomUrlBlocklistState(appContext)
-            }
+            val outcome = runCatching { action() to BrowserDnsPolicyManager.getCustomUrlBlocklistState(appContext) }
             withContext(Dispatchers.Main) {
                 busyState.value = false
                 outcome.onSuccess { (res, refreshed) ->
@@ -96,10 +99,8 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
     DisposableEffect(lifecycleOwner, appContext) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                scope.launch(Dispatchers.IO) {
-                    val refreshed = runCatching { BrowserDnsPolicyManager.getCustomUrlBlocklistState(appContext) }.getOrNull()
-                    if (refreshed != null) withContext(Dispatchers.Main) { state.value = refreshed }
-                }
+                refreshTick.value += 1
+                refreshState()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -110,8 +111,7 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
         if (!state.value.isCoreTimerArmed) return@LaunchedEffect
         while (true) {
             delay(1_000L)
-            val stillArmed = withContext(Dispatchers.IO) { WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext) }
-            if (!stillArmed) {
+            if (!withContext(Dispatchers.IO) { WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext) }) {
                 state.value = withContext(Dispatchers.IO) { BrowserDnsPolicyManager.getCustomUrlBlocklistState(appContext) }
                 break
             }
@@ -119,10 +119,11 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
     }
 
     val current = state.value
-    val isCoreTimerArmed = current.isCoreTimerArmed
+    val isLocked = current.isEffectivelyLocked
+    val lockReason = ShieldCardLockMath.lockReasonLabel(current.isCardLockArmed, current.isCoreTimerArmed)
     val isPresetLockedOn = isDeviceOwner && current.isPresetLockedOn
     val anyActive = isDeviceOwner && (current.adultGameHubsEnabled || current.customEntries.isNotEmpty())
-    val anyLocked = anyActive && isCoreTimerArmed
+    val anyLocked = (anyActive && isLocked) || current.isCardLockArmed
     val mood = when {
         !isDeviceOwner -> HudMood.RESET
         anyLocked -> HudMood.LOCKED
@@ -152,7 +153,6 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                 badgeColor = if (anyLocked) TacticalTokens.AccentLocked else accent
             )
 
-            // Adult-Game Hubs Preset Switch
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -183,7 +183,7 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                     }
                     Text(
                         text = if (isPresetLockedOn) {
-                            "LOCKED ON (${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} domains) until Core Timer expires."
+                            "LOCKED ON (${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} domains) · $lockReason."
                         } else {
                             "Blocks ${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} hubs (itch.io, f95zone, nutaku, vndb, etc.)."
                         },
@@ -205,7 +205,6 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                 )
             }
 
-            // Add Custom Domain / Pattern input + ADD button (always allowed while Core Timer is armed)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = inputState.value,
@@ -234,11 +233,10 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                 }
             }
 
-            // Active custom entries list
             if (current.customEntries.isEmpty()) {
                 Text(
-                    text = if (isCoreTimerArmed) {
-                        "No custom rules yet. Adding rules is always allowed; removals lock while Core Timer is armed."
+                    text = if (isLocked) {
+                        "No custom rules yet. Adding rules is always allowed; removals lock ($lockReason)."
                     } else {
                         "No custom rules yet. Merges safely with History Accountability URL rules."
                     },
@@ -252,11 +250,11 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                     current.customEntries.forEach { entry ->
                         CustomUrlEntryRow(
                             entry = entry,
-                            locked = isCoreTimerArmed,
-                            enabled = isDeviceOwner && !busyState.value && !isCoreTimerArmed,
+                            locked = isLocked,
+                            enabled = isDeviceOwner && !busyState.value && !isLocked,
                             onRemove = {
-                                if (!UrlBlocklistMath.canRemoveEntry(isCoreTimerArmed)) {
-                                    feedbackState.value = "Removals are LOCKED until Core Timer expires." to true
+                                if (!ShieldCardLockMath.canRemoveUrlRule(current.isCardLockArmed, current.isCoreTimerArmed)) {
+                                    feedbackState.value = "Removals are LOCKED ($lockReason)." to true
                                     return@CustomUrlEntryRow
                                 }
                                 runPolicyWrite("Failed to remove URL rule.") {
@@ -267,6 +265,15 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                     }
                 }
             }
+
+            ShieldCardTimerBar(
+                appContext = appContext,
+                lockKey = CooldownManager.LOCK_KEY_URL_BLOCKLIST,
+                accent = accent,
+                enabled = isDeviceOwner && !busyState.value,
+                refreshSignal = refreshTick.value,
+                onStateChanged = { refreshState() }
+            )
 
             ShieldFeedbackLine(feedbackState.value)
         }

@@ -99,6 +99,14 @@ object WatchdogPreferences {
     internal const val DE_KEY_ZEN_SHIELD_ENABLED = "zen_shield_enabled"
     internal const val DE_KEY_ADULT_GAME_HUBS_ENABLED = "adult_game_hubs_enabled"
     internal const val DE_KEY_CUSTOM_URL_BLOCKLIST_JSON = "custom_url_blocklist_json"
+    internal const val DE_KEY_SELF_UNINSTALL_LOCK_ENABLED = "self_uninstall_lock_enabled"
+    internal const val DE_KEY_SELF_UPDATE_LOCK_ENABLED = "self_update_lock_enabled"
+    internal const val DE_KEY_APP_STORES_LOCK_ENABLED = "app_stores_lock_enabled"
+    internal const val DE_KEY_APP_STORES_LOCK_SUSPENDED_PACKAGES = "app_stores_lock_suspended_packages"
+    internal const val DE_KEY_HISTORY_CARD_LOCK_ARMED = "history_card_lock_armed"
+    internal const val DE_KEY_URL_BLOCKLIST_CARD_LOCK_ARMED = "url_blocklist_card_lock_armed"
+    internal const val DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED = "zen_grayscale_card_lock_armed"
+    internal const val DE_KEY_DND_ACCESS_EXEMPT_UNTIL_ELAPSED_MS = "dnd_access_exempt_until_elapsed_ms"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -1725,6 +1733,90 @@ object WatchdogPreferences {
                 Log.e(SHIELD_TAG, "Failed to clear customUrlBlocklist from DE storage")
             }
             return committed
+        }
+    }
+
+    fun isSelfUninstallLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_SELF_UNINSTALL_LOCK_ENABLED, defaultValue = false)
+
+    fun setSelfUninstallLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_SELF_UNINSTALL_LOCK_ENABLED, enabled, "selfUninstallLockEnabled")
+
+    fun isSelfUpdateLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_SELF_UPDATE_LOCK_ENABLED, defaultValue = false)
+
+    fun setSelfUpdateLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_SELF_UPDATE_LOCK_ENABLED, enabled, "selfUpdateLockEnabled")
+
+    fun isAppStoresLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_APP_STORES_LOCK_ENABLED, defaultValue = false)
+
+    fun setAppStoresLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_APP_STORES_LOCK_ENABLED, enabled, "appStoresLockEnabled")
+
+    fun getAppStoresLockSuspendedPackagesDirectBoot(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getStringSet(DE_KEY_APP_STORES_LOCK_SUSPENDED_PACKAGES, null)
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+                .orEmpty()
+        }
+    }
+
+    fun setAppStoresLockSuspendedPackagesDirectBoot(context: Context, packages: Set<String>): Boolean {
+        val appContext = context.applicationContext
+        val sanitized = packages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putStringSet(DE_KEY_APP_STORES_LOCK_SUSPENDED_PACKAGES, HashSet(sanitized))
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist appStoresLockSuspendedPackages to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isShieldCardLockArmedDirectBoot(context: Context, lockKey: String): Boolean {
+        val prefKey = shieldCardLockPrefKey(lockKey) ?: return false
+        return readBooleanDirectBoot(context, prefKey, defaultValue = false)
+    }
+
+    fun setShieldCardLockArmedDirectBoot(context: Context, lockKey: String, armed: Boolean): Boolean {
+        val prefKey = shieldCardLockPrefKey(lockKey) ?: return false
+        return writeBooleanDirectBoot(context, prefKey, armed, "shieldCardLock:$lockKey")
+    }
+
+    private fun shieldCardLockPrefKey(lockKey: String): String? = when (lockKey) {
+        CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY -> DE_KEY_HISTORY_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_URL_BLOCKLIST -> DE_KEY_URL_BLOCKLIST_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_ZEN_GRAYSCALE -> DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED
+        else -> null
+    }
+
+    fun setDndAccessExemptUntilElapsedMsDirectBoot(context: Context, untilElapsedMs: Long): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.edit()
+                .putLong(DE_KEY_DND_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, untilElapsedMs.coerceAtLeast(0L))
+                .commit()
+        }
+    }
+
+    fun getDndAccessExemptUntilElapsedMsDirectBoot(context: Context): Long {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getLong(DE_KEY_DND_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, 0L)
         }
     }
 }

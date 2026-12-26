@@ -12,8 +12,8 @@ import android.service.notification.Condition
 import android.service.notification.ZenDeviceEffects
 import android.service.notification.ZenPolicy
 import android.util.Log
-import com.focuslock.app.domain.CoreTimerToggleDecision
-import com.focuslock.app.domain.ResetTimerMath
+import com.focuslock.app.domain.ShieldCardLockMath
+import com.focuslock.app.domain.ShieldMutationDecision
 import com.focuslock.app.domain.ZenEffectSpec
 import com.focuslock.app.domain.ZenEvaluationResult
 import com.focuslock.app.domain.ZenInterruptionTier
@@ -75,7 +75,7 @@ object ZenRuleManager {
     private const val DE_PREFS_NAME = "focuslock_zen_rule_de"
     private const val DE_KEY_RULE_ID = "managed_zen_rule_id_v1"
     private const val DND_ACCESS_NEEDED_MESSAGE =
-        "DND policy access needed (manifest slice pending) — Greyscale works independently"
+        "DND policy access needed — tap GRANT DND ACCESS to enable (Greyscale works independently)."
 
     private val managerLock = Any()
 
@@ -146,19 +146,26 @@ object ZenRuleManager {
             val currentlyEnabled = WatchdogPreferences.isGrayscaleEnabledDirectBoot(appContext) ||
                 isGrayscaleObservedOn(appContext)
             val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
-            val decision = ResetTimerMath.evaluateCoreTimerLockedToggle(
+            val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+                appContext,
+                CooldownManager.LOCK_KEY_ZEN_GRAYSCALE
+            )
+            val decision = ShieldCardLockMath.evaluateToggle(
                 currentlyEnabled = currentlyEnabled,
                 requestedEnabled = enabled,
+                cardCooldownLockArmed = cardLockArmed,
                 coreTimerArmed = coreTimerArmed,
                 forceEmergencyClear = forceEmergencyClear
             )
-            if (decision == CoreTimerToggleDecision.REJECT_CORE_TIMER_LOCKED) {
+            if (decision == ShieldMutationDecision.REJECT_LOCKED) {
+                val reason = ShieldCardLockMath.lockReasonLabel(cardLockArmed, coreTimerArmed)
                 return GrayscaleOperationResult(
                     success = false,
                     isEnabled = true,
-                    message = "Grayscale is LOCKED ON until the Monotonic Core Timer expires."
+                    message = "Grayscale is LOCKED ON ($reason)."
                 )
             }
+            val effectivelyLocked = ShieldCardLockMath.isEffectivelyLocked(cardLockArmed, coreTimerArmed)
 
             return try {
                 val cr = appContext.contentResolver
@@ -178,8 +185,8 @@ object ZenRuleManager {
                     GrayscaleOperationResult(
                         success = true,
                         isEnabled = true,
-                        message = if (coreTimerArmed) {
-                            "Greyscale ON (LOCKED ON until Core Timer expires)."
+                        message = if (effectivelyLocked) {
+                            "Greyscale ON (LOCKED ON · ${ShieldCardLockMath.lockReasonLabel(cardLockArmed, coreTimerArmed)})."
                         } else {
                             "Greyscale ON via Colour correction."
                         }
@@ -230,12 +237,17 @@ object ZenRuleManager {
     /**
      * Re-asserts Colour Correction Grayscale (`accessibility_display_daltonizer = 0`,
      * `accessibility_display_daltonizer_enabled = 1`) whenever Grayscale is desired ON
-     * and the Monotonic Core Timer is armed.
+     * and either the Zen card CooldownManager timer or the Monotonic Core Timer is armed.
      */
     fun reconcileGrayscaleIfLocked(context: Context): Boolean {
         val appContext = context.applicationContext
         if (!WatchdogPreferences.isGrayscaleEnabledDirectBoot(appContext)) return false
-        if (!WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)) return false
+        val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+            appContext,
+            CooldownManager.LOCK_KEY_ZEN_GRAYSCALE
+        )
+        val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
+        if (!ShieldCardLockMath.isEffectivelyLocked(cardLockArmed, coreTimerArmed)) return false
         return runCatching {
             val cr = appContext.contentResolver
             Settings.Secure.putInt(cr, SECURE_KEY_DALTONIZER, DALTONIZER_MODE_GRAYSCALE)
@@ -380,16 +392,22 @@ object ZenRuleManager {
         val appContext = context.applicationContext
         val currentlyEnabled = isZenActive(appContext)
         val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
-        val decision = ResetTimerMath.evaluateCoreTimerLockedToggle(
+        val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+            appContext,
+            CooldownManager.LOCK_KEY_ZEN_GRAYSCALE
+        )
+        val decision = ShieldCardLockMath.evaluateToggle(
             currentlyEnabled = currentlyEnabled,
             requestedEnabled = false,
+            cardCooldownLockArmed = cardLockArmed,
             coreTimerArmed = coreTimerArmed,
             forceEmergencyClear = forceEmergencyClear
         )
-        if (decision == CoreTimerToggleDecision.REJECT_CORE_TIMER_LOCKED) {
+        if (decision == ShieldMutationDecision.REJECT_LOCKED) {
+            val reason = ShieldCardLockMath.lockReasonLabel(cardLockArmed, coreTimerArmed)
             return failureResult(
                 ZenRuleStatus.CORE_TIMER_LOCKED,
-                "Zen DND is LOCKED ON until the Monotonic Core Timer expires."
+                "Zen DND is LOCKED ON ($reason)."
             )
         }
 

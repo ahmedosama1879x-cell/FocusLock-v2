@@ -30,8 +30,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.focuslock.app.BrowserDnsPolicyManager
+import com.focuslock.app.CooldownManager
 import com.focuslock.app.HistoryAccountabilityLockState
 import com.focuslock.app.WatchdogPreferences
+import com.focuslock.app.domain.ShieldCardLockMath
 import com.focuslock.app.ui.components.TacticalCard
 import com.focuslock.app.ui.theme.HudMood
 import com.focuslock.app.ui.theme.LocalTacticalPalette
@@ -44,18 +46,25 @@ import kotlinx.coroutines.withContext
 private val HistoryCardShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Standard Core-Timer-locked History Accountability toggle card:
- * - Free to toggle ON or OFF when the Monotonic Core Timer is disarmed.
- * - Upward-only tighten when the Monotonic Core Timer is armed (can turn ON, cannot turn OFF
- *   until the Core Timer expires, showing the standard LOCKED ON badge).
+ * Per-card CooldownManager + Core Timer OR-gated History Accountability card:
+ * - Free to toggle ON or OFF when both card lock timer and Core Timer are disarmed.
+ * - Upward-only tighten while EITHER card CooldownManager timer OR Core Timer is armed.
  */
 @Composable
 internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boolean) {
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val lockState = remember { mutableStateOf(HistoryAccountabilityLockState()) }
+    val refreshTick = remember { mutableStateOf(0) }
     val busyState = remember { mutableStateOf(false) }
     val feedbackState = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    fun refreshState() {
+        scope.launch(Dispatchers.IO) {
+            val refreshed = BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
+            withContext(Dispatchers.Main) { lockState.value = refreshed }
+        }
+    }
 
     LaunchedEffect(appContext, isDeviceOwner) {
         lockState.value = withContext(Dispatchers.IO) {
@@ -66,10 +75,8 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
     DisposableEffect(lifecycleOwner, appContext) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                scope.launch(Dispatchers.IO) {
-                    val refreshed = BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
-                    withContext(Dispatchers.Main) { lockState.value = refreshed }
-                }
+                refreshTick.value += 1
+                refreshState()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -84,23 +91,24 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
                 WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
             }
             if (!stillArmed) {
-                val refreshed = withContext(Dispatchers.IO) {
+                lockState.value = withContext(Dispatchers.IO) {
                     BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
                 }
-                lockState.value = refreshed
                 break
             }
         }
     }
 
-    val isPolicyArmed = isDeviceOwner && lockState.value.isPolicyArmed
-    val isCoreTimerArmed = lockState.value.isCoreTimerArmed
-    val isLockedOn = isPolicyArmed && isCoreTimerArmed
+    val current = lockState.value
+    val isPolicyArmed = isDeviceOwner && current.isPolicyArmed
+    val isEffectivelyLocked = current.isEffectivelyLocked
+    val isLockedOn = isPolicyArmed && isEffectivelyLocked
+    val lockReason = ShieldCardLockMath.lockReasonLabel(current.isCardLockArmed, current.isCoreTimerArmed)
     val switchEnabled = isDeviceOwner && !busyState.value && !isLockedOn
 
     val mood = when {
         !isDeviceOwner -> HudMood.RESET
-        isLockedOn -> HudMood.LOCKED
+        isLockedOn || current.isCardLockArmed -> HudMood.LOCKED
         isPolicyArmed -> HudMood.FOCUS
         else -> HudMood.READY
     }
@@ -109,14 +117,15 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
         !isDeviceOwner -> "NOT DEVICE OWNER"
         isLockedOn -> "LOCKED ON"
         isPolicyArmed -> "ARMED"
+        current.isCardLockArmed -> "CARD LOCKED"
         else -> "OFF"
     }
-    val badgeColor = if (isLockedOn) TacticalTokens.AccentLocked else accent
+    val badgeColor = if (isLockedOn || current.isCardLockArmed) TacticalTokens.AccentLocked else accent
 
     TacticalCard(
         mood = mood,
         containerColor = TacticalTokens.BgSurface,
-        borderColor = if (isLockedOn) TacticalTokens.AccentLocked.copy(alpha = 0.55f) else TacticalTokens.BorderHairline,
+        borderColor = if (isLockedOn || current.isCardLockArmed) TacticalTokens.AccentLocked.copy(alpha = 0.55f) else TacticalTokens.BorderHairline,
         contentPadding = PaddingValues(TacticalTokens.CardPadding)
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {
@@ -124,7 +133,7 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
                 title = "HISTORY ACCOUNTABILITY",
                 badge = badge,
                 accent = accent,
-                lockedIcon = isLockedOn || isPolicyArmed,
+                lockedIcon = isLockedOn || isPolicyArmed || current.isCardLockArmed,
                 badgeColor = badgeColor
             )
             Row(
@@ -144,9 +153,9 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
                     Text(
                         text = when {
                             !isDeviceOwner -> "Device Owner inactive"
-                            isLockedOn -> "LOCKED ON · Core Timer active"
+                            isLockedOn -> "LOCKED ON · $lockReason"
                             isPolicyArmed -> "Chrome, Google App & GMS guarded"
-                            isCoreTimerArmed -> "Core Timer active · toggle ON to lock"
+                            isEffectivelyLocked -> "$lockReason active · toggle ON to lock"
                             else -> "History + Gemini-safe guard"
                         },
                         color = if (isLockedOn) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
@@ -158,7 +167,7 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
                     )
                     Text(
                         text = if (isLockedOn) {
-                            "Cannot disable until Monotonic Core Timer expires."
+                            "Cannot disable while $lockReason is armed."
                         } else {
                             "Chrome Incognito/Guest/Delete OFF · Blocks myactivity, Chrome History & Google App (Gemini safe)."
                         },
@@ -195,6 +204,14 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
                     }
                 )
             }
+            ShieldCardTimerBar(
+                appContext = appContext,
+                lockKey = CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY,
+                accent = accent,
+                enabled = isDeviceOwner && !busyState.value,
+                refreshSignal = refreshTick.value,
+                onStateChanged = { refreshState() }
+            )
             ShieldFeedbackLine(feedbackState.value)
         }
     }

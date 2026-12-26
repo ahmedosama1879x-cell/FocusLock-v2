@@ -84,6 +84,7 @@ import com.focuslock.app.domain.PrivateDnsMode
 import com.focuslock.app.ui.BehaviorGuardSection
 import com.focuslock.app.ui.CockpitOverviewSection
 import com.focuslock.app.ui.QuickBlockSection
+import com.focuslock.app.ui.SelfUpdatePanel
 import com.focuslock.app.ui.ShieldsControlSection
 import com.focuslock.app.ui.components.PixelCrownSprite
 import com.focuslock.app.ui.components.PixelLockSprite
@@ -762,7 +763,10 @@ private val HIGH_IMPACT_RATCHET_KEYS: Set<String> = setOf(
 private fun lockDisplayTitle(lockKey: String): String {
     return when (lockKey) {
         CooldownManager.LOCK_KEY_INSTALL -> "Global Install Lock"
+        CooldownManager.LOCK_KEY_SELF_UPDATE -> "FocusLock Self-Update Lock"
+        CooldownManager.LOCK_KEY_APP_STORES -> "Google Play & App Stores Lock"
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> "Block APK Sideloading"
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL -> "FocusLock Uninstall Lock (Self-Protection)"
         CooldownManager.LOCK_KEY_UNINSTALL -> "Global Uninstall Lock"
         CooldownManager.LOCK_KEY_BOOT_SHIELD -> "Boot Shield (20s on Boot)"
         CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT -> "Hide Boot Shield Exit Button"
@@ -805,7 +809,10 @@ private fun batchExecutionOrder(lockKey: String): Int {
         CooldownManager.LOCK_KEY_OVERLAY_GUARD -> 57
         CooldownManager.LOCK_KEY_ASSIST_KEYGUARD -> 58
         CooldownManager.LOCK_KEY_OEM_ESCAPE -> 59
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL -> 61
+        CooldownManager.LOCK_KEY_APP_STORES -> 63
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> 65
+        CooldownManager.LOCK_KEY_SELF_UPDATE -> 67
         CooldownManager.LOCK_KEY_APPS_CONTROL -> 95
         CooldownManager.LOCK_KEY_ADB -> 100
         else -> 60
@@ -813,6 +820,9 @@ private fun batchExecutionOrder(lockKey: String): Int {
 }
 
 private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
+    runCatching { SystemPolicyManager.reconcileInstallLockRestriction(appContext) }
+    runCatching { AppStoreLockManager.sweepAndEnforceIfArmed(appContext) }
+    runCatching { BrowserDnsPolicyManager.reconcileChromeDownloadRestrictionsIfActive(appContext) }
     val autoSuspendedBrowsers = BrowserDnsPolicyManager.sweepAndEnforceSecondaryBrowsersIfArmed(appContext)
     val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
     val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
@@ -830,8 +840,8 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
     val initialPending = CooldownManager.getAllPendingCooldowns(appContext)
     var prunedOrphan = false
     for (pendingKey in initialPending.keys) {
-        if (CooldownManager.isAppLockKey(pendingKey)) {
-            // Never prune per-app SUSPEND timers during LOCKS snapshot load
+        if (CooldownManager.isAppLockKey(pendingKey) || CooldownManager.isShieldCardLockKey(pendingKey)) {
+            // Never prune per-app SUSPEND or VAULT Shield card timers during LOCKS snapshot load
             continue
         }
         if (pendingKey == CooldownManager.LOCK_KEY_RECOVERY_KEY) {
@@ -846,7 +856,8 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
             val isPrefBackedKey = pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD ||
                 pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT ||
                 pendingKey == CooldownManager.LOCK_KEY_WATCHDOG ||
-                pendingKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
+                pendingKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD ||
+                pendingKey == CooldownManager.LOCK_KEY_SELF_UPDATE
             if (!activeKeys.contains(pendingKey) && (isOwner || isPrefBackedKey)) {
                 CooldownManager.cancelCooldown(appContext, pendingKey)
                 CooldownManager.clearArmedDuration(appContext, pendingKey)
@@ -997,11 +1008,38 @@ private fun armLockKeyOnIo(
             )
         }
 
+        CooldownManager.LOCK_KEY_SELF_UPDATE -> {
+            val res = SystemPolicyManager.setSelfUpdateLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isSelfUpdateLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_APP_STORES -> {
+            val res = SystemPolicyManager.setAppStoresLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isAppStoresLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> {
             val res = SystemPolicyManager.setUnknownSourcesLock(appContext, true)
             LockMutationOutcome(
                 success = res.success,
                 verifiedArmed = res.status.isUnknownSourcesLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL -> {
+            val res = SystemPolicyManager.setSelfUninstallLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isSelfUninstallLockArmed,
                 errorMessage = res.errorMessage
             )
         }
@@ -1268,9 +1306,24 @@ private fun unlockLockKeyOnIo(
             (!res.status.isInstallLockArmed) to (res.errorMessage ?: "Failed to unlock Global Install Lock")
         }
 
+        CooldownManager.LOCK_KEY_SELF_UPDATE -> {
+            val res = SystemPolicyManager.setSelfUpdateLock(appContext, false)
+            (!res.status.isSelfUpdateLockArmed) to (res.errorMessage ?: "Failed to unlock FocusLock Self-Update Lock")
+        }
+
+        CooldownManager.LOCK_KEY_APP_STORES -> {
+            val res = SystemPolicyManager.setAppStoresLock(appContext, false)
+            (!res.status.isAppStoresLockArmed) to (res.errorMessage ?: "Failed to unlock Google Play & App Stores Lock")
+        }
+
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> {
             val res = SystemPolicyManager.setUnknownSourcesLock(appContext, false)
             (!res.status.isUnknownSourcesLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock APK Sideloading Lock")
+        }
+
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL -> {
+            val res = SystemPolicyManager.setSelfUninstallLock(appContext, false)
+            (!res.status.isSelfUninstallLockArmed) to (res.errorMessage ?: "Failed to unlock FocusLock Uninstall Lock")
         }
 
         CooldownManager.LOCK_KEY_UNINSTALL -> {
@@ -4388,7 +4441,10 @@ private fun LocksTab(
     val installSideloadKeys = remember {
         setOf(
             CooldownManager.LOCK_KEY_INSTALL,
+            CooldownManager.LOCK_KEY_SELF_UPDATE,
+            CooldownManager.LOCK_KEY_APP_STORES,
             CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
+            CooldownManager.LOCK_KEY_SELF_UNINSTALL,
             CooldownManager.LOCK_KEY_UNINSTALL
         )
     }
@@ -4439,6 +4495,16 @@ private fun LocksTab(
         val prefMs = preferredDurations[lockKey]
             ?: CooldownManager.defaultDurationForLockKey(lockKey)
         val extra: (@Composable () -> Unit)? = when (lockKey) {
+            CooldownManager.LOCK_KEY_SELF_UPDATE -> {
+                {
+                    SelfUpdatePanel(
+                        isSelfUpdateLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isDeviceOwner = isDeviceOwner,
+                        isBusy = isCardBusy
+                    )
+                }
+            }
+
             CooldownManager.LOCK_KEY_COMPANION_SHIELD -> {
                 {
                     CompanionShieldConfigPanel(

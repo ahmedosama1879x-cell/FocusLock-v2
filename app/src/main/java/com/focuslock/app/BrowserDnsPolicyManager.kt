@@ -19,8 +19,10 @@ import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import androidx.compose.runtime.Immutable
-import com.focuslock.app.domain.CoreTimerToggleDecision
-import com.focuslock.app.domain.ResetTimerMath
+import com.focuslock.app.domain.ChromeDownloadPolicySpec
+import com.focuslock.app.domain.SelfUpdateVerifyMath
+import com.focuslock.app.domain.ShieldCardLockMath
+import com.focuslock.app.domain.ShieldMutationDecision
 import com.focuslock.app.domain.UrlBlocklistMath
 import org.json.JSONArray
 import org.json.JSONObject
@@ -30,18 +32,26 @@ import java.util.Locale
 data class HistoryAccountabilityLockState(
     val isPolicyArmed: Boolean = false,
     val isCoreTimerArmed: Boolean = false,
-    val coreTimerRemainingMs: Long = 0L
+    val coreTimerRemainingMs: Long = 0L,
+    val isCardLockArmed: Boolean = false
 ) {
-    val isLockedOn: Boolean get() = isPolicyArmed && isCoreTimerArmed
+    val isEffectivelyLocked: Boolean
+        get() = ShieldCardLockMath.isEffectivelyLocked(isCardLockArmed, isCoreTimerArmed)
+
+    val isLockedOn: Boolean get() = isPolicyArmed && isEffectivelyLocked
 }
 
 @Immutable
 data class CustomUrlBlocklistState(
     val adultGameHubsEnabled: Boolean = false,
     val customEntries: List<String> = emptyList(),
-    val isCoreTimerArmed: Boolean = false
+    val isCoreTimerArmed: Boolean = false,
+    val isCardLockArmed: Boolean = false
 ) {
-    val isPresetLockedOn: Boolean get() = adultGameHubsEnabled && isCoreTimerArmed
+    val isEffectivelyLocked: Boolean
+        get() = ShieldCardLockMath.isEffectivelyLocked(isCardLockArmed, isCoreTimerArmed)
+
+    val isPresetLockedOn: Boolean get() = adultGameHubsEnabled && isEffectivelyLocked
     val effectiveRuleCount: Int
         get() = UrlBlocklistMath.mergeEffectiveUrlBlocklist(
             historyEntries = emptyList(),
@@ -164,6 +174,8 @@ object BrowserDnsPolicyManager {
     private const val CHROME_PREF_SAFE_BROWSING_LEVEL = "SafeBrowsingProtectionLevel"
     private const val CHROME_PREF_HTTPS_ONLY_MODE = "HttpsOnlyMode"
     private const val CHROME_PREF_DOWNLOAD_RESTRICTIONS = "DownloadRestrictions"
+    private const val CHROME_PREF_EXEMPT_DOMAIN_FILETYPE_PAIRS =
+        "ExemptDomainFileTypePairsFromFileTypeDownloadWarnings"
     private const val CHROME_PREF_DEFAULT_POPUPS = "DefaultPopupsSetting"
     private const val CHROME_PREF_BUILTIN_DNS_CLIENT = "BuiltInDnsClientEnabled"
     private const val CHROME_PREF_SYNC_DISABLED = "SyncDisabled"
@@ -1275,11 +1287,32 @@ object BrowserDnsPolicyManager {
             bundle.getInt(CHROME_PREF_INCOGNITO_MODE, -1) == 1
     }
 
+    private fun computeCurrentChromeDownloadPolicy(appContext: Context): ChromeDownloadPolicySpec {
+        val um = appContext.getSystemService(UserManager::class.java)
+        val globalInstallArmed = WatchdogPreferences.isInstallLockEnabledDirectBoot(appContext) ||
+            runCatching { um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_APPS) == true }.getOrDefault(false)
+        val unknownSourcesArmed = WatchdogPreferences.isUnknownSourcesLockEnabledDirectBoot(appContext) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                runCatching {
+                    um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY) == true
+                }.getOrDefault(false))
+        val selfUpdateArmed = WatchdogPreferences.isSelfUpdateLockEnabledDirectBoot(appContext)
+        return SelfUpdateVerifyMath.computeChromeDownloadPolicy(
+            globalInstallLockArmed = globalInstallArmed,
+            unknownSourcesLockArmed = unknownSourcesArmed,
+            selfUpdateLockArmed = selfUpdateArmed
+        )
+    }
+
     private fun buildChromeRestrictionsBundle(
         config: ChromePolicyConfig,
         includeAccountGuard: Boolean = false,
         extraBlocklist: List<String> = emptyList(),
-        includeHistoryAccountability: Boolean = false
+        includeHistoryAccountability: Boolean = false,
+        downloadPolicy: ChromeDownloadPolicySpec = ChromeDownloadPolicySpec(
+            downloadRestrictions = SelfUpdateVerifyMath.CHROME_DOWNLOAD_RESTRICTIONS_NONE,
+            exemptDomainFileTypePairsJson = SelfUpdateVerifyMath.GITHUB_ARTIFACT_DOWNLOAD_EXEMPTIONS_JSON
+        )
     ): Bundle {
         val normalized = normalizeConfig(config)
         val effectiveBlocklist = buildEffectiveChromeBlocklist(normalized, extraBlocklist)
@@ -1301,7 +1334,10 @@ object BrowserDnsPolicyManager {
             putBoolean(CHROME_PREF_SEARCH_SUGGEST, false)
             putInt(CHROME_PREF_SAFE_BROWSING_LEVEL, 1)
             putString(CHROME_PREF_HTTPS_ONLY_MODE, "force_balanced_enabled")
-            putInt(CHROME_PREF_DOWNLOAD_RESTRICTIONS, 1)
+            putInt(CHROME_PREF_DOWNLOAD_RESTRICTIONS, downloadPolicy.downloadRestrictions)
+            if (!downloadPolicy.exemptDomainFileTypePairsJson.isNullOrBlank()) {
+                putString(CHROME_PREF_EXEMPT_DOMAIN_FILETYPE_PAIRS, downloadPolicy.exemptDomainFileTypePairsJson)
+            }
             putInt(CHROME_PREF_DEFAULT_POPUPS, 2)
             putBoolean(CHROME_PREF_BUILTIN_DNS_CLIENT, false)
             putBoolean(CHROME_PREF_SYNC_DISABLED, true)
@@ -1331,7 +1367,11 @@ object BrowserDnsPolicyManager {
         admin: ComponentName,
         expectedConfig: ChromePolicyConfig,
         expectAccountGuard: Boolean = false,
-        extraBlocklist: List<String> = emptyList()
+        extraBlocklist: List<String> = emptyList(),
+        expectedDownloadPolicy: ChromeDownloadPolicySpec = ChromeDownloadPolicySpec(
+            downloadRestrictions = SelfUpdateVerifyMath.CHROME_DOWNLOAD_RESTRICTIONS_NONE,
+            exemptDomainFileTypePairsJson = SelfUpdateVerifyMath.GITHUB_ARTIFACT_DOWNLOAD_EXEMPTIONS_JSON
+        )
     ): Boolean {
         val applied = runCatching { dpm.getApplicationRestrictions(admin, CHROME_PACKAGE) }
             .getOrNull() ?: return false
@@ -1342,6 +1382,12 @@ object BrowserDnsPolicyManager {
             applied.getInt(CHROME_PREF_BROWSER_SIGNIN, -1) == 2
         } else {
             !applied.containsKey(CHROME_PREF_BROWSER_SIGNIN)
+        }
+        val expectedExempt = expectedDownloadPolicy.exemptDomainFileTypePairsJson
+        val exemptMatches = if (expectedExempt.isNullOrBlank()) {
+            !applied.containsKey(CHROME_PREF_EXEMPT_DOMAIN_FILETYPE_PAIRS)
+        } else {
+            applied.getString(CHROME_PREF_EXEMPT_DOMAIN_FILETYPE_PAIRS) == expectedExempt
         }
         return applied.getInt(CHROME_PREF_INCOGNITO_MODE, -1) == 1 &&
             applied.getString(CHROME_PREF_DOH_MODE) == "off" &&
@@ -1356,13 +1402,62 @@ object BrowserDnsPolicyManager {
             !applied.getBoolean(CHROME_PREF_SEARCH_SUGGEST, true) &&
             applied.getInt(CHROME_PREF_SAFE_BROWSING_LEVEL, -1) == 1 &&
             applied.getString(CHROME_PREF_HTTPS_ONLY_MODE) == "force_balanced_enabled" &&
-            applied.getInt(CHROME_PREF_DOWNLOAD_RESTRICTIONS, -1) == 1 &&
+            applied.getInt(CHROME_PREF_DOWNLOAD_RESTRICTIONS, -1) == expectedDownloadPolicy.downloadRestrictions &&
+            exemptMatches &&
             applied.getInt(CHROME_PREF_DEFAULT_POPUPS, -1) == 2 &&
             !applied.getBoolean(CHROME_PREF_BUILTIN_DNS_CLIENT, true) &&
             applied.getBoolean(CHROME_PREF_SYNC_DISABLED, false) &&
             accountGuardMatches &&
             actualBlocklist == expectedBlocklist &&
             actualAllowlist == expectedConfig.urlAllowlist
+    }
+
+    fun reconcileChromeDownloadRestrictionsIfActive(context: Context): Boolean {
+        val appContext = context.applicationContext
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) return false
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return false
+        if (!isPackageInstalled(appContext.packageManager, CHROME_PACKAGE)) return false
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        synchronized(chromePolicyLock) {
+            val previousBundle = runCatching { dpm.getApplicationRestrictions(admin, CHROME_PACKAGE) }.getOrNull()
+            val chromePolicyActive = isChromeRestrictionsBundleActive(previousBundle) ||
+                WatchdogPreferences.isChromePolicyLockEnabledDirectBoot(appContext)
+            if (!chromePolicyActive) return true
+            val config = normalizeConfig(loadChromePolicyConfig(appContext))
+            val accountGuardActive =
+                WatchdogPreferences.isChromeAccountGuardLockEnabledDirectBoot(appContext) ||
+                    isChromeAccountGuardBundleActive(previousBundle)
+            val historyActive = isHistoryAccountabilityActiveForMerge(appContext, previousBundle)
+            val extraBlocklist = computeMergedHistoryAndCustomUrls(
+                appContext = appContext,
+                includeHistoryAccountability = historyActive
+            )
+            val downloadPolicy = computeCurrentChromeDownloadPolicy(appContext)
+            val targetBundle = buildChromeRestrictionsBundle(
+                config = config,
+                includeAccountGuard = accountGuardActive,
+                extraBlocklist = extraBlocklist,
+                includeHistoryAccountability = historyActive,
+                downloadPolicy = downloadPolicy
+            )
+            return runCatching {
+                dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, targetBundle)
+                val ok = verifyChromeRestrictionsApplied(
+                    dpm = dpm,
+                    admin = admin,
+                    expectedConfig = config,
+                    expectAccountGuard = accountGuardActive,
+                    extraBlocklist = extraBlocklist,
+                    expectedDownloadPolicy = downloadPolicy
+                )
+                Log.i(
+                    TAG,
+                    "reconcileChromeDownloadRestrictionsIfActive: downloadRestrictions=${downloadPolicy.downloadRestrictions}, " +
+                        "githubExempt=${downloadPolicy.exemptDomainFileTypePairsJson != null}, verified=$ok"
+                )
+                ok
+            }.getOrDefault(false)
+        }
     }
 
     fun updateChromePolicyConfig(
@@ -1451,11 +1546,13 @@ object BrowserDnsPolicyManager {
                         appContext = appContext,
                         includeHistoryAccountability = historyActive
                     )
+                    val downloadPolicy = computeCurrentChromeDownloadPolicy(appContext)
                     val bundle = buildChromeRestrictionsBundle(
                         config = proposed,
                         includeAccountGuard = accountGuardActive,
                         extraBlocklist = extraBlocklist,
-                        includeHistoryAccountability = historyActive
+                        includeHistoryAccountability = historyActive,
+                        downloadPolicy = downloadPolicy
                     )
                     dpm.setApplicationRestrictions(admin, CHROME_PACKAGE, bundle)
                     val verified = verifyChromeRestrictionsApplied(
@@ -1463,7 +1560,8 @@ object BrowserDnsPolicyManager {
                         admin = admin,
                         expectedConfig = proposed,
                         expectAccountGuard = accountGuardActive,
-                        extraBlocklist = extraBlocklist
+                        extraBlocklist = extraBlocklist,
+                        expectedDownloadPolicy = downloadPolicy
                     )
                     if (!verified) {
                         runCatching {
@@ -1474,7 +1572,8 @@ object BrowserDnsPolicyManager {
                                     config = current,
                                     includeAccountGuard = accountGuardActive,
                                     extraBlocklist = extraBlocklist,
-                                    includeHistoryAccountability = historyActive
+                                    includeHistoryAccountability = historyActive,
+                                    downloadPolicy = downloadPolicy
                                 )
                             )
                         }
@@ -1571,6 +1670,7 @@ object BrowserDnsPolicyManager {
                         appContext = appContext,
                         includeHistoryAccountability = historyActive
                     )
+                    val downloadPolicy = computeCurrentChromeDownloadPolicy(appContext)
                     dpm.setApplicationRestrictions(
                         admin,
                         CHROME_PACKAGE,
@@ -1578,7 +1678,8 @@ object BrowserDnsPolicyManager {
                             config = config,
                             includeAccountGuard = accountGuardActive,
                             extraBlocklist = extraBlocklist,
-                            includeHistoryAccountability = historyActive
+                            includeHistoryAccountability = historyActive,
+                            downloadPolicy = downloadPolicy
                         )
                     )
                     val verified = verifyChromeRestrictionsApplied(
@@ -1586,7 +1687,8 @@ object BrowserDnsPolicyManager {
                         admin = admin,
                         expectedConfig = config,
                         expectAccountGuard = accountGuardActive,
-                        extraBlocklist = extraBlocklist
+                        extraBlocklist = extraBlocklist,
+                        expectedDownloadPolicy = downloadPolicy
                     )
                     if (!verified) {
                         runCatching {
@@ -1722,12 +1824,14 @@ object BrowserDnsPolicyManager {
             } else {
                 null
             }
+            val downloadPolicy = computeCurrentChromeDownloadPolicy(appContext)
             val targetBundle = if (chromePolicyActive && config != null) {
                 buildChromeRestrictionsBundle(
                     config = config,
                     includeAccountGuard = accountGuardEnabled,
                     extraBlocklist = extraBlocklist,
-                    includeHistoryAccountability = historyActive
+                    includeHistoryAccountability = historyActive,
+                    downloadPolicy = downloadPolicy
                 )
             } else {
                 buildNonPolicyChromeBundle(
@@ -1747,7 +1851,8 @@ object BrowserDnsPolicyManager {
                         admin = admin,
                         expectedConfig = config,
                         expectAccountGuard = accountGuardEnabled,
-                        extraBlocklist = extraBlocklist
+                        extraBlocklist = extraBlocklist,
+                        expectedDownloadPolicy = downloadPolicy
                     )
                     accountGuardEnabled -> isChromeAccountGuardBundleActive(applied)
                     else -> !isChromeAccountGuardBundleActive(applied)
@@ -2159,10 +2264,15 @@ object BrowserDnsPolicyManager {
         WatchdogPreferences.clearLegacyHistoryLockTimerDirectBoot(appContext)
         val armed = isHistoryAccountabilityLockActive(appContext)
         val coreRemainingMs = WatchdogPreferences.getCoreTimerRemainingMsDirectBoot(appContext)
+        val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+            appContext,
+            CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY
+        )
         return HistoryAccountabilityLockState(
             isPolicyArmed = armed,
             isCoreTimerArmed = coreRemainingMs > 0L,
-            coreTimerRemainingMs = coreRemainingMs
+            coreTimerRemainingMs = coreRemainingMs,
+            isCardLockArmed = cardLockArmed
         )
     }
 
@@ -2230,18 +2340,24 @@ object BrowserDnsPolicyManager {
             }.getOrNull() ?: Bundle()
             val wasArmed = isHistoryAccountabilityBundleActive(previousBundle, requireAllUrls = false)
             val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
+            val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+                appContext,
+                CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY
+            )
 
-            val toggleDecision = ResetTimerMath.evaluateCoreTimerLockedToggle(
+            val toggleDecision = ShieldCardLockMath.evaluateToggle(
                 currentlyEnabled = wasArmed,
                 requestedEnabled = enabled,
+                cardCooldownLockArmed = cardLockArmed,
                 coreTimerArmed = coreTimerArmed,
                 forceEmergencyClear = forceEmergencyClear
             )
-            if (toggleDecision == CoreTimerToggleDecision.REJECT_CORE_TIMER_LOCKED) {
+            if (toggleDecision == ShieldMutationDecision.REJECT_LOCKED) {
+                val reason = ShieldCardLockMath.lockReasonLabel(cardLockArmed, coreTimerArmed)
                 return BrowserDnsMutationResult(
                     success = false,
                     isArmed = true,
-                    errorMessage = "History Accountability is LOCKED ON until the Monotonic Core Timer expires."
+                    errorMessage = "History Accountability is LOCKED ON ($reason)."
                 )
             }
 
@@ -2349,7 +2465,11 @@ object BrowserDnsPolicyManager {
         return CustomUrlBlocklistState(
             adultGameHubsEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext),
             customEntries = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext),
-            isCoreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
+            isCoreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext),
+            isCardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+                appContext,
+                CooldownManager.LOCK_KEY_URL_BLOCKLIST
+            )
         )
     }
 
@@ -2372,14 +2492,27 @@ object BrowserDnsPolicyManager {
         synchronized(chromePolicyLock) {
             val currentEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
             val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
-            if (!UrlBlocklistMath.canTogglePreset(currentEnabled, enabled, coreTimerArmed, forceEmergencyClear)) {
+            val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+                appContext,
+                CooldownManager.LOCK_KEY_URL_BLOCKLIST
+            )
+            val decision = ShieldCardLockMath.evaluateToggle(
+                currentlyEnabled = currentEnabled,
+                requestedEnabled = enabled,
+                cardCooldownLockArmed = cardLockArmed,
+                coreTimerArmed = coreTimerArmed,
+                forceEmergencyClear = forceEmergencyClear
+            )
+            if (decision == ShieldMutationDecision.REJECT_LOCKED) {
+                val reason = ShieldCardLockMath.lockReasonLabel(cardLockArmed, coreTimerArmed)
                 return BrowserDnsMutationResult(
                     success = false,
                     isArmed = true,
-                    errorMessage = "Adult-Game Hubs preset is LOCKED ON until the Monotonic Core Timer expires."
+                    errorMessage = "Adult-Game Hubs preset is LOCKED ON ($reason)."
                 )
             }
             val currentCustom = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(appContext)
+            val lockedNow = ShieldCardLockMath.isEffectivelyLocked(cardLockArmed, coreTimerArmed)
             return applyCustomUrlBlocklistLocked(
                 appContext = appContext,
                 dpm = dpm,
@@ -2387,7 +2520,7 @@ object BrowserDnsPolicyManager {
                 nextPresetEnabled = enabled,
                 nextCustomEntries = currentCustom,
                 successNotice = if (enabled) {
-                    if (coreTimerArmed) {
+                    if (lockedNow) {
                         "Adult-Game Hubs ON (${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} domains · LOCKED ON)."
                     } else {
                         "Adult-Game Hubs ON (${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} domains pushed to Chrome)."
@@ -2470,11 +2603,16 @@ object BrowserDnsPolicyManager {
 
         synchronized(chromePolicyLock) {
             val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
-            if (!UrlBlocklistMath.canRemoveEntry(coreTimerArmed, forceEmergencyClear)) {
+            val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+                appContext,
+                CooldownManager.LOCK_KEY_URL_BLOCKLIST
+            )
+            if (!ShieldCardLockMath.canRemoveUrlRule(cardLockArmed, coreTimerArmed, forceEmergencyClear)) {
+                val reason = ShieldCardLockMath.lockReasonLabel(cardLockArmed, coreTimerArmed)
                 return BrowserDnsMutationResult(
                     success = false,
                     isArmed = true,
-                    errorMessage = "Removals are LOCKED until the Monotonic Core Timer expires."
+                    errorMessage = "Removals are LOCKED ($reason)."
                 )
             }
             val currentPreset = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(appContext)
