@@ -328,4 +328,32 @@ class PrivateDnsPolicyMathTest {
         assertEquals(PrivateDnsReconcileAction.FLAG_TAMPER_AND_REAPPLY, atCap.action)
         assertTrue(atCap.isLockActive)
     }
+
+    @Test
+    fun extendLockUntilMillisAddsStrictlyOnTopOfRemainingTimeAndCapsAt30Days() {
+        val minute = 60L * 1_000L
+        // 1h 58m remaining + 2h extend -> 3h 58m (now + 238m), NEVER overwritten to now + 120m
+        val extended = PrivateDnsPolicyMath.extendLockUntilMillis(
+            existingLockUntilMillis = now + 118L * minute,
+            nowMillis = now,
+            addedDurationMillis = 120L * minute
+        )
+        assertEquals(now + 238L * minute, extended)
+
+        // Expired existing lock starts cleanly from now + addedDuration
+        val fromExpired = PrivateDnsPolicyMath.extendLockUntilMillis(
+            existingLockUntilMillis = now - 5_000L,
+            nowMillis = now,
+            addedDurationMillis = oneHourMs
+        )
+        assertEquals(now + oneHourMs, fromExpired)
+
+        // Extending beyond 30-day safety cap clamps at now + 30 days (no FOREVER)
+        val capped = PrivateDnsPolicyMath.extendLockUntilMillis(
+            existingLockUntilMillis = now + thirtyDaysMs - oneHourMs,
+            nowMillis = now,
+            addedDurationMillis = 6L * oneHourMs
+        )
+        assertEquals(now + thirtyDaysMs, capped)
+    }
 }

@@ -197,7 +197,7 @@ private fun CircadianBingeCard(appContext: Context, nowWallMs: Long, resumeTick:
                                 val res = UsageBehaviorMonitor.setBingeVelocityArmed(appContext, true)
                                 if (res.success) {
                                     val dur = armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_BINGE_VELOCITY)
-                                    "Binge Velocity locked (${CooldownManager.formatDurationShort(dur)})." to false
+                                    "Binge Velocity Timer Lock armed (${CooldownManager.formatDurationShort(dur)})." to false
                                 } else {
                                     res.message to true
                                 }

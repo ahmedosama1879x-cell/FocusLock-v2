@@ -391,4 +391,106 @@ class QuickBlockMathTest {
         assertEquals(setOf(youtubePkg), freshAfterExpiry.packages)
         assertEquals(minSession.endsAtElapsedMs, freshAfterExpiry.startedAtElapsedMs)
     }
+
+    @Test
+    fun mergeExternalActivationUnionsPackagesAndSetsUpwardOnlyExpiry() {
+        val minute = 60L * 1_000L
+        val now = 1_000_000L
+
+        // No active session -> starts fresh 15m QuickBlock session
+        val fresh = QuickBlockEngine.mergeExternalActivation(
+            existingSessions = emptyList(),
+            profileId = "dark_room_quick_block",
+            packages = setOf(youtubePkg),
+            nowElapsedMs = now,
+            requestedDurationMs = 15L * minute,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        assertEquals(1, fresh.size)
+        assertEquals(setOf(youtubePkg), fresh[0].packages)
+        assertEquals(now + 15L * minute, fresh[0].endsAtElapsedMs)
+
+        // Shorter existing session (5m left) -> merges packages and ratchets expiry up to now + 15m
+        val shorter = QuickBlockSession("manual_quick_block", setOf(chromePkg), now - 10L * minute, now + 5L * minute, QuickBlockSource.MANUAL)
+        val ratchetedUp = QuickBlockEngine.mergeExternalActivation(
+            existingSessions = listOf(shorter),
+            profileId = "dark_room_quick_block",
+            packages = setOf(youtubePkg, notebookPkg),
+            nowElapsedMs = now,
+            requestedDurationMs = 15L * minute,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        assertEquals(1, ratchetedUp.size)
+        assertEquals(setOf(chromePkg, youtubePkg, notebookPkg), ratchetedUp[0].packages)
+        assertEquals(now + 15L * minute, ratchetedUp[0].endsAtElapsedMs)
+
+        // Longer existing session (2h left) -> unions packages and NEVER shortens existing 2h expiry
+        val longer = QuickBlockSession("manual_quick_block", setOf(chromePkg), now - 2L * minute, now + 118L * minute, QuickBlockSource.MANUAL)
+        val preservedLong = QuickBlockEngine.mergeExternalActivation(
+            existingSessions = listOf(longer),
+            profileId = "dark_room_quick_block",
+            packages = setOf(youtubePkg),
+            nowElapsedMs = now,
+            requestedDurationMs = 15L * minute,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        assertEquals(1, preservedLong.size)
+        assertEquals(setOf(chromePkg, youtubePkg), preservedLong[0].packages)
+        assertEquals(now + 118L * minute, preservedLong[0].endsAtElapsedMs)
+    }
+
+    @Test
+    fun extendActiveAdditiveAddsStrictlyOnTopOfRemainingTimeAndCapsAt24Hours() {
+        val minute = 60L * 1_000L
+        val now = 200_000L
+        val active = QuickBlockSession(
+            profileId = "manual_quick_block",
+            packages = setOf(chromePkg, youtubePkg),
+            startedAtElapsedMs = now - 2L * minute,
+            endsAtElapsedMs = now + 118L * minute, // 1h 58m remaining
+            source = QuickBlockSource.MANUAL
+        )
+
+        // 1h 58m remaining + 2h extend -> MUST be 3h 58m (now + 238m), NEVER now + 120m
+        val extended = QuickBlockEngine.extendActiveAdditive(
+            existing = active,
+            profileId = "manual_quick_block",
+            additionalPackages = emptySet(),
+            nowElapsedMs = now,
+            addedDurationMs = 120L * minute,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals(now + 238L * minute, extended.endsAtElapsedMs)
+        assertEquals(238L * minute, QuickBlockEngine.remainingMs(extended, now))
+        assertEquals(setOf(chromePkg, youtubePkg), extended.packages)
+
+        // Extending multiple active sessions consolidates package union and adds strictly on top of max expiry
+        val second = QuickBlockSession("dark_room_quick_block", setOf(notebookPkg), now - minute, now + 15L * minute, QuickBlockSource.DARK_ROOM_GUARD)
+        val extendedMulti = QuickBlockEngine.extendSessionsAdditive(
+            existingSessions = listOf(active, second),
+            fallbackProfileId = "manual_quick_block",
+            additionalPackages = emptySet(),
+            nowElapsedMs = now,
+            addedDurationMs = 30L * minute,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals(1, extendedMulti.size)
+        assertEquals(setOf(chromePkg, youtubePkg, notebookPkg), extendedMulti[0].packages)
+        assertEquals(now + 148L * minute, extendedMulti[0].endsAtElapsedMs)
+
+        // Capped safely at 24h (no FOREVER) and survives codec round-trip without truncation
+        val nearCap = QuickBlockSession("manual_quick_block", setOf(youtubePkg), 10_000L, now + 23L * 60L * minute, QuickBlockSource.MANUAL)
+        val capped = QuickBlockEngine.extendActiveAdditive(
+            existing = nearCap,
+            profileId = "manual_quick_block",
+            additionalPackages = emptySet(),
+            nowElapsedMs = now,
+            addedDurationMs = 120L * minute,
+            source = QuickBlockSource.MANUAL
+        )
+        assertEquals(now + QuickBlockEngine.MAX_DURATION_MS, capped.endsAtElapsedMs)
+        val roundTripped = QuickBlockEngine.decodeSessions(QuickBlockEngine.encodeSessions(listOf(capped)))
+        assertEquals(1, roundTripped.size)
+        assertEquals(now + QuickBlockEngine.MAX_DURATION_MS, roundTripped[0].endsAtElapsedMs)
+    }
 }

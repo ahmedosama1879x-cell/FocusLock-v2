@@ -51,8 +51,10 @@ object ScheduleManager {
                 runCatching { BrowserDnsPolicyManager.reconcileChromeDownloadRestrictionsIfActive(appContext) }
                     .onFailure { Log.w(TAG, "reconcile[$reason]: chrome download policy reconcile failed", it) }
             }
-            runCatching { DarkRoomGuardManager.reconcileSuspensions(appContext, reason) }
-                .onFailure { Log.w(TAG, "reconcile[$reason]: dark-room suspension reconcile failed", it) }
+            runCatching { DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, reason) }
+                .onFailure { Log.w(TAG, "reconcile[$reason]: legacy dark-room suspension cleanup failed", it) }
+            runCatching { QuickBlockManager.reconcileActiveQuickBlocks(appContext) }
+                .onFailure { Log.w(TAG, "reconcile[$reason]: quick-block reconcile failed", it) }
             runCatching { DarkRoomGuardManager.syncLifecycle(appContext) }
                 .onFailure { Log.w(TAG, "reconcile[$reason]: dark-room lifecycle sync failed", it) }
 
@@ -95,8 +97,8 @@ object ScheduleManager {
                     } else {
                         emptySet()
                     }
-                    val darkRoomHeldPackages = DarkRoomEnforcementHelper.getActiveSuspendedPackages(appContext)
-                    val protectedFromUnsuspend = manualSuspendedPackages + browserLockHeldPackages + darkRoomHeldPackages
+                    val quickBlockHeldPackages = QuickBlockManager.getActivePackages(appContext)
+                    val protectedFromUnsuspend = manualSuspendedPackages + browserLockHeldPackages + quickBlockHeldPackages
                     val toUnsuspend = targetPackages - protectedFromUnsuspend
 
                     var unsuspendedCount = 0

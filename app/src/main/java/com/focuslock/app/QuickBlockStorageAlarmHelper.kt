@@ -1,0 +1,131 @@
+package com.focuslock.app
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.util.Log
+import com.focuslock.app.domain.QuickBlockEngine
+import com.focuslock.app.domain.QuickBlockReconcileMath
+import com.focuslock.app.domain.QuickBlockSession
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+internal data class StoredQuickBlockState(
+    val sessions: List<QuickBlockSession>,
+    val appliedPackages: Set<String>,
+    val savedBootCount: Int
+)
+
+/**
+ * Direct-Boot storage, `AlarmManager` (`ELAPSED_REALTIME_WAKEUP`) expiry scheduling,
+ * and live state-change notifications for [QuickBlockManager].
+ */
+internal object QuickBlockStorageAlarmHelper {
+
+    private const val TAG = QuickBlockManager.TAG
+    private const val DE_PREFS_NAME = "focuslock_quick_block_de"
+    private const val DE_KEY_SESSIONS = "active_sessions_v1"
+    private const val DE_KEY_APPLIED_PACKAGES = "applied_packages_v1"
+    private const val DE_KEY_BOOT_COUNT = "saved_boot_count_v1"
+    private const val REQUEST_CODE_QUICK_BLOCK_EXPIRE = 11_004
+    private const val EXPIRY_WAKE_BUFFER_MS = 250L
+
+    private val _stateVersion = MutableStateFlow(0L)
+    val stateVersion: StateFlow<Long> = _stateVersion.asStateFlow()
+
+    fun notifyStateChanged() {
+        _stateVersion.value = _stateVersion.value + 1L
+    }
+
+    private fun getDeviceProtectedPrefs(appContext: Context) =
+        appContext.createDeviceProtectedStorageContext()
+            .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun readState(appContext: Context): StoredQuickBlockState {
+        val prefs = getDeviceProtectedPrefs(appContext)
+        val sessions = QuickBlockEngine.decodeSessions(prefs.getString(DE_KEY_SESSIONS, null))
+        val applied = prefs.getStringSet(DE_KEY_APPLIED_PACKAGES, emptySet())
+            ?.asSequence()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            ?: emptySet()
+        val savedBootCount = prefs.getInt(DE_KEY_BOOT_COUNT, QuickBlockReconcileMath.BOOT_COUNT_UNSET)
+        return StoredQuickBlockState(sessions, applied, savedBootCount)
+    }
+
+    fun writeSessionsAndBootCount(
+        appContext: Context,
+        sessions: List<QuickBlockSession>,
+        bootCount: Int
+    ): Boolean {
+        val committed = getDeviceProtectedPrefs(appContext).edit()
+            .putString(DE_KEY_SESSIONS, QuickBlockEngine.encodeSessions(sessions))
+            .putInt(DE_KEY_BOOT_COUNT, bootCount)
+            .commit()
+        if (!committed) Log.e(TAG, "Failed to commit Quick Block sessions to Direct-Boot storage")
+        return committed
+    }
+
+    fun writeState(
+        appContext: Context,
+        sessions: List<QuickBlockSession>,
+        appliedPackages: Set<String>,
+        bootCount: Int
+    ): Boolean {
+        val committed = getDeviceProtectedPrefs(appContext).edit()
+            .putString(DE_KEY_SESSIONS, QuickBlockEngine.encodeSessions(sessions))
+            .putStringSet(DE_KEY_APPLIED_PACKAGES, HashSet(appliedPackages))
+            .putInt(DE_KEY_BOOT_COUNT, bootCount)
+            .commit()
+        if (!committed) Log.e(TAG, "Failed to commit Quick Block state to Direct-Boot storage")
+        return committed
+    }
+
+    fun syncExpiryAlarm(appContext: Context, activeSessions: List<QuickBlockSession>) {
+        val am = appContext.getSystemService(AlarmManager::class.java) ?: return
+        val pi = buildExpiryPendingIntent(appContext)
+        am.cancel(pi)
+        val nextExpiryElapsedMs = activeSessions.minOfOrNull { it.endsAtElapsedMs } ?: return
+        val triggerAtElapsedMs = if (Long.MAX_VALUE - nextExpiryElapsedMs < EXPIRY_WAKE_BUFFER_MS) {
+            Long.MAX_VALUE
+        } else {
+            nextExpiryElapsedMs + EXPIRY_WAKE_BUFFER_MS
+        }
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+        if (canExact) {
+            val ok = runCatching {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsedMs, pi)
+            }.isSuccess
+            if (ok) {
+                Log.i(TAG, "Scheduled exact Quick Block expiry alarm at elapsed=$triggerAtElapsedMs")
+                return
+            }
+        }
+        runCatching {
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsedMs, pi)
+            Log.i(TAG, "Scheduled inexact Quick Block expiry alarm at elapsed=$triggerAtElapsedMs")
+        }.onFailure { Log.w(TAG, "Failed scheduling Quick Block expiry alarm", it) }
+    }
+
+    fun cancelExpiryAlarm(appContext: Context) {
+        runCatching {
+            appContext.getSystemService(AlarmManager::class.java)?.cancel(buildExpiryPendingIntent(appContext))
+        }
+    }
+
+    private fun buildExpiryPendingIntent(appContext: Context): PendingIntent {
+        val intent = Intent(appContext, ScheduleAlarmReceiver::class.java).apply {
+            action = QuickBlockManager.ACTION_QUICK_BLOCK_EXPIRE
+        }
+        return PendingIntent.getBroadcast(
+            appContext,
+            REQUEST_CODE_QUICK_BLOCK_EXPIRE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+}

@@ -3,6 +3,7 @@ package com.focuslock.app
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.focuslock.app.domain.DarkRoomGuardMath
 import com.focuslock.app.domain.QuickBlockEngine
 import com.focuslock.app.domain.QuickBlockReconcileMath
 import com.focuslock.app.domain.QuickBlockReconcilePlan
@@ -10,6 +11,7 @@ import com.focuslock.app.domain.QuickBlockSession
 import com.focuslock.app.domain.QuickBlockSource
 import com.focuslock.app.domain.ScheduleMath
 import java.time.ZonedDateTime
+import kotlinx.coroutines.flow.StateFlow
 
 data class QuickBlockResult(
     val applied: Boolean,
@@ -34,33 +36,25 @@ data class ReconcileResult(
 )
 
 /**
- * Direct-Boot-safe Quick Block engine & suspension manager.
+ * Direct-Boot-safe Quick Block engine & suspension manager with automatic `AlarmManager` expiry.
  *
- * - Persists active [QuickBlockSession] entries and Quick-Block-owned applied packages
- *   in `DeviceProtectedStorage` (`createDeviceProtectedStorageContext()`).
- * - Enforces FocusLock's hard safety denylists (never suspending self, Phone/Settings/SystemUI,
- *   Play Store, `com.google.android.googlequicksearchbox`, active launchers/IMEs/WebView, or
- *   Chrome while `browser_lock` is armed).
- * - Strictly extend-only per profile (capped at [QuickBlockEngine.MAX_DURATION_MS] = 24h; no
- *   forever locks) with reboot-epoch pruning so a reboot never leaves a permanent stuck lock.
- * - Never unsuspends packages still locked by M11A overnight schedules, manual App Vault locks,
- *   `browser_lock`, or `oem_escape_lock`.
+ * - Enforces FocusLock hard safety denylists and non-clobbering ownership isolation.
+ * - Supports upward-only external merges (`activateExternalQuickBlock`, e.g. Dark-Room 15m)
+ *   and strictly additive manual extensions (`extendActiveQuickBlock`, capped at 24h; no FOREVER).
  */
 object QuickBlockManager {
 
     const val TAG = "FocusLockQuickBlock"
+    const val ACTION_QUICK_BLOCK_EXPIRE = "com.focuslock.app.action.QUICK_BLOCK_EXPIRE"
+    const val DARK_ROOM_QUICK_BLOCK_PROFILE_ID = "dark_room_quick_block"
+    const val MANUAL_QUICK_BLOCK_PROFILE_ID = "manual_quick_block"
 
-    private const val DE_PREFS_NAME = "focuslock_quick_block_de"
-    private const val DE_KEY_SESSIONS = "active_sessions_v1"
-    private const val DE_KEY_APPLIED_PACKAGES = "applied_packages_v1"
-    private const val DE_KEY_BOOT_COUNT = "saved_boot_count_v1"
+    val stateVersion: StateFlow<Long>
+        get() = QuickBlockStorageAlarmHelper.stateVersion
 
     private val managerLock = Any()
 
-    /**
-     * Starts or monotonically extends a Quick Block session for [profileId], persists
-     * updated sessions in Direct-Boot storage, and reconciles suspension immediately.
-     */
+    /** Starts or monotonically extends a Quick Block session for [profileId] (upward-only floor). */
     fun startOrExtendQuickBlock(
         context: Context,
         profileId: String,
@@ -72,197 +66,174 @@ object QuickBlockManager {
         val normalizedProfileId = profileId.trim()
         if (normalizedProfileId.isEmpty()) {
             Log.w(TAG, "startOrExtend: rejected blank profileId")
-            return QuickBlockResult(
-                applied = false,
-                session = null,
-                allowedPackages = emptySet(),
-                rejectedPackages = emptySet(),
-                reconcileResult = null,
-                message = "Profile ID must not be blank"
-            )
+            return QuickBlockResult(false, null, emptySet(), emptySet(), null, "Profile ID must not be blank")
         }
-
         synchronized(managerLock) {
             val browserLockArmed = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext)
             val extraProtected = collectExtraProtectedPackages(appContext)
-            val (allowedPackages, rejectedPackages) = QuickBlockReconcileMath.filterAllowedPackages(
-                requestedPackages = packages,
-                extraProtectedPackages = extraProtected,
-                browserLockArmed = browserLockArmed
-            )
-
-            if (allowedPackages.isEmpty()) {
-                Log.w(
-                    TAG,
-                    "startOrExtend: no allowed packages (rejected=${rejectedPackages.size})"
-                )
-                return QuickBlockResult(
-                    applied = false,
-                    session = null,
-                    allowedPackages = emptySet(),
-                    rejectedPackages = rejectedPackages,
-                    reconcileResult = null,
-                    message = "No eligible packages to Quick Block"
-                )
+            val (allowed, rejected) = QuickBlockReconcileMath.filterAllowedPackages(packages, extraProtected, browserLockArmed)
+            if (allowed.isEmpty()) {
+                return QuickBlockResult(false, null, emptySet(), rejected, null, "No eligible packages to Quick Block")
             }
-
             if (!AppSuspensionManager.isDeviceOwner(appContext)) {
-                Log.w(
-                    TAG,
-                    "startOrExtend: skipped (not Device Owner; allowed=${allowedPackages.size}, rejected=${rejectedPackages.size})"
-                )
-                return QuickBlockResult(
-                    applied = false,
-                    session = null,
-                    allowedPackages = allowedPackages,
-                    rejectedPackages = rejectedPackages,
-                    reconcileResult = null,
-                    message = "FocusLock is not set as Device Owner"
-                )
+                return QuickBlockResult(false, null, allowed, rejected, null, "FocusLock is not set as Device Owner")
             }
-
             val nowElapsedMs = SystemClock.elapsedRealtime()
-            val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
-            val stored = readStateLocked(appContext)
-            val (activeSessions, _) = QuickBlockReconcileMath.pruneForBootAndExpiry(
-                sessions = stored.sessions,
-                nowElapsedMs = nowElapsedMs,
-                savedBootCount = stored.savedBootCount,
-                currentBootCount = currentBootCount
-            )
-
-            val existing = activeSessions.firstOrNull {
-                it.profileId.trim() == normalizedProfileId
-            }
-            val updatedSession = QuickBlockEngine.startOrExtend(
-                existing = existing,
-                profileId = normalizedProfileId,
-                packages = allowedPackages,
-                nowElapsedMs = nowElapsedMs,
-                requestedDurationMs = durationMs,
-                source = source
-            )
-            val mergedSessions = QuickBlockReconcileMath.upsertSession(activeSessions, updatedSession)
-            writeSessionsAndBootCountLocked(appContext, mergedSessions, currentBootCount)
-
-            val reconcileResult = reconcileLocked(
-                appContext = appContext,
-                reason = "startOrExtend",
-                nowElapsedMs = nowElapsedMs,
-                currentBootCount = currentBootCount,
-                browserLockArmed = browserLockArmed,
-                extraProtected = extraProtected
-            )
-
-            val applied = reconcileResult.suspendedCount > 0 ||
-                reconcileResult.activePackages.isNotEmpty()
-            Log.i(
-                TAG,
-                "startOrExtend: applied=$applied, sessions=${reconcileResult.activeSessionCount}, " +
-                    "allowed=${allowedPackages.size}, rejected=${rejectedPackages.size}, " +
-                    "suspended=${reconcileResult.suspendedCount}, failed=${reconcileResult.failedCount}"
-            )
+            val bootCount = WatchdogPreferences.getCurrentBootCount(appContext)
+            val stored = QuickBlockStorageAlarmHelper.readState(appContext)
+            val (active, _) = QuickBlockReconcileMath.pruneForBootAndExpiry(stored.sessions, nowElapsedMs, stored.savedBootCount, bootCount)
+            val existing = active.firstOrNull { it.profileId.trim() == normalizedProfileId }
+            val updated = QuickBlockEngine.startOrExtend(existing, normalizedProfileId, allowed, nowElapsedMs, durationMs, source)
+            val merged = QuickBlockReconcileMath.upsertSession(active, updated)
+            QuickBlockStorageAlarmHelper.writeSessionsAndBootCount(appContext, merged, bootCount)
+            val rec = reconcileLocked(appContext, "startOrExtend", nowElapsedMs, bootCount, browserLockArmed, extraProtected)
+            val applied = rec.suspendedCount > 0 || rec.activePackages.isNotEmpty()
             return QuickBlockResult(
-                applied = applied,
-                session = updatedSession,
-                allowedPackages = allowedPackages,
-                rejectedPackages = rejectedPackages,
-                reconcileResult = reconcileResult,
-                message = if (reconcileResult.failedCount == 0) {
-                    "Quick Block active"
-                } else {
-                    "Quick Block active with ${reconcileResult.failedCount} package suspension error(s)"
-                }
+                applied, updated, allowed, rejected, rec,
+                if (rec.failedCount == 0) "Quick Block active" else "Quick Block active with ${rec.failedCount} package suspension error(s)"
             )
         }
     }
 
     /**
-     * Prunes expired/pre-reboot sessions and reconciles Device Owner package suspension
-     * without clobbering M11A schedules, App Vault locks, `browser_lock`, or `oem_escape_lock`.
+     * Clean, upward-only external entry point (used by Dark-Room Guard 15m enforcement):
+     * 1. Merges [packages] into QuickBlock's active blocked set (filtering denylist & protected packages).
+     * 2. Sets QuickBlock's expiry to `max(existingQuickBlockExpiryMs, nowMs + durationMs)` (capped at 24h).
+     * 3. Suspends packages via DPM + schedules `AlarmManager` expiry so Cockpit updates immediately and auto-unblocks.
      */
+    fun activateExternalQuickBlock(
+        context: Context,
+        packages: Set<String>,
+        durationMs: Long = DarkRoomGuardMath.ENFORCED_SUSPEND_DURATION_MS,
+        source: String = "DARK_ROOM"
+    ): QuickBlockResult {
+        val appContext = context.applicationContext
+        val qbSource = parseExternalSource(source)
+        val profileId = if (qbSource == QuickBlockSource.DARK_ROOM_GUARD) DARK_ROOM_QUICK_BLOCK_PROFILE_ID else MANUAL_QUICK_BLOCK_PROFILE_ID
+        synchronized(managerLock) {
+            val browserLockArmed = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext)
+            val extraProtected = collectExtraProtectedPackages(appContext, includeDarkRoomBenign = qbSource == QuickBlockSource.DARK_ROOM_GUARD)
+            val (rawAllowed, rawRejected) = QuickBlockReconcileMath.filterAllowedPackages(packages, extraProtected, browserLockArmed)
+            val allowed = rawAllowed.filterTo(LinkedHashSet()) { !it.startsWith("com.sec.android.") }
+            val rejected = rawRejected + (rawAllowed - allowed)
+            if (allowed.isEmpty()) {
+                Log.i(TAG, "activateExternal[$source]: no eligible packages (rejected=${rejected.size})")
+                return QuickBlockResult(false, null, emptySet(), rejected, null, "No eligible packages to Quick Block")
+            }
+            if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+                Log.w(TAG, "activateExternal[$source]: skipped (not Device Owner)")
+                return QuickBlockResult(false, null, allowed, rejected, null, "FocusLock is not set as Device Owner")
+            }
+            val nowElapsedMs = SystemClock.elapsedRealtime()
+            val bootCount = WatchdogPreferences.getCurrentBootCount(appContext)
+            val stored = QuickBlockStorageAlarmHelper.readState(appContext)
+            val (active, _) = QuickBlockReconcileMath.pruneForBootAndExpiry(stored.sessions, nowElapsedMs, stored.savedBootCount, bootCount)
+            val merged = QuickBlockEngine.mergeExternalActivation(active, profileId, allowed, nowElapsedMs, durationMs, qbSource)
+            QuickBlockStorageAlarmHelper.writeSessionsAndBootCount(appContext, merged, bootCount)
+            val rec = reconcileLocked(appContext, "external_$source", nowElapsedMs, bootCount, browserLockArmed, extraProtected)
+            val updated = merged.firstOrNull()
+            val applied = rec.suspendedCount > 0 || rec.activePackages.isNotEmpty()
+            Log.i(TAG, "activateExternal[$source]: applied=$applied, activePkgs=${rec.activePackages.size}, endsAt=${updated?.endsAtElapsedMs ?: 0L}")
+            return QuickBlockResult(
+                applied, updated, allowed, rejected, rec,
+                if (rec.failedCount == 0) "Quick Block active ($source)" else "Quick Block active with ${rec.failedCount} error(s)"
+            )
+        }
+    }
+
+    /**
+     * Strictly additive extension of an active Quick Block session:
+     * computes `newEndMs = min(max(existingEndMs, nowMs) + addedDurationMs, nowMs + 24h)`,
+     * unions [additionalPackages] without dropping already-locked apps, suspends new packages,
+     * and reschedules the active `AlarmManager` expiry alarm.
+     */
+    fun extendActiveQuickBlock(
+        context: Context,
+        addedDurationMs: Long,
+        additionalPackages: Set<String> = emptySet(),
+        profileId: String = MANUAL_QUICK_BLOCK_PROFILE_ID,
+        source: QuickBlockSource = QuickBlockSource.MANUAL
+    ): QuickBlockResult {
+        val appContext = context.applicationContext
+        val normalizedProfileId = profileId.trim().ifEmpty { MANUAL_QUICK_BLOCK_PROFILE_ID }
+        synchronized(managerLock) {
+            val browserLockArmed = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext)
+            val extraProtected = collectExtraProtectedPackages(appContext)
+            val (allowedAdd, rejectedAdd) = QuickBlockReconcileMath.filterAllowedPackages(additionalPackages, extraProtected, browserLockArmed)
+            if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+                return QuickBlockResult(false, null, allowedAdd, rejectedAdd, null, "FocusLock is not set as Device Owner")
+            }
+            val nowElapsedMs = SystemClock.elapsedRealtime()
+            val bootCount = WatchdogPreferences.getCurrentBootCount(appContext)
+            val stored = QuickBlockStorageAlarmHelper.readState(appContext)
+            val (active, _) = QuickBlockReconcileMath.pruneForBootAndExpiry(stored.sessions, nowElapsedMs, stored.savedBootCount, bootCount)
+            if (active.isEmpty() && allowedAdd.isEmpty()) {
+                return QuickBlockResult(false, null, emptySet(), rejectedAdd, null, "Select at least 1 eligible app to activate Quick Block")
+            }
+            val extended = QuickBlockEngine.extendSessionsAdditive(active, normalizedProfileId, allowedAdd, nowElapsedMs, addedDurationMs, source)
+            val updated = extended.first()
+            QuickBlockStorageAlarmHelper.writeSessionsAndBootCount(appContext, extended, bootCount)
+            val rec = reconcileLocked(appContext, "extendAdditive", nowElapsedMs, bootCount, browserLockArmed, extraProtected)
+            val applied = rec.suspendedCount > 0 || rec.activePackages.isNotEmpty()
+            Log.i(TAG, "extendAdditive: applied=$applied, activePkgs=${rec.activePackages.size}, endsAt=${updated.endsAtElapsedMs}")
+            return QuickBlockResult(
+                applied, updated, updated.packages, rejectedAdd, rec,
+                if (rec.failedCount == 0) "Extended Quick Block (+${CooldownManager.formatDurationShort(addedDurationMs)})"
+                else "Extended Quick Block with ${rec.failedCount} error(s)"
+            )
+        }
+    }
+
+    /** Prunes expired/pre-reboot sessions and reconciles DPM package suspension + expiry alarm. */
     fun reconcileActiveQuickBlocks(context: Context): ReconcileResult {
         val appContext = context.applicationContext
         synchronized(managerLock) {
             return reconcileLocked(
-                appContext = appContext,
-                reason = "reconcile",
-                nowElapsedMs = SystemClock.elapsedRealtime(),
-                currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext),
-                browserLockArmed = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext),
-                extraProtected = collectExtraProtectedPackages(appContext)
+                appContext, "reconcile", SystemClock.elapsedRealtime(),
+                WatchdogPreferences.getCurrentBootCount(appContext),
+                WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext),
+                collectExtraProtectedPackages(appContext)
             )
         }
     }
 
-    /**
-     * Read-only snapshot of currently active Quick Block sessions (post-reboot/expiry pruning).
-     */
     fun getActiveSessions(context: Context): List<QuickBlockSession> {
         val appContext = context.applicationContext
         synchronized(managerLock) {
-            val stored = readStateLocked(appContext)
-            val (active, _) = QuickBlockReconcileMath.pruneForBootAndExpiry(
-                sessions = stored.sessions,
-                nowElapsedMs = SystemClock.elapsedRealtime(),
-                savedBootCount = stored.savedBootCount,
-                currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
-            )
-            return active
+            val stored = QuickBlockStorageAlarmHelper.readState(appContext)
+            return QuickBlockReconcileMath.pruneForBootAndExpiry(
+                stored.sessions, SystemClock.elapsedRealtime(), stored.savedBootCount, WatchdogPreferences.getCurrentBootCount(appContext)
+            ).first
         }
     }
 
-    /**
-     * Read-only snapshot of currently active Quick Block packages (post-reboot/expiry pruning).
-     */
     fun getActivePackages(context: Context): Set<String> {
         val appContext = context.applicationContext
         synchronized(managerLock) {
             val nowElapsedMs = SystemClock.elapsedRealtime()
-            val stored = readStateLocked(appContext)
-            val (active, _) = QuickBlockReconcileMath.pruneForBootAndExpiry(
-                sessions = stored.sessions,
-                nowElapsedMs = nowElapsedMs,
-                savedBootCount = stored.savedBootCount,
-                currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
-            )
+            val stored = QuickBlockStorageAlarmHelper.readState(appContext)
+            val active = QuickBlockReconcileMath.pruneForBootAndExpiry(
+                stored.sessions, nowElapsedMs, stored.savedBootCount, WatchdogPreferences.getCurrentBootCount(appContext)
+            ).first
             return QuickBlockEngine.activePackages(active, nowElapsedMs)
         }
     }
 
-    /**
-     * Emergency Recovery teardown hook: clears all persisted Quick Block sessions and
-     * unsuspends Quick-Block-owned packages while preserving any externally locked packages.
-     */
+    /** Emergency Recovery teardown hook: clears all Quick Block sessions, cancels alarm, and unsuspends owned packages. */
     fun emergencyClearAll(context: Context): ReconcileResult {
         val appContext = context.applicationContext
         synchronized(managerLock) {
-            val stored = readStateLocked(appContext)
+            val stored = QuickBlockStorageAlarmHelper.readState(appContext)
             val clearedPackages = LinkedHashSet<String>(stored.appliedPackages)
-            for (session in stored.sessions) {
-                clearedPackages.addAll(session.packages)
-            }
-            val currentBootCount = WatchdogPreferences.getCurrentBootCount(appContext)
-            writeStateLocked(
-                appContext = appContext,
-                sessions = emptyList(),
-                appliedPackages = clearedPackages,
-                bootCount = currentBootCount
-            )
+            for (session in stored.sessions) clearedPackages.addAll(session.packages)
+            val bootCount = WatchdogPreferences.getCurrentBootCount(appContext)
+            QuickBlockStorageAlarmHelper.writeState(appContext, emptyList(), clearedPackages, bootCount)
+            QuickBlockStorageAlarmHelper.cancelExpiryAlarm(appContext)
             val result = reconcileLocked(
-                appContext = appContext,
-                reason = "emergencyClearAll",
-                nowElapsedMs = SystemClock.elapsedRealtime(),
-                currentBootCount = currentBootCount,
-                browserLockArmed = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext),
-                extraProtected = collectExtraProtectedPackages(appContext)
+                appContext, "emergencyClearAll", SystemClock.elapsedRealtime(), bootCount,
+                WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext), collectExtraProtectedPackages(appContext)
             )
-            Log.i(
-                TAG,
-                "emergencyClearAll: clearedSessions=${stored.sessions.size}, " +
-                    "unsuspended=${result.unsuspendedCount}, preservedExternal=${result.preservedExternalCount}, " +
-                    "failed=${result.failedCount}"
-            )
+            Log.i(TAG, "emergencyClearAll: cleared=${stored.sessions.size}, unsuspended=${result.unsuspendedCount}, preserved=${result.preservedExternalCount}")
             return result
         }
     }
@@ -275,221 +246,85 @@ object QuickBlockManager {
         browserLockArmed: Boolean,
         extraProtected: Set<String>
     ): ReconcileResult {
-        val stored = readStateLocked(appContext)
+        val stored = QuickBlockStorageAlarmHelper.readState(appContext)
         val externallyLocked = collectExternallyLockedPackages(appContext, browserLockArmed)
         val plan: QuickBlockReconcilePlan = QuickBlockReconcileMath.computeReconcilePlan(
-            storedSessions = stored.sessions,
-            previouslyAppliedPackages = stored.appliedPackages,
-            externallyLockedPackages = externallyLocked,
-            extraProtectedPackages = extraProtected,
-            browserLockArmed = browserLockArmed,
-            nowElapsedMs = nowElapsedMs,
-            savedBootCount = stored.savedBootCount,
-            currentBootCount = currentBootCount
+            stored.sessions, stored.appliedPackages, externallyLocked, extraProtected,
+            browserLockArmed, nowElapsedMs, stored.savedBootCount, currentBootCount
         )
 
-        val isDeviceOwner = AppSuspensionManager.isDeviceOwner(appContext)
-        if (!isDeviceOwner) {
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) {
             if (plan.prunedSessionCount > 0 || plan.rebootEpochReset) {
-                writeSessionsAndBootCountLocked(appContext, plan.activeSessions, currentBootCount)
+                QuickBlockStorageAlarmHelper.writeSessionsAndBootCount(appContext, plan.activeSessions, currentBootCount)
             }
-            Log.w(
-                TAG,
-                "reconcile[$reason]: not Device Owner (sessions=${plan.activeSessions.size}, " +
-                    "pruned=${plan.prunedSessionCount}, rebootReset=${plan.rebootEpochReset})"
-            )
+            QuickBlockStorageAlarmHelper.syncExpiryAlarm(appContext, plan.activeSessions)
+            QuickBlockStorageAlarmHelper.notifyStateChanged()
             return ReconcileResult(
-                activeSessionCount = plan.activeSessions.size,
-                prunedSessionCount = plan.prunedSessionCount,
-                rebootEpochReset = plan.rebootEpochReset,
-                activePackages = plan.activePackages,
-                suspendedCount = 0,
-                unsuspendedCount = 0,
-                preservedExternalCount = plan.preservedExternalPackages.size,
-                skippedProtectedCount = plan.skippedProtectedPackages.size,
-                failedCount = 0,
-                isDeviceOwner = false
+                plan.activeSessions.size, plan.prunedSessionCount, plan.rebootEpochReset, plan.activePackages,
+                0, 0, plan.preservedExternalPackages.size, plan.skippedProtectedPackages.size, 0, false
             )
         }
 
-        val successfullySuspended = LinkedHashSet<String>()
-        val successfullyUnsuspended = LinkedHashSet<String>()
+        val suspended = LinkedHashSet<String>()
+        val unsuspended = LinkedHashSet<String>()
         var failedCount = 0
-
         for (pkg in plan.packagesToSuspend) {
-            val res = AppSuspensionManager.setPackageSuspended(
-                context = appContext,
-                packageName = pkg,
-                suspend = true
-            )
-            if (res.isSuccess) {
-                successfullySuspended.add(pkg)
-            } else {
-                failedCount++
-            }
+            if (AppSuspensionManager.setPackageSuspended(appContext, pkg, true).isSuccess) suspended.add(pkg) else failedCount++
         }
-
         for (pkg in plan.packagesToUnsuspend) {
-            val res = AppSuspensionManager.setPackageSuspended(
-                context = appContext,
-                packageName = pkg,
-                suspend = false
-            )
-            if (res.isSuccess) {
-                successfullyUnsuspended.add(pkg)
-            } else {
-                failedCount++
-            }
+            if (AppSuspensionManager.setPackageSuspended(appContext, pkg, false).isSuccess) unsuspended.add(pkg) else failedCount++
         }
 
         val nextApplied = QuickBlockReconcileMath.computeNextAppliedPackages(
-            previouslyAppliedPackages = stored.appliedPackages,
-            activePackages = plan.activePackages,
-            successfullySuspended = successfullySuspended,
-            toUnsuspend = plan.packagesToUnsuspend,
-            successfullyUnsuspended = successfullyUnsuspended
+            stored.appliedPackages, plan.activePackages, suspended, plan.packagesToUnsuspend, unsuspended
         )
-
-        val effectiveBootCount = if (plan.activeSessions.isEmpty()) {
-            QuickBlockReconcileMath.BOOT_COUNT_UNSET
-        } else {
-            currentBootCount
-        }
-        writeStateLocked(
-            appContext = appContext,
-            sessions = plan.activeSessions,
-            appliedPackages = nextApplied,
-            bootCount = effectiveBootCount
-        )
+        val effectiveBootCount = if (plan.activeSessions.isEmpty()) QuickBlockReconcileMath.BOOT_COUNT_UNSET else currentBootCount
+        QuickBlockStorageAlarmHelper.writeState(appContext, plan.activeSessions, nextApplied, effectiveBootCount)
+        QuickBlockStorageAlarmHelper.syncExpiryAlarm(appContext, plan.activeSessions)
+        QuickBlockStorageAlarmHelper.notifyStateChanged()
 
         Log.i(
             TAG,
             "reconcile[$reason]: sessions=${plan.activeSessions.size}, pruned=${plan.prunedSessionCount}, " +
-                "rebootReset=${plan.rebootEpochReset}, suspended=${successfullySuspended.size}, " +
-                "unsuspended=${successfullyUnsuspended.size}, preservedExternal=${plan.preservedExternalPackages.size}, " +
-                "skippedProtected=${plan.skippedProtectedPackages.size}, failed=$failedCount"
+                "suspended=${suspended.size}, unsuspended=${unsuspended.size}, preserved=${plan.preservedExternalPackages.size}, failed=$failedCount"
         )
-
         return ReconcileResult(
-            activeSessionCount = plan.activeSessions.size,
-            prunedSessionCount = plan.prunedSessionCount,
-            rebootEpochReset = plan.rebootEpochReset,
-            activePackages = plan.activePackages,
-            suspendedCount = successfullySuspended.size,
-            unsuspendedCount = successfullyUnsuspended.size,
-            preservedExternalCount = plan.preservedExternalPackages.size,
-            skippedProtectedCount = plan.skippedProtectedPackages.size,
-            failedCount = failedCount,
-            isDeviceOwner = true
+            plan.activeSessions.size, plan.prunedSessionCount, plan.rebootEpochReset, plan.activePackages,
+            suspended.size, unsuspended.size, plan.preservedExternalPackages.size, plan.skippedProtectedPackages.size, failedCount, true
         )
     }
 
-    private fun collectExtraProtectedPackages(appContext: Context): Set<String> {
+    private fun parseExternalSource(raw: String): QuickBlockSource = when (raw.trim().uppercase()) {
+        "DARK_ROOM", "DARK_ROOM_GUARD" -> QuickBlockSource.DARK_ROOM_GUARD
+        "RESET_TIMER" -> QuickBlockSource.RESET_TIMER
+        else -> QuickBlockSource.MANUAL
+    }
+
+    private fun collectExtraProtectedPackages(appContext: Context, includeDarkRoomBenign: Boolean = false): Set<String> {
         val protected = HashSet<String>()
         protected.add(appContext.packageName)
-        runCatching {
-            protected.addAll(AppSuspensionManager.getProtectedFromFreezePackages(appContext))
-        }
+        if (includeDarkRoomBenign) protected.addAll(DarkRoomGuardMath.BENIGN_ALWAYS_EXCLUDED_PACKAGES)
+        runCatching { protected.addAll(AppSuspensionManager.getProtectedFromFreezePackages(appContext)) }
         return protected
     }
 
-    private fun collectExternallyLockedPackages(
-        appContext: Context,
-        browserLockArmed: Boolean
-    ): Set<String> {
+    private fun collectExternallyLockedPackages(appContext: Context, browserLockArmed: Boolean): Set<String> {
         val locked = HashSet<String>()
-
-        // Manual App Vault suspend & freeze locks
         locked.addAll(WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext))
         locked.addAll(WatchdogPreferences.getHiddenPackagesDirectBoot(appContext))
-
-        // M11A overnight schedules (protect if either already applied OR currently in an active window)
         val scheduleApplied = WatchdogPreferences.isScheduleAppliedActiveDirectBoot(appContext)
         val scheduleWindowActive = runCatching {
-            val rules = WatchdogPreferences.getScheduleRulesDirectBoot(appContext)
-            ScheduleMath.isAnyRuleActiveAt(rules, ZonedDateTime.now())
+            ScheduleMath.isAnyRuleActiveAt(WatchdogPreferences.getScheduleRulesDirectBoot(appContext), ZonedDateTime.now())
         }.getOrDefault(false)
-        if (scheduleApplied || scheduleWindowActive) {
-            locked.addAll(WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext))
-        }
-
-        // Browser lock ownership
+        if (scheduleApplied || scheduleWindowActive) locked.addAll(WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext))
         if (browserLockArmed) {
             locked.add(QuickBlockReconcileMath.CHROME_PACKAGE)
             locked.addAll(WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext))
         }
-
-        // OEM Escape lock ownership
         if (WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)) {
             locked.addAll(WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext))
             locked.addAll(WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext))
         }
-
-        // M18C Dark-Room 15m suspension ownership
-        locked.addAll(DarkRoomEnforcementHelper.getActiveSuspendedPackages(appContext))
-
         return locked
-    }
-
-    private data class StoredQuickBlockState(
-        val sessions: List<QuickBlockSession>,
-        val appliedPackages: Set<String>,
-        val savedBootCount: Int
-    )
-
-    private fun getDeviceProtectedPrefs(appContext: Context) =
-        appContext.createDeviceProtectedStorageContext()
-            .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
-
-    private fun readStateLocked(appContext: Context): StoredQuickBlockState {
-        val prefs = getDeviceProtectedPrefs(appContext)
-        val rawSessions = prefs.getString(DE_KEY_SESSIONS, null)
-        val sessions = QuickBlockEngine.decodeSessions(rawSessions)
-        val applied = prefs.getStringSet(DE_KEY_APPLIED_PACKAGES, emptySet())
-            ?.asSequence()
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.toSet()
-            ?: emptySet()
-        val savedBootCount = prefs.getInt(DE_KEY_BOOT_COUNT, QuickBlockReconcileMath.BOOT_COUNT_UNSET)
-        return StoredQuickBlockState(
-            sessions = sessions,
-            appliedPackages = applied,
-            savedBootCount = savedBootCount
-        )
-    }
-
-    private fun writeSessionsAndBootCountLocked(
-        appContext: Context,
-        sessions: List<QuickBlockSession>,
-        bootCount: Int
-    ): Boolean {
-        val encoded = QuickBlockEngine.encodeSessions(sessions)
-        val committed = getDeviceProtectedPrefs(appContext).edit()
-            .putString(DE_KEY_SESSIONS, encoded)
-            .putInt(DE_KEY_BOOT_COUNT, bootCount)
-            .commit()
-        if (!committed) {
-            Log.e(TAG, "Failed to commit Quick Block sessions to Direct-Boot storage")
-        }
-        return committed
-    }
-
-    private fun writeStateLocked(
-        appContext: Context,
-        sessions: List<QuickBlockSession>,
-        appliedPackages: Set<String>,
-        bootCount: Int
-    ): Boolean {
-        val encoded = QuickBlockEngine.encodeSessions(sessions)
-        val committed = getDeviceProtectedPrefs(appContext).edit()
-            .putString(DE_KEY_SESSIONS, encoded)
-            .putStringSet(DE_KEY_APPLIED_PACKAGES, HashSet(appliedPackages))
-            .putInt(DE_KEY_BOOT_COUNT, bootCount)
-            .commit()
-        if (!committed) {
-            Log.e(TAG, "Failed to commit Quick Block state to Direct-Boot storage")
-        }
-        return committed
     }
 }

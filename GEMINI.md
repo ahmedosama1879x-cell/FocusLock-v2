@@ -34,33 +34,33 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
   - `BrowserDnsPolicyManager.kt` — `browser_lock`, `chrome_policy_lock` v2, History Accountability Lock, Custom URL Blocklist, Chrome download policy, Private DNS (`dns_lock`).
   - `PrivateDnsManager.kt` — API 35 Device Owner Private DNS DoT manager (`PrivateDnsPolicyMath`).
   - `ZenRuleManager.kt` — Direct Samsung Colour Correction Greyscale (`Settings.Secure` daltonizer `mode 0`) + legacy Zen teardown manager (`ZenRulePolicyMath`).
-  - `DarkRoomGuardManager.kt`, `DarkRoomGuardStore.kt`, & `DarkRoomEnforcementHelper.kt` — M18C 3-layer Dark-Room Guard runtime manager (`STK33512`, screen-ON-only), Direct-Boot store (`focuslock_watchdog_de`), 10s heads-up warning notification (`Accidental / Cancel`), 1h upward-only Greyscale Lock, optional 15m distraction app suspension (`dpm.setPackagesSuspended` + expiry alarm + boot/startup/emergency cleanup), and bounded self-calibration.
+  - `DarkRoomGuardManager.kt`, `DarkRoomGuardStore.kt`, & `DarkRoomEnforcementHelper.kt` — M18D 3-layer Dark-Room Guard runtime manager (`STK33512`, screen-ON-only), Direct-Boot store (`focuslock_watchdog_de`), 10s heads-up warning (2s light-to-cancel only — no free cancel), 1h upward-only Greyscale Timer Lock, optional 15m QuickBlock routing (`QuickBlockManager.activateExternalQuickBlock`), legacy M18C standalone suspension cleanup, Timer Lock add-only apps & tightening-only sub-toggles, and bounded self-calibration.
   - `UsageBehaviorMonitor.kt` — Live `PACKAGE_USAGE_STATS` monitor feeding `BingeVelocityMath`, `04:30 AM` `CircadianUsageEventsMath` top-apps usage, and incremental live foreground package resolution.
   - `UsageTelemetryEngine.kt`, `UsageTelemetryStore.kt`, & `UsageDigestUploader.kt` — API 35 `UsageEventsQuery` telemetry capture, Direct-Boot store, and pseudonymized digest uploader.
   - `SelfUpdateManager.kt` — Signed anti-downgrade APK verifier & async Device Owner `PackageInstaller` self-updater (`SelfUpdateVerifyMath`).
-  - `ScheduleManager.kt` — Direct-Boot `AlarmManager` schedule engine & Dark-Room 15m suspension reconciliation.
-  - `QuickBlockManager.kt` — Direct-Boot Quick Block engine & non-clobbering suspension reconciler.
+  - `ScheduleManager.kt` — Direct-Boot `AlarmManager` schedule engine, QuickBlock reconciliation, & legacy M18C Dark-Room cleanup.
+  - `QuickBlockManager.kt` & `QuickBlockStorageAlarmHelper.kt` — Direct-Boot Quick Block engine with `AlarmManager` (`ELAPSED_REALTIME_WAKEUP`) expiry scheduling, upward-only external merge (`activateExternalQuickBlock`), truly additive extend (`extendActiveQuickBlock`), live `stateVersion` flow, and non-clobbering suspension reconciler.
   - `WebViewPolicySyncManager.kt` — Managed WebView URL/DoH restrictions across installed apps.
   - `WatchdogPreferences.kt` — Direct-Boot (`focuslock_watchdog_de`) persistent state & preferences.
-  - `CooldownManager.kt` — Lock states, upward-only ratchets, cooldown timers, bidirectional interlocks, per-card shield timers.
-  - `EmergencyRecoveryManager.kt` — Offline Crockford Base32 recovery vault & reverse-order teardown (including Dark-Room 15m suspension & warning cleanup).
+  - `CooldownManager.kt` — Lock states, upward-only ratchets, cooldown timers, bidirectional interlocks, per-card Timer Locks.
+  - `EmergencyRecoveryManager.kt` — Offline Crockford Base32 recovery vault & reverse-order teardown (including QuickBlock & Dark-Room cleanup).
   - `AppSuspensionManager.kt` — App suspension/hiding with `com.sec.android.*` safety filter.
 - **Pure Kotlin Domain (`domain/` — zero `android.*` imports, verified via `scripts/run_domain_tests.sh`):**
   - `domain/AppStoreLockMath.kt` — Explicit known app-store classification & ownership-safe release math (`AppStoreLockMathTest.kt`).
   - `domain/CircadianUsageEventsMath.kt` — Exact `04:30 AM` logical-day `UsageEvents` foreground duration reconstructor, open-session clamping, overlap deduplication, and `Xh Ym` formatting (`CircadianUsageEventsMathTest.kt`).
-  - `domain/CooldownMath.kt` — Pure duration, ratchet, and cooldown math (`CooldownMathTest.kt`).
+  - `domain/CooldownMath.kt` — Pure duration, ratchet, additive deadline extend, and cooldown math (`CooldownMathTest.kt`).
   - `domain/RecoveryMath.kt` — Pure recovery code & lockout math (`RecoveryMathTest.kt`).
   - `domain/ScheduleMath.kt` & `domain/ScheduleCodec.kt` — Schedule window evaluation & wire codec (`ScheduleMathTest.kt`, `ScheduleCodecTest.kt`).
   - `domain/ResetTimerMath.kt` — Reset timer & 4-4-4-4 box-breathing cue math (`ResetTimerMathTest.kt`).
-  - `domain/QuickBlockMath.kt` & `domain/QuickBlockReconcileMath.kt` — Extend-only Quick Block engine, denylist, & reconcile math (`QuickBlockMathTest.kt`, `QuickBlockReconcileMathTest.kt`).
-  - `domain/DarkRoomGuardMath.kt` & `domain/DarkRoomLegacyTiltMath.kt` — M18C 3-layer Dark-Room Guard state machine (distraction-app gate, 20s dwell + 10s heads-up warning + cancel, `22:00–06:00` night window, upward-only 1h Greyscale lock) & legacy tilt/lux evaluators (`DarkRoomGuardMathTest.kt`).
+  - `domain/QuickBlockMath.kt`, `domain/QuickBlockSessionCodec.kt`, & `domain/QuickBlockReconcileMath.kt` — Upward-only external merge, truly additive extend Quick Block engine, wire codec, denylist, & reconcile math (`QuickBlockMathTest.kt`, `QuickBlockReconcileMathTest.kt`).
+  - `domain/DarkRoomGuardMath.kt` & `domain/DarkRoomLegacyTiltMath.kt` — M18D 3-layer Dark-Room Guard state machine (distraction-app gate, 20s dwell + 10s warning with 2s light-to-cancel, `22:00–06:00` night window, Timer Lock add-only apps & tightening-only sub-toggle guards, upward-only 1h Greyscale Timer Lock) & legacy tilt/lux evaluators (`DarkRoomGuardMathTest.kt`).
   - `domain/DarkRoomCalibrationMath.kt` — Bounded on-device self-calibration (30-entry ring buffer, 7d `>= 3` / `> 40%` over `5+` false-alarm trigger, immutable clamps `dwell [15, 45]s`, `enterLux [1.0, 4.0]`, `exitLux [enter+3.0, 12.0]`, no auto-apply, deterministic rollback & Galaxy A14 defaults reset) (`DarkRoomCalibrationMathTest.kt`).
   - `domain/GoogleAppGuardMath.kt` — History Accountability, Gemini-safe Google App guard, & Colour Correction screen matching (`GoogleAppGuardMathTest.kt`).
   - `domain/SelfUpdateVerifyMath.kt` — APK signature/version verification & Chrome download policy (`github.com`/`githubusercontent.com` exemption) math (`SelfUpdateVerifyMathTest.kt`).
-  - `domain/ShieldCardLockMath.kt` — Per-card `CooldownManager` + Core Timer OR-gating math (`ShieldCardLockMathTest.kt`).
+  - `domain/ShieldCardLockMath.kt` — Per-card Timer Lock + Core Timer OR-gating math (`ShieldCardLockMathTest.kt`).
   - `domain/UrlBlocklistMath.kt` — Custom URL blocklist & Adult-Game Hubs normalization math (`UrlBlocklistMathTest.kt`).
   - `domain/UsageSessionReconstructor.kt`, `domain/UsageQuotaMath.kt`, & `domain/UsageDigestMath.kt` — Dual-bucket usage sessions, active-only quotas & 04:30 circadian reset, & pseudonymized digests (`UsageSessionReconstructorTest.kt`, `UsageQuotaMathTest.kt`, `UsageDigestMathTest.kt`).
-  - `domain/PrivateDnsPolicyMath.kt` — DoT hostname validation, 30-day bounded lock, & drift reconciliation (`PrivateDnsPolicyMathTest.kt`).
+  - `domain/PrivateDnsPolicyMath.kt` — DoT hostname validation, 30-day bounded lock, additive lock extension, & drift reconciliation (`PrivateDnsPolicyMathTest.kt`).
   - `domain/ZenRulePolicyMath.kt` — Zen schedule union, strictest-tier selection, & alarm/emergency safety invariants (`ZenRulePolicyMathTest.kt`).
   - `domain/NotificationDigestMath.kt` — Quiet-window notification batching & critical bypass rules (`NotificationDigestMathTest.kt`).
   - `domain/AkrasiaRuleMath.kt` — Asymmetric 7-day rule-loosening horizon & 1-per-7-day emergency override token math (`AkrasiaRuleMathTest.kt`).
@@ -68,7 +68,7 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
 - **Services & Receivers:**
   - `SettingsGuardAccessibilityService.kt` — Anti-race Settings/Device Care, Colour Correction, & overlay guard (with 60s Usage Access exemption).
   - `AccessibilityWatchdogService.kt` — Accessibility self-healing watchdog.
-  - `ScheduleAlarmReceiver.kt` — Direct-Boot schedule transition, Dark-Room warning cancel, & Dark-Room 15m suspension expiry alarm receiver.
+  - `ScheduleAlarmReceiver.kt` — Direct-Boot schedule transition, QuickBlock expiry (`ACTION_QUICK_BLOCK_EXPIRE`), & legacy M18C Dark-Room cleanup alarm receiver.
   - `BootReceiver.kt` — Direct-Boot & boot-completed policy re-enforcement.
   - `DeviceOwnerReceiver.kt` — `DeviceAdminReceiver` entry point.
 
@@ -83,10 +83,14 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
 6. **Pure Kotlin Domain Seam:**
    - `app/src/main/java/com/focuslock/app/domain/` must remain pure Kotlin with **zero `android.*` imports**.
 7. **Direct-Boot Storage:**
-   - Preserve device-encrypted SharedPreferences (`focuslock_watchdog_de`) for all lock, cooldown, Dark-Room calibration/suspension, and recovery state.
-8. **M18C Bounded Dark-Room Calibration & Modularity Invariants:**
+   - Preserve device-encrypted SharedPreferences (`focuslock_watchdog_de`) for all lock, cooldown, Dark-Room calibration, and recovery state.
+8. **M18C/M18D Dark-Room, QuickBlock Routing, Timer Lock & Additive-Extend Invariants:**
    - Calibration clamps are hard-coded and immutable: `dwellSeconds in [15, 45]`, `enterLux in [1.0f, 4.0f]`, `exitLux in [enterLux + 3.0f, 12.0f]`.
-   - Self-calibration can **never** auto-apply silently, can **never** shorten or disable the 1-hour upward-only Greyscale Lock or 15-minute distraction app suspension, and must always support one-tap deterministic rollback + reset to Galaxy A14 defaults (`2.0 lx / 6.0 lx / 20s`).
+   - Self-calibration can **never** auto-apply silently, can **never** shorten or disable the 1-hour upward-only Greyscale Timer Lock or 15-minute QuickBlock routing, and must always support one-tap deterministic rollback + reset to Galaxy A14 defaults (`2.0 lx / 6.0 lx / 20s`).
+   - Dark-Room 15m distraction app blocking routes exclusively through `QuickBlockManager.activateExternalQuickBlock` (`max(existingQuickBlockExpiryMs, nowMs + 15m)` + package union + `AlarmManager` expiry), with startup/upgrade cleanup releasing any legacy M18C standalone suspensions.
+   - Dark-Room `WARNING` has **zero free cancel in dark** and aborts only on `lux >= exitLux` for 2 consecutive seconds (feeding `DarkRoomCalibrationMath` only on immediate brief-dip light recoveries).
+   - Standardize all copy to **Timer Lock** (never "Card Lock"). While Dark-Room Guard's Timer Lock is active: Distraction Apps are strictly add-only (UI + `DarkRoomGuardStore`), `"Block distraction apps in QuickBlock (15m)"` is ON-only, and `"NIGHT WINDOW (22:00–06:00)"` is OFF-only (24/7 tightening).
+   - Every active timed **Extend** action (`QuickBlockEngine.extendActiveAdditive`, `PrivateDnsPolicyMath.extendLockUntilMillis`, `CooldownMath.computeAdditiveEndMs`) is strictly additive: `min(max(existingEndMs, nowMs) + addedDurationMs, nowMs + maxCapMs)` (never resetting to `nowMs + addedDurationMs`, and always capped — zero `FOREVER`).
    - Keep every modular UI, manager, and domain `.kt` file `<= 350` LOC and keep temporary verification artifacts strictly under `build/tmp/` (never `/tmp/`, always deleted before commit).
 
 ## 4. Workflow & Scoped Docs Routing Table

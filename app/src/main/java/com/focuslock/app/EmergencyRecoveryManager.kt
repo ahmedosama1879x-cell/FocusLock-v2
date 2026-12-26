@@ -775,6 +775,9 @@ object EmergencyRecoveryManager {
             DarkRoomGuardManager.emergencyClearAll(appContext)
         }
         runCatching {
+            QuickBlockManager.emergencyClearAll(appContext)
+        }
+        runCatching {
             UsageBehaviorMonitor.setBingeVelocityArmed(appContext, enabled = false, forceEmergencyClear = true)
         }
         runCatching {

@@ -47,4 +47,24 @@ object CooldownMath {
     /** Upward-only ratchet: requested must be strictly greater than the existing armed duration. */
     fun isUpwardRatchet(requestedMs: Long, existingArmedMs: Long): Boolean =
         requestedMs > existingArmedMs
+
+    /**
+     * Truly additive deadline extension for any active timed lock/block/cooldown:
+     * computes `min(max(existingEndMs, nowMs) + addedDurationMs, nowMs + maxDurationMs)`
+     * so active remaining time is never overwritten with `nowMs + addedDurationMs`.
+     */
+    fun computeAdditiveEndMs(
+        existingEndMs: Long,
+        nowMs: Long,
+        addedDurationMs: Long,
+        maxDurationMs: Long
+    ): Long {
+        require(nowMs >= 0L) { "nowMs must be >= 0" }
+        require(addedDurationMs > 0L) { "addedDurationMs must be > 0" }
+        require(maxDurationMs > 0L) { "maxDurationMs must be > 0" }
+        val baseEnd = maxOf(existingEndMs, nowMs)
+        val rawEnd = if (Long.MAX_VALUE - baseEnd < addedDurationMs) Long.MAX_VALUE else baseEnd + addedDurationMs
+        val capEnd = if (Long.MAX_VALUE - nowMs < maxDurationMs) Long.MAX_VALUE else nowMs + maxDurationMs
+        return minOf(rawEnd, capEnd)
+    }
 }

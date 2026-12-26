@@ -112,4 +112,14 @@ class ShieldCardLockMathTest {
             )
         )
     }
+
+    @Test
+    fun lockReasonLabelUsesTimerLockTerminology() {
+        assertEquals("Timer Lock", ShieldCardLockMath.lockReasonLabel(cardCooldownLockArmed = true, coreTimerArmed = false))
+        assertEquals("Timer Lock & Core Timer", ShieldCardLockMath.lockReasonLabel(cardCooldownLockArmed = true, coreTimerArmed = true))
+        assertEquals("Monotonic Core Timer", ShieldCardLockMath.lockReasonLabel(cardCooldownLockArmed = false, coreTimerArmed = true))
+        assertEquals("", ShieldCardLockMath.lockReasonLabel(cardCooldownLockArmed = false, coreTimerArmed = false))
+        assertFalse(ShieldCardLockMath.lockReasonLabel(true, false).contains("Card Lock", ignoreCase = true))
+        assertFalse(ShieldCardLockMath.lockReasonLabel(true, true).contains("Card Lock", ignoreCase = true))
+    }
 }

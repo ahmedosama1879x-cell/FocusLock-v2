@@ -786,4 +786,138 @@ class DarkRoomGuardMathTest {
         // Pending cooldown for 24h -> preserves 24h
         assertEquals(24L * oneHour, DarkRoomGuardMath.computeEnforcedGrayscaleLockDurationMs(true, oneHour, 24L * oneHour))
     }
+
+    @Test
+    fun m18dLightToCancelRequiresTwoConsecutiveSecondsAtOrAboveExitLuxDuringWarning() {
+        val cfg = DarkRoomGuardConfig(monitoredPackages = setOf("com.instagram.android"), nightWindowEnabled = true)
+        var st = DarkRoomGuardState()
+        val nightMin = 23 * 60 + 15
+
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 1_000L, 1.0f, true, true, "com.instagram.android", nightMin, cfg).nextState
+        val dWarn = DarkRoomGuardMath.evaluateGuardedTick(st, 21_000L, null, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.WARNING, dWarn.phase)
+        assertTrue(dWarn.enteredWarningNow)
+        st = dWarn.nextState
+
+        // Ambient light returns at t=22s (within 3s brief-dip window): 0s elapsed -> still WARNING
+        val dLight0 = DarkRoomGuardMath.evaluateGuardedTick(st, 22_000L, 10.0f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.WARNING, dLight0.phase)
+        assertFalse(dLight0.abortedWarningByLightNow)
+        assertFalse(dLight0.shouldEnforceNow)
+        assertEquals(2_000L, dLight0.lightCancelRemainingMs)
+        st = dLight0.nextState
+
+        // t=23s with steady-bright null callback (STK33512 last-seen lux hold): 1s elapsed -> still WARNING
+        val dLight1 = DarkRoomGuardMath.evaluateGuardedTick(st, 23_000L, null, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.WARNING, dLight1.phase)
+        assertFalse(dLight1.abortedWarningByLightNow)
+        assertEquals(1_000L, dLight1.lightCancelRemainingMs)
+        st = dLight1.nextState
+
+        // t=24s (2 consecutive seconds >= exitLux): aborts WARNING cleanly as brief-dip light recovery
+        val dLight2 = DarkRoomGuardMath.evaluateGuardedTick(st, 24_000L, null, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.BRIGHT, dLight2.phase)
+        assertTrue(dLight2.abortedWarningByLightNow)
+        assertTrue(dLight2.clearedByLightNow)
+        assertTrue(dLight2.isBriefDipRecovery)
+        assertFalse(dLight2.shouldEnforceNow)
+    }
+
+    @Test
+    fun m18dNoFreeCancelInDarkAndBriefLightFlickerUnderTwoSecondsStillEnforces() {
+        assertFalse(DarkRoomGuardMath.canCancelWarningByLight(null, 6.0f))
+        assertFalse(DarkRoomGuardMath.canCancelWarningByLight(Float.NaN, 6.0f))
+        assertFalse(DarkRoomGuardMath.canCancelWarningByLight(0.0f, 6.0f))
+        assertFalse(DarkRoomGuardMath.canCancelWarningByLight(5.9f, 6.0f))
+        assertTrue(DarkRoomGuardMath.canCancelWarningByLight(6.0f, 6.0f))
+
+        val cfg = DarkRoomGuardConfig(monitoredPackages = setOf("com.instagram.android"), nightWindowEnabled = true)
+        var st = DarkRoomGuardState()
+        val nightMin = 1 * 60
+
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 1_000L, 0.5f, true, true, "com.instagram.android", nightMin, cfg).nextState
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 21_000L, null, true, true, "com.instagram.android", nightMin, cfg).nextState
+
+        // 1-second light flash (< 2s) at t=25s..26s followed by dark at t=26.5s MUST NOT cancel or reset deadline
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 25_000L, 12.0f, true, true, "com.instagram.android", nightMin, cfg).nextState
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 26_000L, 12.0f, true, true, "com.instagram.android", nightMin, cfg).nextState
+        val dBackDark = DarkRoomGuardMath.evaluateGuardedTick(st, 26_500L, 1.0f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.WARNING, dBackDark.phase)
+        assertFalse(dBackDark.abortedWarningByLightNow)
+        assertEquals(4_500L, dBackDark.warningRemainingMs)
+        assertNull(dBackDark.nextState.lightRecoverySinceElapsedMs)
+
+        // Original 10s deadline (t=31s) enforces cleanly in dark
+        val dEnforce = DarkRoomGuardMath.evaluateGuardedTick(dBackDark.nextState, 31_000L, 1.0f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.ENFORCED, dEnforce.phase)
+        assertTrue(dEnforce.shouldEnforceNow)
+    }
+
+    @Test
+    fun m18dLateLightRecoveryDuringWarningAbortsCleanlyWithoutBriefDipFlag() {
+        val cfg = DarkRoomGuardConfig(monitoredPackages = setOf("com.instagram.android"), nightWindowEnabled = true)
+        var st = DarkRoomGuardState()
+        val nightMin = 23 * 60
+
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 1_000L, 0.5f, true, true, "com.instagram.android", nightMin, cfg).nextState
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 21_000L, null, true, true, "com.instagram.android", nightMin, cfg).nextState
+        // Stays dark for 5s into warning (> 3s brief-dip window), then lamp turns on for 2s
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 26_000L, 15.0f, true, true, "com.instagram.android", nightMin, cfg).nextState
+        val dAbort = DarkRoomGuardMath.evaluateGuardedTick(st, 28_000L, 15.0f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.BRIGHT, dAbort.phase)
+        assertTrue(dAbort.abortedWarningByLightNow)
+        assertFalse(dAbort.isBriefDipRecovery)
+        assertFalse(dAbort.shouldEnforceNow)
+    }
+
+    @Test
+    fun m18dTimerLockEnforcesAddOnlyDistractionAppsMutationGuard() {
+        val yt = "com.google.android.youtube"
+        val ig = "com.instagram.android"
+        val reddit = "com.reddit.frontpage"
+
+        // Unlocked: adding and removing both succeed
+        val unlockedRemove = DarkRoomGuardMath.evaluateMonitoredPackagesMutation(setOf(yt, ig), setOf(yt), isTimerLocked = false)
+        assertTrue(unlockedRemove.allowed)
+        assertEquals(setOf(yt), unlockedRemove.resultingPackages)
+        assertTrue(unlockedRemove.blockedRemovals.isEmpty())
+
+        // Locked: adding a new app succeeds immediately
+        val lockedAdd = DarkRoomGuardMath.evaluateMonitoredPackagesMutation(setOf(yt), setOf(yt, ig), isTimerLocked = true)
+        assertTrue(lockedAdd.allowed)
+        assertEquals(setOf(yt, ig), lockedAdd.resultingPackages)
+        assertTrue(lockedAdd.blockedRemovals.isEmpty())
+
+        // Locked: removing an existing app is blocked and existing apps are preserved
+        val lockedRemove = DarkRoomGuardMath.evaluateMonitoredPackagesMutation(setOf(yt, ig), setOf(yt), isTimerLocked = true)
+        assertFalse(lockedRemove.allowed)
+        assertEquals(setOf(yt, ig), lockedRemove.resultingPackages)
+        assertEquals(setOf(ig), lockedRemove.blockedRemovals)
+
+        // Locked: mixed add + remove preserves existing apps while flagging blocked removal
+        val lockedMixed = DarkRoomGuardMath.evaluateMonitoredPackagesMutation(setOf(yt, ig), setOf(yt, reddit), isTimerLocked = true)
+        assertFalse(lockedMixed.allowed)
+        assertEquals(setOf(yt, ig, reddit), lockedMixed.resultingPackages)
+        assertEquals(setOf(ig), lockedMixed.blockedRemovals)
+
+        // Emergency clear overrides lock cleanly
+        val emergencyRemove = DarkRoomGuardMath.evaluateMonitoredPackagesMutation(setOf(yt, ig), emptySet(), isTimerLocked = true, forceEmergencyClear = true)
+        assertTrue(emergencyRemove.allowed)
+        assertTrue(emergencyRemove.resultingPackages.isEmpty())
+    }
+
+    @Test
+    fun m18dTimerLockEnforcesTighteningOnlySubToggleRules() {
+        // "Block distraction apps in QuickBlock (15m)": ON allowed while locked, OFF blocked while locked
+        assertEquals(ShieldMutationDecision.ALLOW, DarkRoomGuardMath.evaluateQuickBlockSubToggle(false, true, isTimerLocked = true))
+        assertEquals(ShieldMutationDecision.REJECT_LOCKED, DarkRoomGuardMath.evaluateQuickBlockSubToggle(true, false, isTimerLocked = true))
+        assertEquals(ShieldMutationDecision.ALLOW, DarkRoomGuardMath.evaluateQuickBlockSubToggle(true, false, isTimerLocked = false))
+        assertEquals(ShieldMutationDecision.ALLOW, DarkRoomGuardMath.evaluateQuickBlockSubToggle(true, false, isTimerLocked = true, forceEmergencyClear = true))
+
+        // "NIGHT WINDOW (22:00–06:00)": OFF (tightening to 24/7) allowed while locked, ON (loosening) blocked while locked
+        assertEquals(ShieldMutationDecision.ALLOW, DarkRoomGuardMath.evaluateNightWindowSubToggle(true, false, isTimerLocked = true))
+        assertEquals(ShieldMutationDecision.REJECT_LOCKED, DarkRoomGuardMath.evaluateNightWindowSubToggle(false, true, isTimerLocked = true))
+        assertEquals(ShieldMutationDecision.ALLOW, DarkRoomGuardMath.evaluateNightWindowSubToggle(false, true, isTimerLocked = false))
+        assertEquals(ShieldMutationDecision.ALLOW, DarkRoomGuardMath.evaluateNightWindowSubToggle(false, true, isTimerLocked = true, forceEmergencyClear = true))
+    }
 }

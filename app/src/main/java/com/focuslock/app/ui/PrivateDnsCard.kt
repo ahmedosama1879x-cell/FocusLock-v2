@@ -335,7 +335,7 @@ internal fun PrivateDnsDotCard(
                 onRatchetExtended = { extendedMs ->
                     val host = (snap.policy.desiredHost ?: snap.observed.host ?: hostInputState.value).trim()
                     if (host.isNotBlank()) {
-                        runCatching { PrivateDnsManager.applyStrictHost(appContext, host, extendedMs.coerceIn(1L, PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS)) }
+                        runCatching { PrivateDnsManager.extendStrictHostLock(appContext, host, extendedMs.coerceIn(1L, PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS)) }
                     }
                 },
                 onConfirmUnlock = {

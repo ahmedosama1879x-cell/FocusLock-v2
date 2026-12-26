@@ -19,35 +19,17 @@ enum class PrivateDnsStatus {
     SECURITY_ERROR, ILLEGAL_ARGUMENT
 }
 
-data class PrivateDnsPolicyState(
-    val desiredMode: PrivateDnsMode,
-    val desiredHost: String?,
-    val lockUntilMillis: Long?
-)
-
-data class ObservedPrivateDnsState(
-    val mode: PrivateDnsMode,
-    val host: String?,
-    val isDeviceOwner: Boolean
-)
-
+data class PrivateDnsPolicyState(val desiredMode: PrivateDnsMode, val desiredHost: String?, val lockUntilMillis: Long?)
+data class ObservedPrivateDnsState(val mode: PrivateDnsMode, val host: String?, val isDeviceOwner: Boolean)
 data class PrivateDnsOperationResult(
-    val success: Boolean,
-    val status: PrivateDnsStatus,
-    val appliedHost: String?,
-    val observedMode: PrivateDnsMode,
-    val observedHost: String?,
-    val lockUntilMillis: Long?,
-    val tamperDetected: Boolean,
-    val dpmErrorCode: Int?,
-    val message: String
+    val success: Boolean, val status: PrivateDnsStatus, val appliedHost: String?, val observedMode: PrivateDnsMode,
+    val observedHost: String?, val lockUntilMillis: Long?, val tamperDetected: Boolean, val dpmErrorCode: Int?, val message: String
 )
 
 /**
  * Direct-Boot-safe Android 15 (API 35) Device Owner Private DNS manager.
- *
  * Delegates all DoT hostname validation, bounded lock checks (max 30 days, never permanent),
- * and drift/tamper reconciliation strictly to [PrivateDnsPolicyMath].
+ * additive lock extensions, and drift/tamper reconciliation strictly to [PrivateDnsPolicyMath].
  */
 object PrivateDnsManager {
 
@@ -82,6 +64,15 @@ object PrivateDnsManager {
 
     fun applyStrictHost(
         context: Context, rawHost: String, lockDurationMillis: Long? = null, nowMillis: Long = System.currentTimeMillis()
+    ): PrivateDnsOperationResult = applyStrictHostInternal(context, rawHost, lockDurationMillis, additive = false, nowMillis = nowMillis)
+
+    /** Truly additive lock extension: `min(max(existingLockUntil, nowMillis) + addedDurationMillis, nowMillis + 30d)`. */
+    fun extendStrictHostLock(
+        context: Context, rawHost: String, addedDurationMillis: Long, nowMillis: Long = System.currentTimeMillis()
+    ): PrivateDnsOperationResult = applyStrictHostInternal(context, rawHost, addedDurationMillis, additive = true, nowMillis = nowMillis)
+
+    private fun applyStrictHostInternal(
+        context: Context, rawHost: String, lockDurationMillis: Long?, additive: Boolean, nowMillis: Long
     ): PrivateDnsOperationResult {
         val appContext = context.applicationContext
         val validation = PrivateDnsPolicyMath.validateDotHostname(rawHost)
@@ -89,18 +80,21 @@ object PrivateDnsManager {
         if (!validation.isValid || normalizedHost == null) {
             return failureResult(PrivateDnsStatus.INVALID_HOSTNAME, validation.errorReason ?: "Invalid DoT hostname.")
         }
-        val computedLockUntil = if (lockDurationMillis != null) {
-            if (!PrivateDnsPolicyMath.isValidLockDuration(lockDurationMillis)) {
-                return failureResult(PrivateDnsStatus.INVALID_LOCK_DURATION, "Lock duration must be in 1..${PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS} ms.")
-            }
-            try { PrivateDnsPolicyMath.computeLockUntilMillis(nowMillis, lockDurationMillis) }
-            catch (e: IllegalArgumentException) { return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, e.message ?: "Invalid lock timestamp.") }
-        } else null
-
+        if (lockDurationMillis != null && !PrivateDnsPolicyMath.isValidLockDuration(lockDurationMillis)) {
+            return failureResult(PrivateDnsStatus.INVALID_LOCK_DURATION, "Lock duration must be in 1..${PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS} ms.")
+        }
         synchronized(managerLock) {
             val dpm = requireDeviceOwner(appContext) { return it }
             val stored = readPolicyLocked(appContext)
-            val effectiveLock = mergeBoundedLockUntil(stored.lockUntilMillis, computedLockUntil, nowMillis)
+            val effectiveLock = try {
+                when {
+                    lockDurationMillis == null -> mergeBoundedLockUntil(stored.lockUntilMillis, null, nowMillis)
+                    additive -> PrivateDnsPolicyMath.extendLockUntilMillis(stored.lockUntilMillis, nowMillis, lockDurationMillis)
+                    else -> mergeBoundedLockUntil(stored.lockUntilMillis, PrivateDnsPolicyMath.computeLockUntilMillis(nowMillis, lockDurationMillis), nowMillis)
+                }
+            } catch (e: IllegalArgumentException) {
+                return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, e.message ?: "Invalid lock timestamp.")
+            }
             val observed = readObservedStateInternal(appContext, dpm)
             val decision = reconcileSafe(PrivateDnsMode.STRICT_HOST, normalizedHost, observed, effectiveLock, nowMillis)
                 ?: return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, "Failed to reconcile Private DNS policy.", observed)

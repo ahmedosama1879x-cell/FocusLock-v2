@@ -153,6 +153,38 @@ object PrivateDnsPolicyMath {
     }
 
     /**
+     * Truly additive Private DNS lock extension: computes
+     * `min(max(clampedExisting ?: nowMillis, nowMillis) + addedDurationMillis, nowMillis + MAX_LOCK_DURATION_MILLIS)`
+     * so remaining lock time is never lost or overwritten by `nowMillis + addedDurationMillis`.
+     */
+    fun extendLockUntilMillis(
+        existingLockUntilMillis: Long?,
+        nowMillis: Long,
+        addedDurationMillis: Long
+    ): Long {
+        require(nowMillis >= 0L) { "nowMillis must be >= 0" }
+        require(isValidLockDuration(addedDurationMillis)) {
+            "addedDurationMillis must be in 1..$MAX_LOCK_DURATION_MILLIS, got $addedDurationMillis"
+        }
+        val capUntil = if (Long.MAX_VALUE - nowMillis >= MAX_LOCK_DURATION_MILLIS) {
+            nowMillis + MAX_LOCK_DURATION_MILLIS
+        } else {
+            Long.MAX_VALUE
+        }
+        val baseUntil = if (existingLockUntilMillis != null && existingLockUntilMillis > nowMillis) {
+            minOf(existingLockUntilMillis, capUntil)
+        } else {
+            nowMillis
+        }
+        val rawExtended = if (Long.MAX_VALUE - baseUntil >= addedDurationMillis) {
+            baseUntil + addedDurationMillis
+        } else {
+            Long.MAX_VALUE
+        }
+        return minOf(rawExtended, capUntil)
+    }
+
+    /**
      * Reconciles the desired Private DNS policy against observed OS state and active lock state.
      *
      * Hard-rejects negative [nowMillis] and any unbounded [lockUntilMillis] exceeding the

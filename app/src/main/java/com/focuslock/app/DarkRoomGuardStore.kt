@@ -7,12 +7,14 @@ import com.focuslock.app.domain.DarkRoomCalibrationState
 import com.focuslock.app.domain.DarkRoomGuardMath
 import com.focuslock.app.domain.DarkRoomGuardPhase
 import com.focuslock.app.domain.DarkRoomOutcomeEvent
+import com.focuslock.app.domain.MonitoredPackagesMutationResult
+import com.focuslock.app.domain.ShieldMutationDecision
 
 data class DarkRoomGuardStatus(
     val isArmed: Boolean = false,
-    val isCardLockArmed: Boolean = false,
+    val isTimerLockArmed: Boolean = false,
     val isCoreTimerArmed: Boolean = false,
-    val isEffectivelyLocked: Boolean = false,
+    val isTimerLocked: Boolean = false,
     val hasLightSensor: Boolean = false,
     val hasUsageAccess: Boolean = false,
     val sensorRegistered: Boolean = false,
@@ -20,15 +22,16 @@ data class DarkRoomGuardStatus(
     val lastSeenLux: Float? = null,
     val dwellRemainingMs: Long = 0L,
     val warningRemainingMs: Long = 0L,
+    val lightCancelRemainingMs: Long = 0L,
     val activeForegroundPackage: String? = null,
     val enterLux: Float = DarkRoomCalibrationMath.DEFAULT_ENTER_LUX,
     val exitLux: Float = DarkRoomCalibrationMath.DEFAULT_EXIT_LUX,
     val dwellSeconds: Int = DarkRoomCalibrationMath.DEFAULT_DWELL_SECONDS,
     val nightWindowEnabled: Boolean = true,
-    val suspendDistractionAppsEnabled: Boolean = false,
+    val quickBlockDistractionAppsEnabled: Boolean = false,
     val monitoredPackages: Set<String> = emptySet(),
-    val activeSuspensionRemainingMs: Long = 0L,
-    val activeSuspendedCount: Int = 0,
+    val activeQuickBlockRemainingMs: Long = 0L,
+    val activeQuickBlockCount: Int = 0,
     val calibrationState: DarkRoomCalibrationState = DarkRoomCalibrationState(),
     val triggerCount: Int = 0
 )
@@ -39,25 +42,18 @@ data class DarkRoomGuardToggleResult(
     val message: String
 )
 
+/** Legacy M18C standalone suspension snapshot retained read-only for upgrade cleanup. */
 data class StoredDarkRoomSuspensionState(
     val suspendedPackages: Set<String> = emptySet(),
     val untilWallMs: Long = 0L,
     val untilElapsedMs: Long = 0L,
     val bootCount: Int = WatchdogPreferences.BOOT_COUNT_UNSET
-) {
-    fun remainingMs(nowWallMs: Long, nowElapsedMs: Long, currentBootCount: Int): Long {
-        if (suspendedPackages.isEmpty() || untilWallMs <= 0L) return 0L
-        val sameBoot = bootCount >= 0 && currentBootCount >= 0 && bootCount == currentBootCount && untilElapsedMs > 0L
-        return if (sameBoot) (untilElapsedMs - nowElapsedMs).coerceAtLeast(0L) else (untilWallMs - nowWallMs).coerceAtLeast(0L)
-    }
-
-    fun isExpired(nowWallMs: Long, nowElapsedMs: Long, currentBootCount: Int): Boolean =
-        suspendedPackages.isNotEmpty() && remainingMs(nowWallMs, nowElapsedMs, currentBootCount) <= 0L
-}
+)
 
 /**
- * Direct-Boot-safe (`focuslock_watchdog_de`) persistent store for M18C Dark-Room Guard
- * settings, distraction-app set, bounded self-calibration state, and active 15m suspensions.
+ * Direct-Boot-safe (`focuslock_watchdog_de`) persistent store for M18D Dark-Room Guard
+ * settings, add-only distraction apps, tightening-only sub-toggles under Timer Lock,
+ * bounded self-calibration state, and legacy M18C suspension cleanup.
  */
 object DarkRoomGuardStore {
 
@@ -74,14 +70,34 @@ object DarkRoomGuardStore {
 
     private val storeLock = Any()
 
+    /** True while Dark-Room Guard's Timer Lock (armed or cooling down) or Core Timer is active. */
+    fun isTimerLocked(context: Context): Boolean {
+        val appContext = context.applicationContext
+        return WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, CooldownManager.LOCK_KEY_DARK_ROOM_GUARD) ||
+            CooldownManager.getPendingCooldown(appContext, CooldownManager.LOCK_KEY_DARK_ROOM_GUARD) != null ||
+            WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
+    }
+
     fun isNightWindowEnabled(context: Context): Boolean = synchronized(storeLock) {
         WatchdogPreferences.getDirectBootSharedPreferences(context.applicationContext)
             .getBoolean(DE_KEY_NIGHT_WINDOW_ENABLED, true)
     }
 
-    fun setNightWindowEnabled(context: Context, enabled: Boolean): Boolean = synchronized(storeLock) {
-        WatchdogPreferences.getDirectBootSharedPreferences(context.applicationContext)
-            .edit().putBoolean(DE_KEY_NIGHT_WINDOW_ENABLED, enabled).commit()
+    /** Tightening-only while Timer Lock is active: OFF (24/7) allowed; ON (loosening) rejected. */
+    fun setNightWindowEnabled(context: Context, enabled: Boolean, forceEmergencyClear: Boolean = false): Boolean {
+        val appContext = context.applicationContext
+        synchronized(storeLock) {
+            val prefs = WatchdogPreferences.getDirectBootSharedPreferences(appContext)
+            val current = prefs.getBoolean(DE_KEY_NIGHT_WINDOW_ENABLED, true)
+            val decision = DarkRoomGuardMath.evaluateNightWindowSubToggle(
+                currentlyEnabled = current,
+                requestedEnabled = enabled,
+                isTimerLocked = isTimerLocked(appContext),
+                forceEmergencyClear = forceEmergencyClear
+            )
+            if (decision == ShieldMutationDecision.REJECT_LOCKED) return false
+            return prefs.edit().putBoolean(DE_KEY_NIGHT_WINDOW_ENABLED, enabled).commit()
+        }
     }
 
     fun isSuspendDistractionAppsEnabled(context: Context): Boolean = synchronized(storeLock) {
@@ -89,9 +105,21 @@ object DarkRoomGuardStore {
             .getBoolean(DE_KEY_SUSPEND_ON_ENFORCE, false)
     }
 
-    fun setSuspendDistractionAppsEnabled(context: Context, enabled: Boolean): Boolean = synchronized(storeLock) {
-        WatchdogPreferences.getDirectBootSharedPreferences(context.applicationContext)
-            .edit().putBoolean(DE_KEY_SUSPEND_ON_ENFORCE, enabled).commit()
+    /** Tightening-only while Timer Lock is active: ON allowed; OFF rejected until Timer Lock expires. */
+    fun setSuspendDistractionAppsEnabled(context: Context, enabled: Boolean, forceEmergencyClear: Boolean = false): Boolean {
+        val appContext = context.applicationContext
+        synchronized(storeLock) {
+            val prefs = WatchdogPreferences.getDirectBootSharedPreferences(appContext)
+            val current = prefs.getBoolean(DE_KEY_SUSPEND_ON_ENFORCE, false)
+            val decision = DarkRoomGuardMath.evaluateQuickBlockSubToggle(
+                currentlyEnabled = current,
+                requestedEnabled = enabled,
+                isTimerLocked = isTimerLocked(appContext),
+                forceEmergencyClear = forceEmergencyClear
+            )
+            if (decision == ShieldMutationDecision.REJECT_LOCKED) return false
+            return prefs.edit().putBoolean(DE_KEY_SUSPEND_ON_ENFORCE, enabled).commit()
+        }
     }
 
     fun getMonitoredPackages(context: Context): Set<String> {
@@ -99,23 +127,36 @@ object DarkRoomGuardStore {
         synchronized(storeLock) {
             val prefs = WatchdogPreferences.getDirectBootSharedPreferences(appContext)
             if (prefs.getBoolean(DE_KEY_MONITORED_INITIALIZED, false)) {
-                return sanitizeMonitored(prefs.getStringSet(DE_KEY_MONITORED_PACKAGES, null).orEmpty())
+                return DarkRoomGuardMath.sanitizeMonitoredPackages(prefs.getStringSet(DE_KEY_MONITORED_PACKAGES, null).orEmpty())
             }
-            return sanitizeMonitored(WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext))
+            return DarkRoomGuardMath.sanitizeMonitoredPackages(WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext))
         }
     }
 
-    fun setMonitoredPackages(context: Context, packages: Set<String>): Set<String> {
+    /** Add-only while Timer Lock is active: additions apply immediately, removals are ignored & rejected. */
+    fun setMonitoredPackages(
+        context: Context,
+        packages: Set<String>,
+        forceEmergencyClear: Boolean = false
+    ): MonitoredPackagesMutationResult {
         val appContext = context.applicationContext
-        val sanitized = sanitizeMonitored(packages)
         synchronized(storeLock) {
-            WatchdogPreferences.getDirectBootSharedPreferences(appContext)
-                .edit()
-                .putStringSet(DE_KEY_MONITORED_PACKAGES, HashSet(sanitized))
-                .putBoolean(DE_KEY_MONITORED_INITIALIZED, true)
-                .commit()
+            val current = getMonitoredPackages(appContext)
+            val result = DarkRoomGuardMath.evaluateMonitoredPackagesMutation(
+                currentPackages = current,
+                requestedPackages = packages,
+                isTimerLocked = isTimerLocked(appContext),
+                forceEmergencyClear = forceEmergencyClear
+            )
+            if (result.allowed || result.resultingPackages != current) {
+                WatchdogPreferences.getDirectBootSharedPreferences(appContext)
+                    .edit()
+                    .putStringSet(DE_KEY_MONITORED_PACKAGES, HashSet(result.resultingPackages))
+                    .putBoolean(DE_KEY_MONITORED_INITIALIZED, true)
+                    .commit()
+            }
+            return result
         }
-        return sanitized
     }
 
     fun readCalibrationState(context: Context, nowWallMs: Long = System.currentTimeMillis()): DarkRoomCalibrationState =
@@ -188,17 +229,6 @@ object DarkRoomGuardStore {
         )
     }
 
-    fun writeSuspensionState(context: Context, state: StoredDarkRoomSuspensionState): Boolean = synchronized(storeLock) {
-        val sanitized = state.suspendedPackages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-        WatchdogPreferences.getDirectBootSharedPreferences(context.applicationContext)
-            .edit()
-            .putStringSet(DE_KEY_SUSPENDED_PACKAGES, HashSet(sanitized))
-            .putLong(DE_KEY_SUSPEND_UNTIL_WALL_MS, state.untilWallMs.coerceAtLeast(0L))
-            .putLong(DE_KEY_SUSPEND_UNTIL_ELAPSED_MS, state.untilElapsedMs.coerceAtLeast(0L))
-            .putInt(DE_KEY_SUSPEND_BOOT_COUNT, state.bootCount)
-            .commit()
-    }
-
     fun clearSuspensionState(context: Context): Boolean = synchronized(storeLock) {
         WatchdogPreferences.getDirectBootSharedPreferences(context.applicationContext)
             .edit()
@@ -220,13 +250,8 @@ object DarkRoomGuardStore {
             warningSeconds = DarkRoomGuardMath.GUARD_WARNING_SECONDS,
             nightWindowEnabled = isNightWindowEnabled(appContext),
             monitoredPackages = getMonitoredPackages(appContext),
-            extraBenignPackages = extraBenign
+            extraBenignPackages = extraBenign,
+            warningLightCancelSeconds = DarkRoomGuardMath.GUARD_WARNING_LIGHT_CANCEL_SECONDS
         )
     }
-
-    private fun sanitizeMonitored(raw: Set<String>): Set<String> = raw
-        .asSequence()
-        .map { it.trim() }
-        .filter { it.isNotEmpty() && it !in DarkRoomGuardMath.BENIGN_ALWAYS_EXCLUDED_PACKAGES && !it.startsWith("com.sec.android.") }
-        .toSet()
 }

@@ -81,8 +81,8 @@ object ShieldCardLockMath {
         cardCooldownLockArmed: Boolean,
         coreTimerArmed: Boolean
     ): String = when (activeLockSource(cardCooldownLockArmed, coreTimerArmed)) {
-        ShieldLockSource.BOTH -> "Card Lock Timer & Core Timer"
-        ShieldLockSource.CARD_TIMER -> "Card Lock Timer"
+        ShieldLockSource.BOTH -> "Timer Lock & Core Timer"
+        ShieldLockSource.CARD_TIMER -> "Timer Lock"
         ShieldLockSource.CORE_TIMER -> "Monotonic Core Timer"
         ShieldLockSource.NONE -> ""
     }

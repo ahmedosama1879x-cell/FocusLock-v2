@@ -34,11 +34,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * M18C 3-Layer Dark-Room Guard Tactical HUD card:
- * - Layer 1: Distraction-apps-only foreground gate
- * - Layer 2: 20s dwell + 10s heads-up warning (`Accidental / Cancel`)
- * - Layer 3: Toggleable `22:00–06:00` night window (default ON)
- * - Hard enforcement: 1h upward-only Greyscale Lock + optional `"Suspend distraction apps (15m)"`
+ * M18D 3-Layer Dark-Room Guard Tactical HUD card:
+ * - Layer 1: Distraction-apps-only foreground gate (add-only while Timer Lock is active)
+ * - Layer 2: 20s dwell + 10s heads-up warning (2s light-to-cancel only — no free cancel)
+ * - Layer 3: Tightening-only `22:00–06:00` night window under Timer Lock
+ * - Hard enforcement: 1h upward-only Greyscale Timer Lock + optional `"Block distraction apps in QuickBlock (15m)"`
  * - Conditional bounded calibration suggestion / rollback / Galaxy A14 defaults reset
  */
 @Composable
@@ -84,8 +84,8 @@ internal fun DarkRoomGuardCard(appContext: Context, resumeTick: Int) {
         }
     }
 
-    LaunchedEffect(statusState.value.isArmed, statusState.value.activeSuspendedCount) {
-        if (!statusState.value.isArmed && statusState.value.activeSuspendedCount == 0) return@LaunchedEffect
+    LaunchedEffect(statusState.value.isArmed, statusState.value.activeQuickBlockCount) {
+        if (!statusState.value.isArmed && statusState.value.activeQuickBlockCount == 0) return@LaunchedEffect
         while (true) {
             delay(1_000L)
             statusState.value = withContext(Dispatchers.IO) { DarkRoomGuardManager.getStatus(appContext) }
@@ -93,9 +93,9 @@ internal fun DarkRoomGuardCard(appContext: Context, resumeTick: Int) {
     }
 
     val status = statusState.value
-    val isLockedOn = status.isArmed && status.isEffectivelyLocked
-    val isLockedVisual = isLockedOn || status.isCardLockArmed || status.phase == DarkRoomGuardPhase.ENFORCED
-    val lockReason = ShieldCardLockMath.lockReasonLabel(status.isCardLockArmed, status.isCoreTimerArmed)
+    val isLockedOn = status.isArmed && status.isTimerLocked
+    val isLockedVisual = isLockedOn || status.isTimerLockArmed || status.phase == DarkRoomGuardPhase.ENFORCED
+    val lockReason = ShieldCardLockMath.lockReasonLabel(status.isTimerLockArmed, status.isCoreTimerArmed)
     val mood = when {
         isLockedVisual || status.phase == DarkRoomGuardPhase.WARNING -> HudMood.LOCKED
         status.isArmed -> HudMood.FOCUS
@@ -112,6 +112,8 @@ internal fun DarkRoomGuardCard(appContext: Context, resumeTick: Int) {
     }
     val luxSummary = status.lastSeenLux?.let { String.format(Locale.US, "%.1f lx", it) } ?: "awaiting"
     val paramSummary = formatCalibrationParams(status.enterLux, status.exitLux, status.dwellSeconds)
+    val nightLocked24x7 = status.isTimerLocked && !status.nightWindowEnabled
+    val quickBlockLockedOn = status.isTimerLocked && status.quickBlockDistractionAppsEnabled
 
     TacticalCard(
         mood = mood,
@@ -134,8 +136,8 @@ internal fun DarkRoomGuardCard(appContext: Context, resumeTick: Int) {
                     !status.hasLightSensor -> "Light sensor unavailable on this device."
                     !status.hasUsageAccess && status.isArmed -> "Grant Usage Access below for Layer 1 distraction-app gate · $paramSummary."
                     isLockedOn -> "Toggle OFF to start unlock cooldown ($lockReason) · $paramSummary · now $luxSummary (${status.phase.name})."
-                    status.isArmed -> "3-layer active · $paramSummary + 10s warn -> 1h Greyscale Lock · now $luxSummary (${status.phase.name})."
-                    else -> "STK33512 $paramSummary + 10s warning -> 1h Greyscale Lock (screen ON only)."
+                    status.isArmed -> "3-layer active · $paramSummary + 10s light-to-cancel -> 1h Greyscale Timer Lock · now $luxSummary (${status.phase.name})."
+                    else -> "STK33512 $paramSummary + 10s light-to-cancel -> 1h Greyscale Timer Lock (screen ON only)."
                 },
                 checked = status.isArmed,
                 lockedOn = isLockedOn,
@@ -149,7 +151,7 @@ internal fun DarkRoomGuardCard(appContext: Context, resumeTick: Int) {
                                 val res = DarkRoomGuardManager.setArmed(appContext, true)
                                 if (res.success) {
                                     val dur = armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_DARK_ROOM_GUARD)
-                                    "Dark-Room Guard locked (${CooldownManager.formatDurationShort(dur)})." to false
+                                    "Dark-Room Guard Timer Lock armed (${CooldownManager.formatDurationShort(dur)})." to false
                                 } else {
                                     res.message to true
                                 }
@@ -183,23 +185,14 @@ internal fun DarkRoomGuardCard(appContext: Context, resumeTick: Int) {
             if (status.phase == DarkRoomGuardPhase.WARNING) {
                 DarkRoomWarningInlineBanner(
                     warningRemainingMs = status.warningRemainingMs,
-                    enabled = !busyState.value,
-                    onCancelWarning = {
-                        runAction {
-                            val cancelled = DarkRoomGuardManager.handleWarningCancelled(appContext)
-                            DarkRoomGuardToggleResult(
-                                cancelled,
-                                DarkRoomGuardManager.getStatus(appContext),
-                                if (cancelled) "Dark-Room warning cancelled (false alarm recorded)." else "Warning already cleared."
-                            )
-                        }
-                    }
+                    exitLux = status.exitLux,
+                    lightCancelRemainingMs = status.lightCancelRemainingMs
                 )
             }
 
-            if (status.activeSuspendedCount > 0 && status.activeSuspensionRemainingMs > 0L) {
+            if (status.activeQuickBlockCount > 0 && status.activeQuickBlockRemainingMs > 0L) {
                 Text(
-                    text = "15M PAUSE ACTIVE: ${status.activeSuspendedCount} distraction app(s) suspended (${formatHmsCountdown(status.activeSuspensionRemainingMs)} left)",
+                    text = "QUICKBLOCK ACTIVE: ${status.activeQuickBlockCount} app(s) blocked (${formatHmsCountdown(status.activeQuickBlockRemainingMs)} left · Cockpit QuickBlock)",
                     color = TacticalTokens.AccentLocked,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -209,26 +202,28 @@ internal fun DarkRoomGuardCard(appContext: Context, resumeTick: Int) {
 
             BehaviorToggleRow(
                 title = "NIGHT WINDOW (22:00–06:00)",
-                subtitle = if (status.nightWindowEnabled) {
-                    "Layer 3 ON · Dark-Room enforcement restricted to 22:00–06:00 local time."
-                } else {
-                    "Layer 3 OFF · Dark-Room Guard active 24h whenever distraction apps are open."
+                subtitle = when {
+                    nightLocked24x7 -> "Timer Lock active · Locked OFF (24/7 enforcement — cannot loosen until Timer Lock expires)."
+                    status.nightWindowEnabled && status.isTimerLocked -> "Layer 3 ON · Can tighten OFF (24/7) while Timer Lock is active."
+                    status.nightWindowEnabled -> "Layer 3 ON · Dark-Room enforcement restricted to 22:00–06:00 local time."
+                    else -> "Layer 3 OFF · Dark-Room Guard active 24/7 whenever distraction apps are open."
                 },
                 checked = status.nightWindowEnabled,
-                lockedOn = false,
+                lockedOn = nightLocked24x7,
                 enabled = !busyState.value,
                 onToggle = { next -> runAction { DarkRoomGuardManager.setNightWindowEnabled(appContext, next) } }
             )
 
             BehaviorToggleRow(
-                title = "Suspend distraction apps (15m)",
-                subtitle = if (status.suspendDistractionAppsEnabled) {
-                    "ON · Uncancelled warning also suspends selected distraction apps for 15m (auto-unsuspends)."
-                } else {
-                    "OFF · Enforcement enables 1h upward-only Greyscale Lock only."
+                title = "Block distraction apps in QuickBlock (15m)",
+                subtitle = when {
+                    quickBlockLockedOn -> "Timer Lock active · Locked ON (routes 15m QuickBlock on trigger; auto-unblocks on expiry)."
+                    status.quickBlockDistractionAppsEnabled -> "ON · Trigger routes selected distraction apps into QuickBlock (15m, auto-unblocks)."
+                    status.isTimerLocked -> "OFF · Can tighten ON while Timer Lock is active."
+                    else -> "OFF · Enforcement enables 1h upward-only Greyscale Timer Lock only."
                 },
-                checked = status.suspendDistractionAppsEnabled,
-                lockedOn = false,
+                checked = status.quickBlockDistractionAppsEnabled,
+                lockedOn = quickBlockLockedOn,
                 enabled = !busyState.value,
                 onToggle = { next -> runAction { DarkRoomGuardManager.setSuspendDistractionAppsEnabled(appContext, next) } }
             )
@@ -236,6 +231,7 @@ internal fun DarkRoomGuardCard(appContext: Context, resumeTick: Int) {
             DarkRoomDistractionAppsPanel(
                 appContext = appContext,
                 monitoredPackages = status.monitoredPackages,
+                isTimerLocked = status.isTimerLocked,
                 enabled = !busyState.value,
                 onUpdatePackages = { next -> runAction { DarkRoomGuardManager.setMonitoredPackages(appContext, next) } }
             )

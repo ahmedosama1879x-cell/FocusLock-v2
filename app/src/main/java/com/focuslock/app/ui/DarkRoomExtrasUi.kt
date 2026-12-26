@@ -43,10 +43,11 @@ private val ExtraShape = RoundedCornerShape(TacticalTokens.CardRadius)
 @Composable
 internal fun DarkRoomWarningInlineBanner(
     warningRemainingMs: Long,
-    enabled: Boolean,
-    onCancelWarning: () -> Unit
+    exitLux: Float,
+    lightCancelRemainingMs: Long
 ) {
     val sec = ((warningRemainingMs.coerceAtLeast(1L) + 999L) / 1_000L).coerceAtLeast(1L)
+    val exitLuxText = String.format(Locale.US, "%.1f lx", exitLux)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -54,22 +55,25 @@ internal fun DarkRoomWarningInlineBanner(
             .background(TacticalTokens.AccentLocked.copy(alpha = 0.14f))
             .border(TacticalTokens.BorderWidth, TacticalTokens.AccentLocked, ExtraShape)
             .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Text(
-            text = "DARK-ROOM WARNING · ENFORCING IN ${sec}s",
+            text = "Dark-Room trigger in ${sec}s — uncover sensor / turn on light (≥ $exitLuxText) to cancel",
             color = TacticalTokens.AccentLocked,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace
         )
-        ShieldActionButton(
-            label = "Accidental / Cancel",
-            accent = TacticalTokens.AccentReset,
-            enabled = enabled,
-            modifier = Modifier.fillMaxWidth(),
-            onClick = onCancelWarning
-        )
+        if (lightCancelRemainingMs > 0L) {
+            val holdSec = ((lightCancelRemainingMs + 999L) / 1_000L).coerceAtLeast(1L)
+            Text(
+                text = "Ambient light detected — hold light for ${holdSec}s to cancel.",
+                color = TacticalTokens.AccentReady,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+        }
     }
 }
 
@@ -77,6 +81,7 @@ internal fun DarkRoomWarningInlineBanner(
 internal fun DarkRoomDistractionAppsPanel(
     appContext: Context,
     monitoredPackages: Set<String>,
+    isTimerLocked: Boolean,
     enabled: Boolean,
     onUpdatePackages: (Set<String>) -> Unit
 ) {
@@ -107,7 +112,11 @@ internal fun DarkRoomDistractionAppsPanel(
             .fillMaxWidth()
             .clip(ExtraShape)
             .background(TacticalTokens.BgElevated)
-            .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, ExtraShape)
+            .border(
+                TacticalTokens.BorderWidth,
+                if (isTimerLocked && monitoredPackages.isNotEmpty()) TacticalTokens.AccentLocked.copy(alpha = 0.45f) else TacticalTokens.BorderHairline,
+                ExtraShape
+            )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -129,12 +138,12 @@ internal fun DarkRoomDistractionAppsPanel(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (monitoredPackages.isEmpty()) {
-                        "Select distraction apps to activate Layer 1 gate (never fires on benign apps)."
-                    } else {
-                        "Layer 1 gate active · Home, Dialer, Camera, Clock, Settings & FocusLock excluded."
+                    text = when {
+                        isTimerLocked -> "Timer Lock active · Add-only (selected apps locked until Timer Lock expires)."
+                        monitoredPackages.isEmpty() -> "Select distraction apps to activate Layer 1 gate (never fires on benign apps)."
+                        else -> "Layer 1 gate active · Home, Dialer, Camera, Clock, Settings & FocusLock excluded."
                     },
-                    color = TacticalTokens.TextSecondary,
+                    color = if (isTimerLocked) TacticalTokens.AccentReset else TacticalTokens.TextSecondary,
                     fontSize = 9.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 2,
@@ -142,7 +151,7 @@ internal fun DarkRoomDistractionAppsPanel(
                 )
             }
             Text(
-                text = if (expandedState.value) "HIDE" else "EDIT",
+                text = if (expandedState.value) "HIDE" else if (isTimerLocked) "ADD" else "EDIT",
                 color = TacticalTokens.AccentShield,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
@@ -165,17 +174,20 @@ internal fun DarkRoomDistractionAppsPanel(
                 ) {
                     for (app in appsState.value) {
                         val selected = app.packageName in monitoredPackages
+                        val rowLocked = selected && isTimerLocked
+                        val rowAccent = if (rowLocked) TacticalTokens.AccentLocked else TacticalTokens.AccentShield
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(ExtraShape)
-                                .background(if (selected) TacticalTokens.AccentShield.copy(alpha = 0.14f) else TacticalTokens.BgCanvas)
+                                .background(if (selected) rowAccent.copy(alpha = 0.14f) else TacticalTokens.BgCanvas)
                                 .border(
                                     TacticalTokens.BorderWidth,
-                                    if (selected) TacticalTokens.AccentShield else TacticalTokens.BorderHairline,
+                                    if (selected) rowAccent else TacticalTokens.BorderHairline,
                                     ExtraShape
                                 )
-                                .clickable(enabled = enabled) {
+                                .clickable(enabled = enabled && !rowLocked) {
+                                    if (rowLocked) return@clickable
                                     val next = if (selected) monitoredPackages - app.packageName else monitoredPackages + app.packageName
                                     onUpdatePackages(next)
                                 }
@@ -193,8 +205,16 @@ internal fun DarkRoomDistractionAppsPanel(
                                 modifier = Modifier.weight(1f).padding(end = 8.dp)
                             )
                             Text(
-                                text = if (selected) "[ON]" else "[  ]",
-                                color = if (selected) TacticalTokens.AccentShield else TacticalTokens.TextMuted,
+                                text = when {
+                                    rowLocked -> "[LOCKED]"
+                                    selected -> "[ON]"
+                                    else -> "[  ]"
+                                },
+                                color = when {
+                                    rowLocked -> TacticalTokens.AccentLocked
+                                    selected -> TacticalTokens.AccentShield
+                                    else -> TacticalTokens.TextMuted
+                                },
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace
@@ -240,7 +260,7 @@ internal fun DarkRoomCalibrationPanel(
         if (pending != null) {
             val p = pending.proposed
             Text(
-                text = "${pending.reason} · Suggest ${formatCalibrationParams(p.enterLux, p.exitLux, p.dwellSeconds)} (1h Greyscale & 15m pause unchanged).",
+                text = "${pending.reason} · Suggest ${formatCalibrationParams(p.enterLux, p.exitLux, p.dwellSeconds)} (1h Greyscale & 15m QuickBlock unchanged).",
                 color = TacticalTokens.TextSecondary,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,

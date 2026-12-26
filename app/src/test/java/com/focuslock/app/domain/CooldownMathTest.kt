@@ -91,4 +91,24 @@ class CooldownMathTest {
         )
         assertEquals(2 * hour, rem)
     }
+
+    @Test fun computeAdditiveEndMsAddsStrictlyOnTopOfRemainingAndRespectsCap() {
+        val minute = 60_000L
+        val now = 100_000L
+        // 1h 58m remaining + 2h extend -> 3h 58m (now + 238m), never resets to now + 120m
+        assertEquals(
+            now + 238L * minute,
+            CooldownMath.computeAdditiveEndMs(now + 118L * minute, now, 120L * minute, max)
+        )
+        // Expired existing deadline starts from now + addedDuration
+        assertEquals(
+            now + hour,
+            CooldownMath.computeAdditiveEndMs(now - 5_000L, now, hour, max)
+        )
+        // Caps cleanly at now + maxDurationMs
+        assertEquals(
+            now + max,
+            CooldownMath.computeAdditiveEndMs(now + max - minute, now, hour, max)
+        )
+    }
 }

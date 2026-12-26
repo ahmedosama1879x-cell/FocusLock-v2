@@ -20,6 +20,7 @@ import com.focuslock.app.domain.DarkRoomGuardPhase
 import com.focuslock.app.domain.DarkRoomGuardState
 import com.focuslock.app.domain.DarkRoomOutcomeEvent
 import com.focuslock.app.domain.DarkRoomOutcomeType
+import com.focuslock.app.domain.QuickBlockEngine
 import com.focuslock.app.domain.ShieldCardLockMath
 import com.focuslock.app.domain.ShieldMutationDecision
 import java.time.ZonedDateTime
@@ -27,10 +28,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * M18C 3-Layer Dark-Room Guard runtime manager for Samsung Galaxy A14 (`STK33512`).
+ * M18D 3-Layer Dark-Room Guard runtime manager for Samsung Galaxy A14 (`STK33512`).
  * Registers `Sensor.TYPE_LIGHT` only while armed AND screen is ON; enforces distraction-app gate,
- * 20s dwell + 10s heads-up warning (`Accidental / Cancel`), `22:00–06:00` night window, 1h
- * upward-only Greyscale Lock, optional 15m distraction suspension, and bounded self-calibration.
+ * 20s dwell + 10s heads-up warning (2s light-to-cancel only — no free cancel), `22:00–06:00` night window,
+ * 1h upward-only Greyscale Timer Lock, optional 15m QuickBlock routing, and bounded self-calibration.
  */
 object DarkRoomGuardManager {
 
@@ -48,6 +49,7 @@ object DarkRoomGuardManager {
     @Volatile private var guardState: DarkRoomGuardState = DarkRoomGuardState()
     @Volatile private var lastDwellRemainingMs: Long = 0L
     @Volatile private var lastWarningRemainingMs: Long = 0L
+    @Volatile private var lastLightCancelRemainingMs: Long = 0L
     @Volatile private var lastForegroundPackage: String? = null
     @Volatile private var sensorRegistered: Boolean = false
     @Volatile private var receiverRegistered: Boolean = false
@@ -72,7 +74,7 @@ object DarkRoomGuardManager {
                         unregisterLightSensorLocked(ctx)
                         cancelTickerLocked()
                         guardState = DarkRoomGuardState(lastTickMs = SystemClock.elapsedRealtime(), phase = DarkRoomGuardPhase.SCREEN_OFF)
-                        lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L
+                        lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L; lastLightCancelRemainingMs = 0L
                     }
                     DarkRoomEnforcementHelper.cancelWarningNotification(ctx)
                     Log.d(TAG, "ACTION_SCREEN_OFF: unregistered TYPE_LIGHT sensor")
@@ -87,28 +89,32 @@ object DarkRoomGuardManager {
     fun getStatus(context: Context): DarkRoomGuardStatus {
         val appContext = context.applicationContext
         val armed = WatchdogPreferences.isDarkRoomGuardEnabledDirectBoot(appContext)
-        val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, CooldownManager.LOCK_KEY_DARK_ROOM_GUARD)
+        val timerLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, CooldownManager.LOCK_KEY_DARK_ROOM_GUARD)
         val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
+        val isTimerLocked = DarkRoomGuardStore.isTimerLocked(appContext)
         val hasSensor = runCatching { (appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.getDefaultSensor(Sensor.TYPE_LIGHT) != null }.getOrDefault(false)
         val calState = DarkRoomGuardStore.readCalibrationState(appContext)
         val activeParams = DarkRoomCalibrationMath.clampParameters(calState.active)
-        val suspState = DarkRoomGuardStore.readSuspensionState(appContext)
-        val suspRem = suspState.remainingMs(System.currentTimeMillis(), SystemClock.elapsedRealtime(), WatchdogPreferences.getCurrentBootCount(appContext))
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val activeQbSessions = runCatching { QuickBlockManager.getActiveSessions(appContext) }.getOrDefault(emptyList())
+        val qbRem = activeQbSessions.maxOfOrNull { QuickBlockEngine.remainingMs(it, nowElapsed) } ?: 0L
+        val qbPkgs = QuickBlockEngine.activePackages(activeQbSessions, nowElapsed)
         val st = guardState
         return DarkRoomGuardStatus(
-            isArmed = armed, isCardLockArmed = cardLockArmed, isCoreTimerArmed = coreTimerArmed,
-            isEffectivelyLocked = ShieldCardLockMath.isEffectivelyLocked(cardLockArmed, coreTimerArmed),
+            isArmed = armed, isTimerLockArmed = timerLockArmed, isCoreTimerArmed = coreTimerArmed,
+            isTimerLocked = isTimerLocked,
             hasLightSensor = hasSensor, hasUsageAccess = UsageBehaviorMonitor.hasUsageAccess(appContext),
             sensorRegistered = sensorRegistered, phase = if (armed) st.phase else DarkRoomGuardPhase.DISARMED,
             lastSeenLux = if (armed) st.lastSeenLux else null,
             dwellRemainingMs = if (armed && st.phase == DarkRoomGuardPhase.DWELLING) lastDwellRemainingMs else 0L,
             warningRemainingMs = if (armed && st.phase == DarkRoomGuardPhase.WARNING) lastWarningRemainingMs else 0L,
+            lightCancelRemainingMs = if (armed && st.phase == DarkRoomGuardPhase.WARNING) lastLightCancelRemainingMs else 0L,
             activeForegroundPackage = if (armed) lastForegroundPackage else null,
             enterLux = activeParams.enterLux, exitLux = activeParams.exitLux, dwellSeconds = activeParams.dwellSeconds,
             nightWindowEnabled = DarkRoomGuardStore.isNightWindowEnabled(appContext),
-            suspendDistractionAppsEnabled = DarkRoomGuardStore.isSuspendDistractionAppsEnabled(appContext),
+            quickBlockDistractionAppsEnabled = DarkRoomGuardStore.isSuspendDistractionAppsEnabled(appContext),
             monitoredPackages = DarkRoomGuardStore.getMonitoredPackages(appContext),
-            activeSuspensionRemainingMs = suspRem, activeSuspendedCount = if (suspRem > 0L) suspState.suspendedPackages.size else 0,
+            activeQuickBlockRemainingMs = qbRem, activeQuickBlockCount = if (qbRem > 0L) qbPkgs.size else 0,
             calibrationState = calState, triggerCount = triggerCount
         )
     }
@@ -118,10 +124,10 @@ object DarkRoomGuardManager {
         synchronized(stateLock) {
             appContextRef = appContext
             val currentlyArmed = WatchdogPreferences.isDarkRoomGuardEnabledDirectBoot(appContext)
-            val cardLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, CooldownManager.LOCK_KEY_DARK_ROOM_GUARD)
+            val timerLockArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, CooldownManager.LOCK_KEY_DARK_ROOM_GUARD)
             val coreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext)
-            if (DarkRoomGuardMath.evaluateArmedToggle(currentlyArmed, enabled, cardLockArmed, coreTimerArmed, forceEmergencyClear) == ShieldMutationDecision.REJECT_LOCKED) {
-                return DarkRoomGuardToggleResult(false, getStatus(appContext), "Dark-Room Guard is LOCKED ON (${ShieldCardLockMath.lockReasonLabel(cardLockArmed, coreTimerArmed)}).")
+            if (DarkRoomGuardMath.evaluateArmedToggle(currentlyArmed, enabled, timerLockArmed, coreTimerArmed, forceEmergencyClear) == ShieldMutationDecision.REJECT_LOCKED) {
+                return DarkRoomGuardToggleResult(false, getStatus(appContext), "Dark-Room Guard is LOCKED ON (${ShieldCardLockMath.lockReasonLabel(timerLockArmed, coreTimerArmed)}).")
             }
             WatchdogPreferences.setDarkRoomGuardEnabledDirectBoot(appContext, enabled)
             if (enabled) {
@@ -130,7 +136,7 @@ object DarkRoomGuardManager {
                 else {
                     unregisterLightSensorLocked(appContext)
                     guardState = DarkRoomGuardState(lastTickMs = SystemClock.elapsedRealtime(), phase = DarkRoomGuardPhase.SCREEN_OFF)
-                    lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L
+                    lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L; lastLightCancelRemainingMs = 0L
                 }
                 val p = DarkRoomCalibrationMath.clampParameters(DarkRoomGuardStore.readCalibrationState(appContext).active)
                 Log.i(TAG, "Dark-Room Guard ARMED (${p.enterLux} lx / ${p.exitLux} lx / ${p.dwellSeconds}s)")
@@ -138,9 +144,9 @@ object DarkRoomGuardManager {
             } else {
                 unregisterLightSensorLocked(appContext); unregisterScreenReceiverLocked(appContext); cancelTickerLocked()
                 guardState = DarkRoomGuardState(lastTickMs = SystemClock.elapsedRealtime(), phase = DarkRoomGuardPhase.DISARMED)
-                lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L
+                lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L; lastLightCancelRemainingMs = 0L
                 DarkRoomEnforcementHelper.cancelWarningNotification(appContext)
-                if (forceEmergencyClear) DarkRoomEnforcementHelper.reconcileSuspensions(appContext, "emergency_disarm", forceClear = true)
+                if (forceEmergencyClear) DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "emergency_disarm")
                 Log.i(TAG, "Dark-Room Guard DISARMED (emergency=$forceEmergencyClear)")
                 return DarkRoomGuardToggleResult(true, getStatus(appContext), "Dark-Room Guard disarmed.")
             }
@@ -149,46 +155,31 @@ object DarkRoomGuardManager {
 
     fun setNightWindowEnabled(context: Context, enabled: Boolean): DarkRoomGuardToggleResult {
         val appContext = context.applicationContext
-        DarkRoomGuardStore.setNightWindowEnabled(appContext, enabled)
+        val saved = DarkRoomGuardStore.setNightWindowEnabled(appContext, enabled)
+        if (!saved) {
+            return DarkRoomGuardToggleResult(false, getStatus(appContext), "Night Window cannot be enabled while Timer Lock is active (24/7 tightening only).")
+        }
         scheduleBackgroundEval(appContext)
-        return DarkRoomGuardToggleResult(true, getStatus(appContext), if (enabled) "Night window ON (22:00–06:00 local)." else "Night window OFF (24h active).")
+        return DarkRoomGuardToggleResult(true, getStatus(appContext), if (enabled) "Night window ON (22:00–06:00 local)." else "Night window OFF (24/7 enforcement).")
     }
 
     fun setSuspendDistractionAppsEnabled(context: Context, enabled: Boolean): DarkRoomGuardToggleResult {
         val appContext = context.applicationContext
-        DarkRoomGuardStore.setSuspendDistractionAppsEnabled(appContext, enabled)
-        return DarkRoomGuardToggleResult(true, getStatus(appContext), if (enabled) "15m distraction app suspension enabled." else "15m distraction app suspension disabled.")
+        val saved = DarkRoomGuardStore.setSuspendDistractionAppsEnabled(appContext, enabled)
+        if (!saved) {
+            return DarkRoomGuardToggleResult(false, getStatus(appContext), "QuickBlock (15m) cannot be disabled while Timer Lock is active.")
+        }
+        return DarkRoomGuardToggleResult(true, getStatus(appContext), if (enabled) "15m QuickBlock on distraction apps enabled." else "15m QuickBlock on distraction apps disabled.")
     }
 
     fun setMonitoredPackages(context: Context, packages: Set<String>): DarkRoomGuardToggleResult {
         val appContext = context.applicationContext
-        val saved = DarkRoomGuardStore.setMonitoredPackages(appContext, packages)
+        val res = DarkRoomGuardStore.setMonitoredPackages(appContext, packages)
+        if (!res.allowed) {
+            return DarkRoomGuardToggleResult(false, getStatus(appContext), "Distraction apps are add-only while Timer Lock is active.")
+        }
         scheduleBackgroundEval(appContext)
-        return DarkRoomGuardToggleResult(true, getStatus(appContext), "Monitoring ${saved.size} distraction app(s).")
-    }
-
-    fun handleWarningCancelled(context: Context): Boolean {
-        val appContext = context.applicationContext
-        val cancelledEvent: DarkRoomOutcomeEvent?
-        synchronized(stateLock) {
-            val cfg = DarkRoomGuardStore.buildRuntimeConfig(appContext)
-            val prev = guardState
-            val (next, didCancel) = DarkRoomGuardMath.cancelWarning(prev, SystemClock.elapsedRealtime(), cfg)
-            if (!didCancel) return false
-            guardState = next
-            lastWarningRemainingMs = 0L; lastDwellRemainingMs = 0L
-            cancelledEvent = DarkRoomOutcomeEvent(
-                System.currentTimeMillis(), DarkRoomOutcomeType.CANCELLED_FALSE_ALARM,
-                prev.lastSeenLux ?: 0f, cfg.dwellSeconds, prev.activeTriggerPackage ?: lastForegroundPackage ?: "unknown"
-            )
-            scheduleNextTickLocked(IDLE_DARK_POLL_MS)
-        }
-        DarkRoomEnforcementHelper.cancelWarningNotification(appContext)
-        if (cancelledEvent != null) {
-            DarkRoomGuardStore.recordCalibrationOutcome(appContext, cancelledEvent)
-            Log.i(TAG, "Dark-Room warning cancelled (false alarm recorded at lux=${cancelledEvent.luxAtTrigger})")
-        }
-        return true
+        return DarkRoomGuardToggleResult(true, getStatus(appContext), "Monitoring ${res.resultingPackages.size} distraction app(s).")
     }
 
     fun applyPendingCalibration(context: Context): DarkRoomGuardToggleResult =
@@ -200,25 +191,22 @@ object DarkRoomGuardManager {
     fun resetCalibrationToDefaults(context: Context): DarkRoomGuardToggleResult =
         DarkRoomGuardStore.resetCalibrationToDefaults(context).let { (ok, msg) -> DarkRoomGuardToggleResult(ok, getStatus(context), msg) }
 
-    fun reconcileSuspensions(context: Context, reason: String): Int =
-        DarkRoomEnforcementHelper.reconcileSuspensions(context.applicationContext, reason, forceClear = false)
-
     fun emergencyClearAll(context: Context) {
         val appContext = context.applicationContext
         DarkRoomEnforcementHelper.cancelWarningNotification(appContext)
-        DarkRoomEnforcementHelper.reconcileSuspensions(appContext, "emergency_recovery", forceClear = true)
+        DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "emergency_recovery")
         setArmed(appContext, enabled = false, forceEmergencyClear = true)
     }
 
     fun syncLifecycle(context: Context) {
         val appContext = context.applicationContext
-        runCatching { DarkRoomEnforcementHelper.reconcileSuspensions(appContext, "sync_lifecycle") }
+        runCatching { DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "sync_lifecycle") }
         synchronized(stateLock) {
             appContextRef = appContext
             if (!WatchdogPreferences.isDarkRoomGuardEnabledDirectBoot(appContext)) {
                 unregisterLightSensorLocked(appContext); unregisterScreenReceiverLocked(appContext); cancelTickerLocked()
                 guardState = DarkRoomGuardState(phase = DarkRoomGuardPhase.DISARMED)
-                lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L
+                lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L; lastLightCancelRemainingMs = 0L
                 DarkRoomEnforcementHelper.cancelWarningNotification(appContext)
                 return
             }
@@ -228,7 +216,7 @@ object DarkRoomGuardManager {
             } else {
                 unregisterLightSensorLocked(appContext); cancelTickerLocked()
                 guardState = DarkRoomGuardState(lastTickMs = SystemClock.elapsedRealtime(), phase = DarkRoomGuardPhase.SCREEN_OFF)
-                lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L
+                lastDwellRemainingMs = 0L; lastWarningRemainingMs = 0L; lastLightCancelRemainingMs = 0L
                 DarkRoomEnforcementHelper.cancelWarningNotification(appContext)
             }
         }
@@ -257,11 +245,14 @@ object DarkRoomGuardManager {
             if (!armed || !screenOn) { unregisterLightSensorLocked(appContext); cancelTickerLocked() }
             val d = DarkRoomGuardMath.evaluateGuardedTick(guardState, nowElapsed, freshLux, screenOn, armed, fgPkg, localMinute, cfg)
             guardState = d.nextState
-            lastDwellRemainingMs = d.dwellRemainingMs; lastWarningRemainingMs = d.warningRemainingMs; lastForegroundPackage = fgPkg
+            lastDwellRemainingMs = d.dwellRemainingMs
+            lastWarningRemainingMs = d.warningRemainingMs
+            lastLightCancelRemainingMs = d.lightCancelRemainingMs
+            lastForegroundPackage = fgPkg
             val nextDelay = when {
                 !armed || !screenOn -> null
                 d.phase == DarkRoomGuardPhase.DWELLING || d.phase == DarkRoomGuardPhase.WARNING -> FAST_TICK_MS
-                (d.phase == DarkRoomGuardPhase.NON_DISTRACTION_APP || d.phase == DarkRoomGuardPhase.OUTSIDE_NIGHT_WINDOW || d.phase == DarkRoomGuardPhase.CANCELLED_COOLDOWN) &&
+                (d.phase == DarkRoomGuardPhase.NON_DISTRACTION_APP || d.phase == DarkRoomGuardPhase.OUTSIDE_NIGHT_WINDOW) &&
                     d.effectiveLux != null && d.effectiveLux <= cfg.enterLux -> IDLE_DARK_POLL_MS
                 else -> null
             }
@@ -271,13 +262,21 @@ object DarkRoomGuardManager {
 
         if (decision.phase == DarkRoomGuardPhase.WARNING) {
             DarkRoomEnforcementHelper.postWarningNotification(
-                appContext, decision.warningRemainingMs, decision.effectiveLux, decision.triggerPackage,
+                appContext, decision.warningRemainingMs, cfg.exitLux, decision.triggerPackage,
                 DarkRoomGuardStore.isSuspendDistractionAppsEnabled(appContext), decision.enteredWarningNow
             )
         } else {
             DarkRoomEnforcementHelper.cancelWarningNotification(appContext)
         }
-        if (decision.clearedByLightNow) {
+        if (decision.abortedWarningByLightNow) {
+            Log.i(TAG, "Dark-Room warning aborted by ambient light (>= ${cfg.exitLux} lx for 2s; briefDip=${decision.isBriefDipRecovery})")
+            if (decision.isBriefDipRecovery) {
+                DarkRoomGuardStore.recordCalibrationOutcome(
+                    appContext, DarkRoomOutcomeEvent(nowWall, DarkRoomOutcomeType.CANCELLED_FALSE_ALARM, cfg.enterLux, cfg.dwellSeconds, decision.triggerPackage ?: "unknown")
+                )
+            }
+        } else if (decision.clearedByLightNow) {
+            Log.i(TAG, "Dark-Room recovered cleanly on ambient light (lux=${decision.effectiveLux ?: cfg.exitLux})")
             DarkRoomGuardStore.recordCalibrationOutcome(
                 appContext, DarkRoomOutcomeEvent(nowWall, DarkRoomOutcomeType.CLEARED_BY_LIGHT, decision.effectiveLux ?: cfg.exitLux, cfg.dwellSeconds, decision.triggerPackage ?: "unknown")
             )
@@ -286,7 +285,7 @@ object DarkRoomGuardManager {
             triggerCount += 1
             Log.i(TAG, "Dark-Room ENFORCED at lux=${decision.effectiveLux ?: -1f} in ${decision.triggerPackage} (triggerCount=$triggerCount)")
             DarkRoomEnforcementHelper.enforceGrayscaleOneHourLock(appContext)
-            DarkRoomEnforcementHelper.enforceDistractionSuspension15mIfEnabled(appContext, cfg.monitoredPackages)
+            DarkRoomEnforcementHelper.enforceDistractionQuickBlock15mIfEnabled(appContext, cfg.monitoredPackages)
             DarkRoomGuardStore.recordCalibrationOutcome(
                 appContext, DarkRoomOutcomeEvent(nowWall, DarkRoomOutcomeType.ENFORCED, decision.effectiveLux ?: 0f, cfg.dwellSeconds, decision.triggerPackage ?: "unknown")
             )

@@ -26,10 +26,10 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             try {
                 withTimeout(ALARM_WORK_TIMEOUT_MS) {
                     when (intent.action) {
-                        DarkRoomEnforcementHelper.ACTION_DARK_ROOM_CANCEL_WARNING ->
-                            DarkRoomGuardManager.handleWarningCancelled(appContext)
+                        QuickBlockManager.ACTION_QUICK_BLOCK_EXPIRE ->
+                            QuickBlockManager.reconcileActiveQuickBlocks(appContext)
                         DarkRoomEnforcementHelper.ACTION_DARK_ROOM_SUSPEND_EXPIRE ->
-                            DarkRoomGuardManager.reconcileSuspensions(appContext, "alarm_expire")
+                            DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "legacy_alarm_expire")
                         else ->
                             ScheduleManager.reconcileAndScheduleNext(appContext, "alarm")
                     }

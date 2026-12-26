@@ -101,9 +101,9 @@ internal fun requestShieldCardUnlockOnIo(
 }
 
 /**
- * Unified per-card `CooldownManager` timer grid matching `LockFeatureCard` UX in `LockControlsUi.kt`:
- * - Zero separate `ARM CARD LOCK` or `START UNLOCK COOLDOWN` buttons.
- * - `Unlock Timer` / `Locked with X · UPWARD ONLY` 3x3 preset grid (`30s`–`7d`, green `↑` extend chips).
+ * Unified per-card `CooldownManager` Timer Lock grid matching `LockFeatureCard` UX in `LockControlsUi.kt`:
+ * - Zero separate arm or manual cooldown buttons.
+ * - `Timer Lock` / `Timer Lock · X · UPWARD ONLY` 3x3 preset grid (`30s`–`7d`, green `↑` extend chips).
  * - Inline cooldown panel (`Confirm Unlock Now` / `Cancel Unlock (Keep Locked)`) shown ONLY when
  *   flipping the card's main Switch OFF has initiated a cooldown.
  */
@@ -157,7 +157,7 @@ internal fun ShieldCardTimerBar(
         noteState.value = null
         scope.launch(Dispatchers.IO) {
             val result = runCatching { block() }.getOrElse { err ->
-                (err.localizedMessage ?: "Timer update failed.") to true
+                (err.localizedMessage ?: "Timer Lock update failed.") to true
             }
             val refreshed = readShieldCardTimerSnapshot(appContext, lockKey)
             withContext(Dispatchers.Main) {
@@ -187,7 +187,7 @@ internal fun ShieldCardTimerBar(
             ) {
                 if (isTimerLocked) {
                     Text(
-                        text = "Locked with ${CooldownManager.formatDurationShort(effectiveMs)}",
+                        text = "Timer Lock · ${CooldownManager.formatDurationShort(effectiveMs)}",
                         color = TacticalTokens.AccentReset,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -207,7 +207,7 @@ internal fun ShieldCardTimerBar(
                     )
                 } else {
                     Text(
-                        text = "Unlock Timer",
+                        text = "Timer Lock",
                         color = TacticalTokens.TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
@@ -242,13 +242,13 @@ internal fun ShieldCardTimerBar(
                             val r = CooldownManager.ratchetArmedDurationUp(appContext, lockKey, nextMs)
                             if (r.success) {
                                 onRatchetExtended?.invoke(r.newDurationMs)
-                                "Extended to ${CooldownManager.formatDurationShort(r.newDurationMs)} (upward only)." to false
+                                "Timer Lock extended to ${CooldownManager.formatDurationShort(r.newDurationMs)} (upward only)." to false
                             } else {
                                 (r.errorMessage ?: "Ratchet rejected.") to true
                             }
                         } else {
                             CooldownManager.setPreferredDurationMs(appContext, lockKey, nextMs)
-                            "Selected ${CooldownManager.formatDurationShort(nextMs)} unlock timer." to false
+                            "Selected ${CooldownManager.formatDurationShort(nextMs)} Timer Lock." to false
                         }
                     }
                 }
@@ -256,7 +256,7 @@ internal fun ShieldCardTimerBar(
 
             if (isTimerLocked && hasLongerSlot) {
                 Text(
-                    text = "Tap a longer slot to extend immediately (upward only).",
+                    text = "Tap a longer slot to extend Timer Lock immediately (upward only).",
                     color = TacticalTokens.AccentReady,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
