@@ -38,6 +38,7 @@ object PrivateDnsPolicyMath {
     const val MAX_LOCK_DURATION_MILLIS: Long = 30L * 24L * 60L * 60L * 1_000L
     const val MAX_HOSTNAME_LENGTH: Int = 253
     const val MAX_LABEL_LENGTH: Int = 63
+    const val HOST_LOCKED_ERROR_REASON: String = "Private DNS host is locked under Timer Lock"
 
     private val RFC1123_LABEL_REGEX = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -50,85 +51,53 @@ object PrivateDnsPolicyMath {
      */
     fun validateDotHostname(rawInput: String): DotHostnameValidationResult {
         if (rawInput.any { it.code < 0x20 || it.code >= 0x7F }) {
-            return DotHostnameValidationResult(
-                isValid = false,
-                normalizedHost = null,
-                errorReason = "Hostname contains control or non-ASCII characters."
-            )
+            return DotHostnameValidationResult(false, null, "Hostname contains control or non-ASCII characters.")
         }
-
         val normalized = rawInput.trim(' ').lowercase(Locale.US)
         if (normalized.isEmpty()) {
-            return DotHostnameValidationResult(
-                isValid = false,
-                normalizedHost = null,
-                errorReason = "Hostname must not be empty."
-            )
+            return DotHostnameValidationResult(false, null, "Hostname must not be empty.")
         }
-
-        if (normalized.contains("://") ||
-            normalized.contains('/') ||
-            normalized.contains(':') ||
-            normalized.contains('?') ||
-            normalized.contains('#') ||
-            normalized.contains(' ') ||
-            normalized.contains('_') ||
-            normalized.contains('[') ||
-            normalized.contains(']')
+        if (normalized.contains("://") || normalized.contains('/') || normalized.contains(':') ||
+            normalized.contains('?') || normalized.contains('#') || normalized.contains(' ') ||
+            normalized.contains('_') || normalized.contains('[') || normalized.contains(']')
         ) {
-            return DotHostnameValidationResult(
-                isValid = false,
-                normalizedHost = null,
-                errorReason = "Bare DoT hostname required (no scheme, path, port, spaces, underscores, or IPv6)."
-            )
+            return DotHostnameValidationResult(false, null, "Bare DoT hostname required (no scheme, path, port, spaces, underscores, or IPv6).")
         }
-
-        if (normalized.length > MAX_HOSTNAME_LENGTH ||
-            normalized.startsWith('.') ||
-            normalized.endsWith('.') ||
-            normalized.contains("..")
-        ) {
-            return DotHostnameValidationResult(
-                isValid = false,
-                normalizedHost = null,
-                errorReason = "Hostname violates RFC 1123 length or dot boundary constraints."
-            )
+        if (normalized.length > MAX_HOSTNAME_LENGTH || normalized.startsWith('.') || normalized.endsWith('.') || normalized.contains("..")) {
+            return DotHostnameValidationResult(false, null, "Hostname violates RFC 1123 length or dot boundary constraints.")
         }
-
         val labels = normalized.split('.')
         if (labels.size < 2) {
-            return DotHostnameValidationResult(
-                isValid = false,
-                normalizedHost = null,
-                errorReason = "Hostname must contain at least two labels separated by a dot."
-            )
+            return DotHostnameValidationResult(false, null, "Hostname must contain at least two labels separated by a dot.")
         }
-
-        if (labels.all { label -> label.all { it.isDigit() } } ||
-            labels.last().all { it.isDigit() }
-        ) {
-            return DotHostnameValidationResult(
-                isValid = false,
-                normalizedHost = null,
-                errorReason = "IP literals and all-numeric TLDs are not valid DoT hostnames."
-            )
+        if (labels.all { label -> label.all { it.isDigit() } } || labels.last().all { it.isDigit() }) {
+            return DotHostnameValidationResult(false, null, "IP literals and all-numeric TLDs are not valid DoT hostnames.")
         }
-
         for (label in labels) {
             if (label.length > MAX_LABEL_LENGTH || !RFC1123_LABEL_REGEX.matches(label)) {
-                return DotHostnameValidationResult(
-                    isValid = false,
-                    normalizedHost = null,
-                    errorReason = "Invalid RFC 1123 DNS label '$label'."
-                )
+                return DotHostnameValidationResult(false, null, "Invalid RFC 1123 DNS label '$label'.")
             }
         }
+        return DotHostnameValidationResult(true, normalized, null)
+    }
 
-        return DotHostnameValidationResult(
-            isValid = true,
-            normalizedHost = normalized,
-            errorReason = null
-        )
+    /**
+     * Rejects any attempt to change the configured strict DoT hostname while Private DNS is
+     * Timer-Locked (`isLocked == true` and normalized requested host != normalized locked host).
+     * Same-host re-apply/extension and unlocked host changes are allowed.
+     */
+    fun evaluateHostChangeGuard(
+        currentLockedHost: String?,
+        requestedRawHost: String,
+        isLocked: Boolean
+    ): DotHostnameValidationResult {
+        val validation = validateDotHostname(requestedRawHost)
+        if (!validation.isValid || validation.normalizedHost == null) return validation
+        val normalizedCurrent = currentLockedHost?.trim(' ')?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+        if (isLocked && normalizedCurrent != null && validation.normalizedHost != normalizedCurrent) {
+            return DotHostnameValidationResult(false, null, HOST_LOCKED_ERROR_REASON)
+        }
+        return validation
     }
 
     /**

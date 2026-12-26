@@ -356,4 +356,83 @@ class PrivateDnsPolicyMathTest {
         )
         assertEquals(now + thirtyDaysMs, capped)
     }
+
+    @Test
+    fun evaluateHostChangeGuardRejectsPresetSwitchAndCustomOverrideWhileLocked() {
+        val lockedHost = "family.adguard-dns.com"
+
+        val presetCloudflare = PrivateDnsPolicyMath.evaluateHostChangeGuard(
+            currentLockedHost = lockedHost,
+            requestedRawHost = "1dot1dot1dot1.cloudflare-dns.com",
+            isLocked = true
+        )
+        assertFalse(presetCloudflare.isValid)
+        assertNull(presetCloudflare.normalizedHost)
+        assertEquals("Private DNS host is locked under Timer Lock", presetCloudflare.errorReason)
+
+        val presetCleanBrowsing = PrivateDnsPolicyMath.evaluateHostChangeGuard(
+            currentLockedHost = lockedHost,
+            requestedRawHost = "family-filter-dns.cleanbrowsing.org",
+            isLocked = true
+        )
+        assertFalse(presetCleanBrowsing.isValid)
+        assertNull(presetCleanBrowsing.normalizedHost)
+        assertEquals("Private DNS host is locked under Timer Lock", presetCleanBrowsing.errorReason)
+
+        val customOverride = PrivateDnsPolicyMath.evaluateHostChangeGuard(
+            currentLockedHost = lockedHost,
+            requestedRawHost = "  DNS.Google  ",
+            isLocked = true
+        )
+        assertFalse(customOverride.isValid)
+        assertNull(customOverride.normalizedHost)
+        assertEquals("Private DNS host is locked under Timer Lock", customOverride.errorReason)
+    }
+
+    @Test
+    fun evaluateHostChangeGuardAllowsSameLockedHostReconcileAndUpwardExtensionWhileLocked() {
+        val lockedHost = "family.adguard-dns.com"
+
+        // Same host (case/whitespace insensitive) is allowed while locked for re-apply / upward extension
+        val sameHost = PrivateDnsPolicyMath.evaluateHostChangeGuard(
+            currentLockedHost = lockedHost,
+            requestedRawHost = "  FAMILY.AdGuard-DNS.com  ",
+            isLocked = true
+        )
+        assertTrue(sameHost.isValid)
+        assertEquals(lockedHost, sameHost.normalizedHost)
+        assertNull(sameHost.errorReason)
+
+        // Unlocked host change is allowed
+        val unlockedSwitch = PrivateDnsPolicyMath.evaluateHostChangeGuard(
+            currentLockedHost = lockedHost,
+            requestedRawHost = "1dot1dot1dot1.cloudflare-dns.com",
+            isLocked = false
+        )
+        assertTrue(unlockedSwitch.isValid)
+        assertEquals("1dot1dot1dot1.cloudflare-dns.com", unlockedSwitch.normalizedHost)
+        assertNull(unlockedSwitch.errorReason)
+
+        // Reconciling the already-locked host re-asserts it when observed state drifts
+        val drifted = PrivateDnsPolicyMath.reconcile(
+            desiredMode = PrivateDnsMode.STRICT_HOST,
+            desiredHost = lockedHost,
+            observedMode = PrivateDnsMode.OPPORTUNISTIC,
+            observedHost = null,
+            lockUntilMillis = now + oneHourMs,
+            nowMillis = now
+        )
+        assertEquals(PrivateDnsReconcileAction.FLAG_TAMPER_AND_REAPPLY, drifted.action)
+        assertEquals(lockedHost, drifted.targetHost)
+        assertTrue(drifted.isLockActive)
+        assertTrue(drifted.tamperDetected)
+
+        // Upward Timer Lock extension adds strictly on top of active lock while keeping the locked host
+        val extendedUntil = PrivateDnsPolicyMath.extendLockUntilMillis(
+            existingLockUntilMillis = now + oneHourMs,
+            nowMillis = now,
+            addedDurationMillis = 6L * oneHourMs
+        )
+        assertEquals(now + 7L * oneHourMs, extendedUntil)
+    }
 }

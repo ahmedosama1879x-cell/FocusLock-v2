@@ -108,8 +108,12 @@ internal fun PrivateDnsDotCard(
         scope.launch(Dispatchers.IO) {
             val loaded = runCatching { readPrivateDnsSnapshot(appContext) }.getOrNull() ?: return@launch
             withContext(Dispatchers.Main) {
+                val now = System.currentTimeMillis()
                 snapState.value = loaded
-                nowMsState.longValue = System.currentTimeMillis()
+                nowMsState.longValue = now
+                if (loaded.cardLockArmed || (loaded.policy.lockUntilMillis != null && loaded.policy.lockUntilMillis > now)) {
+                    (loaded.policy.desiredHost ?: loaded.observed.host)?.let { hostInputState.value = it }
+                }
             }
         }
     }
@@ -204,10 +208,7 @@ internal fun PrivateDnsDotCard(
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {
             ShieldCardHeader("PRIVATE DNS (DoT)", badge, accent, lockedIcon = isLockedBounded, badgeColor = if (isLockedBounded) TacticalTokens.AccentLocked else accent)
             Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(PrivateDnsShape)
-                    .background(TacticalTokens.BgElevated)
+                Modifier.fillMaxWidth().clip(PrivateDnsShape).background(TacticalTokens.BgElevated)
                     .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, PrivateDnsShape)
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -216,23 +217,13 @@ internal fun PrivateDnsDotCard(
                 Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         snap.observed.host ?: if (effectiveDo) "Opportunistic / Auto" else "Device Owner inactive",
-                        color = TacticalTokens.TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        color = TacticalTokens.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace, maxLines = 2, overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        if (isLockedBounded) {
-                            "Toggle OFF to start unlock cooldown (upward-only, max 30d)."
-                        } else {
-                            "Strict DoT host with bounded lock (30s–7d, upward-only)."
-                        },
-                        color = TacticalTokens.TextSecondary,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 2
+                        if (isLockedBounded) "Toggle OFF to start unlock cooldown (upward-only, max 30d)."
+                        else "Strict DoT host with bounded lock (30s–7d, upward-only).",
+                        color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 2
                     )
                 }
                 Switch(
@@ -280,28 +271,28 @@ internal fun PrivateDnsDotCard(
                         label = label,
                         selected = hostInputState.value.trim().equals(host, ignoreCase = true),
                         accent = accent,
-                        enabled = !busyState.value,
+                        enabled = !busyState.value && !isLockedBounded,
                         modifier = Modifier.weight(1f)
                     ) {
-                        hostInputState.value = host
-                        feedbackState.value = null
+                        if (!isLockedBounded) { hostInputState.value = host; feedbackState.value = null }
                     }
                 }
             }
 
             OutlinedTextField(
                 value = hostInputState.value,
-                onValueChange = { hostInputState.value = it; feedbackState.value = null },
+                onValueChange = { if (!isLockedBounded) { hostInputState.value = it; feedbackState.value = null } },
                 singleLine = true,
-                enabled = !busyState.value,
+                readOnly = isLockedBounded,
+                enabled = !busyState.value && !isLockedBounded,
                 modifier = Modifier.fillMaxWidth(),
                 textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = TacticalTokens.TextPrimary),
                 placeholder = { Text("family.adguard-dns.com", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
             )
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ShieldActionButton(if (busyState.value) "WORKING..." else "APPLY", accent, !busyState.value && effectiveDo, Modifier.weight(1f)) {
-                    applyStrictAndArm()
+                ShieldActionButton(if (busyState.value) "WORKING..." else "APPLY", accent, !busyState.value && effectiveDo && !isLockedBounded, Modifier.weight(1f)) {
+                    if (!isLockedBounded) applyStrictAndArm()
                 }
                 ShieldActionButton(if (busyState.value) "WORKING..." else "RECONCILE", LocalTacticalPalette.current.accent, !busyState.value && effectiveDo, Modifier.weight(1f)) {
                     busyState.value = true

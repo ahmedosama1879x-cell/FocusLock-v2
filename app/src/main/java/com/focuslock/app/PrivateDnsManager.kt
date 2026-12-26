@@ -86,6 +86,21 @@ object PrivateDnsManager {
         synchronized(managerLock) {
             val dpm = requireDeviceOwner(appContext) { return it }
             val stored = readPolicyLocked(appContext)
+            val observed = readObservedStateInternal(appContext, dpm)
+            val currentLockedHost = stored.desiredHost?.takeIf { stored.desiredMode == PrivateDnsMode.STRICT_HOST }
+                ?: observed.host?.takeIf { observed.mode == PrivateDnsMode.STRICT_HOST }
+            val isLocked = (stored.lockUntilMillis != null && nowMillis < stored.lockUntilMillis) ||
+                WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, CooldownManager.LOCK_KEY_PRIVATE_DNS_CARD) ||
+                (currentLockedHost != null && WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext))
+            val hostGuard = PrivateDnsPolicyMath.evaluateHostChangeGuard(currentLockedHost, rawHost, isLocked)
+            if (!hostGuard.isValid || hostGuard.normalizedHost == null) {
+                Log.w(TAG, "Blocked Private DNS host change while locked: current=$currentLockedHost requested=$normalizedHost")
+                return PrivateDnsOperationResult(
+                    false, PrivateDnsStatus.LOCK_ACTIVE, currentLockedHost, observed.mode, observed.host,
+                    clampCorruptedLock(stored.lockUntilMillis, nowMillis), false, null,
+                    hostGuard.errorReason ?: PrivateDnsPolicyMath.HOST_LOCKED_ERROR_REASON
+                )
+            }
             val effectiveLock = try {
                 when {
                     lockDurationMillis == null -> mergeBoundedLockUntil(stored.lockUntilMillis, null, nowMillis)
@@ -95,7 +110,6 @@ object PrivateDnsManager {
             } catch (e: IllegalArgumentException) {
                 return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, e.message ?: "Invalid lock timestamp.")
             }
-            val observed = readObservedStateInternal(appContext, dpm)
             val decision = reconcileSafe(PrivateDnsMode.STRICT_HOST, normalizedHost, observed, effectiveLock, nowMillis)
                 ?: return failureResult(PrivateDnsStatus.ILLEGAL_ARGUMENT, "Failed to reconcile Private DNS policy.", observed)
             val result = executeDecision(appContext, dpm, decision, observed, effectiveLock)
@@ -276,10 +290,8 @@ object PrivateDnsManager {
 
     private inline fun <T> safeReadDpm(op: String, fallback: T, call: () -> T): T = try {
         call()
-    } catch (e: SecurityException) {
-        Log.w(TAG, "$op failed", e); fallback
-    } catch (e: IllegalArgumentException) {
-        Log.w(TAG, "$op failed", e); fallback
+    } catch (e: Exception) {
+        if (e is SecurityException || e is IllegalArgumentException) { Log.w(TAG, "$op failed", e); fallback } else throw e
     }
 
     private fun reconcileSafe(
@@ -308,12 +320,9 @@ object PrivateDnsManager {
     }
 
     private fun failureResult(
-        status: PrivateDnsStatus, message: String,
-        observed: ObservedPrivateDnsState = ObservedPrivateDnsState(PrivateDnsMode.OFF, null, false),
+        status: PrivateDnsStatus, message: String, observed: ObservedPrivateDnsState = ObservedPrivateDnsState(PrivateDnsMode.OFF, null, false),
         lockUntilMillis: Long? = null, tamperDetected: Boolean = false
-    ): PrivateDnsOperationResult = PrivateDnsOperationResult(
-        false, status, null, observed.mode, observed.host, lockUntilMillis, tamperDetected, null, message
-    )
+    ): PrivateDnsOperationResult = PrivateDnsOperationResult(false, status, null, observed.mode, observed.host, lockUntilMillis, tamperDetected, null, message)
 
     private fun isDeviceOwnerSafe(appContext: Context, dpm: DevicePolicyManager?): Boolean =
         safeReadDpm("isDeviceOwnerApp", false) { dpm?.isDeviceOwnerApp(appContext.packageName) == true }
@@ -332,10 +341,8 @@ object PrivateDnsManager {
 
     private fun writePolicyLocked(appContext: Context, mode: PrivateDnsMode, host: String?, lockUntilMillis: Long?): Boolean {
         val ok = getDeviceProtectedPrefs(appContext).edit()
-            .putString(DE_KEY_DESIRED_MODE, mode.name)
-            .putString(DE_KEY_DESIRED_HOST, host)
-            .putLong(DE_KEY_LOCK_UNTIL_MILLIS, lockUntilMillis ?: UNSET_LOCK_UNTIL)
-            .commit()
+            .putString(DE_KEY_DESIRED_MODE, mode.name).putString(DE_KEY_DESIRED_HOST, host)
+            .putLong(DE_KEY_LOCK_UNTIL_MILLIS, lockUntilMillis ?: UNSET_LOCK_UNTIL).commit()
         if (!ok) Log.e(TAG, "Failed to commit Private DNS policy to Direct-Boot storage")
         return ok
     }
