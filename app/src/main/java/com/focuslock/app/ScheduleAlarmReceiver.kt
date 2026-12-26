@@ -26,8 +26,10 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             try {
                 withTimeout(ALARM_WORK_TIMEOUT_MS) {
                     when (intent.action) {
-                        QuickBlockManager.ACTION_QUICK_BLOCK_EXPIRE ->
+                        QuickBlockManager.ACTION_QUICK_BLOCK_EXPIRE -> {
+                            Log.i(QuickBlockManager.TAG, "ScheduleAlarmReceiver: ACTION_QUICK_BLOCK_EXPIRE fired")
                             QuickBlockManager.reconcileActiveQuickBlocks(appContext)
+                        }
                         DarkRoomEnforcementHelper.ACTION_DARK_ROOM_SUSPEND_EXPIRE ->
                             DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "legacy_alarm_expire")
                         else ->

@@ -2,8 +2,11 @@ package com.focuslock.app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -31,6 +34,8 @@ import com.focuslock.app.domain.ResetTimerMath
 import com.focuslock.app.domain.ResetTimerState
 import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dedicated AccessibilityService for M7.5 / M8A Vault guards:
@@ -289,14 +294,46 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
 
     private var lastAppliedPackageNames: Set<String> = emptySet()
 
+    @Volatile
+    private var nextQuickBlockExpiryMs: Long = 0L
+
+    private val quickBlockReconcileInFlight = AtomicBoolean(false)
+    private val quickBlockExecutor = Executors.newSingleThreadExecutor()
+
     // Strong reference prevents SharedPreferences' WeakHashMap from collecting the listener
     private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var registeredPrefs: SharedPreferences? = null
+    private var quickBlockPrefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    private var registeredQuickBlockPrefs: SharedPreferences? = null
+    private var screenStateReceiverRegistered: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var shieldOverlayView: View? = null
     private var shieldAttached: Boolean = false
     private var nonSettingsDismissScheduled: Boolean = false
+
+    private val quickBlockExpiryRunnable = object : Runnable {
+        override fun run() {
+            val expiryMs = nextQuickBlockExpiryMs
+            if (expiryMs <= 0L) return
+            val remainingMs = expiryMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0L) {
+                checkQuickBlockExpiryIfDue("handler_due")
+            } else {
+                mainHandler.removeCallbacks(this)
+                mainHandler.postDelayed(this, remainingMs + 300L)
+            }
+        }
+    }
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT ->
+                    checkQuickBlockExpiryIfDue(intent.action ?: "screen_on")
+            }
+        }
+    }
 
     private val hardFailsafeDismissRunnable = Runnable {
         dismissShieldOverlayImmediate("hard_ttl_1500ms")
@@ -324,6 +361,11 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         val dePrefs = WatchdogPreferences.getDirectBootSharedPreferences(applicationContext)
         refreshCachedPolicyState(dePrefs, forceUpdateServiceInfo = true)
         registerPrefsListener(dePrefs)
+        val qbPrefs = QuickBlockStorageAlarmHelper.getDirectBootSharedPreferences(applicationContext)
+        refreshQuickBlockExpiryCache(qbPrefs)
+        registerQuickBlockPrefsListener(qbPrefs)
+        registerScreenStateReceiver()
+        checkQuickBlockExpiryIfDue("service_connected")
         runCatching { SystemPolicyManager.reconcileInstallLockRestriction(applicationContext) }
         runCatching { AppStoreLockManager.restoreLegacyHeldPackagesIfAny(applicationContext) }
         runCatching { DarkRoomGuardManager.syncLifecycle(applicationContext) }
@@ -411,6 +453,99 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         registeredPrefs = null
     }
 
+    private fun registerQuickBlockPrefsListener(qbPrefs: SharedPreferences) {
+        if (quickBlockPrefsListener != null && registeredQuickBlockPrefs === qbPrefs) return
+        unregisterQuickBlockPrefsListener()
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            if (key == null ||
+                key == QuickBlockStorageAlarmHelper.DE_KEY_SESSIONS ||
+                key == QuickBlockStorageAlarmHelper.DE_KEY_BOOT_COUNT
+            ) {
+                refreshQuickBlockExpiryCache(prefs)
+            }
+        }
+        quickBlockPrefsListener = listener
+        registeredQuickBlockPrefs = qbPrefs
+        qbPrefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    private fun unregisterQuickBlockPrefsListener() {
+        val listener = quickBlockPrefsListener
+        val prefs = registeredQuickBlockPrefs
+        if (listener != null && prefs != null) {
+            runCatching { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+        }
+        quickBlockPrefsListener = null
+        registeredQuickBlockPrefs = null
+        mainHandler.removeCallbacks(quickBlockExpiryRunnable)
+        nextQuickBlockExpiryMs = 0L
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenStateReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(screenStateReceiver, filter)
+            }
+            screenStateReceiverRegistered = true
+        }.onFailure { err ->
+            Log.w(TAG, "SettingsGuardAccessibilityService: failed registering screen receiver", err)
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenStateReceiverRegistered) return
+        screenStateReceiverRegistered = false
+        runCatching { unregisterReceiver(screenStateReceiver) }
+    }
+
+    private fun refreshQuickBlockExpiryCache(qbPrefs: SharedPreferences) {
+        val expiryMs = runCatching {
+            QuickBlockStorageAlarmHelper.readNextExpiryElapsedMs(qbPrefs, cachedBootCount)
+        }.getOrDefault(0L)
+        nextQuickBlockExpiryMs = expiryMs
+        mainHandler.removeCallbacks(quickBlockExpiryRunnable)
+        if (expiryMs > 0L) {
+            val remainingMs = expiryMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0L) {
+                checkQuickBlockExpiryIfDue("cache_refresh_due")
+            } else {
+                mainHandler.postDelayed(quickBlockExpiryRunnable, remainingMs + 300L)
+            }
+        }
+    }
+
+    private fun checkQuickBlockExpiryIfDue(trigger: String) {
+        val expiryMs = nextQuickBlockExpiryMs
+        if (expiryMs <= 0L) return
+        if (SystemClock.elapsedRealtime() < expiryMs) return
+        if (!quickBlockReconcileInFlight.compareAndSet(false, true)) return
+        runCatching {
+            quickBlockExecutor.execute {
+                try {
+                    Log.i(QuickBlockManager.TAG, "SettingsGuard background expiry trigger[$trigger]: reconciling QuickBlock")
+                    QuickBlockManager.reconcileActiveQuickBlocks(applicationContext)
+                } catch (e: Exception) {
+                    Log.w(QuickBlockManager.TAG, "SettingsGuard background expiry trigger[$trigger] failed", e)
+                } finally {
+                    val qbPrefs = registeredQuickBlockPrefs
+                        ?: QuickBlockStorageAlarmHelper.getDirectBootSharedPreferences(applicationContext)
+                    refreshQuickBlockExpiryCache(qbPrefs)
+                    quickBlockReconcileInFlight.set(false)
+                }
+            }
+        }.onFailure {
+            quickBlockReconcileInFlight.set(false)
+        }
+    }
+
     private fun refreshCachedPolicyState(
         dePrefs: SharedPreferences,
         forceUpdateServiceInfo: Boolean = false
@@ -479,6 +614,13 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        val topEventType = event.eventType
+        if (topEventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            topEventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            topEventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            checkQuickBlockExpiryIfDue("window_event")
+        }
         val watchArmed = watchdogLockArmed
         val overlayArmed = overlayGuardLockArmed
         val historyArmed = historyAccountabilityLockArmed
@@ -1478,12 +1620,17 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         unregisterPrefsListener()
+        unregisterQuickBlockPrefsListener()
+        unregisterScreenStateReceiver()
         dismissShieldOverlayImmediate("onUnbind")
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         unregisterPrefsListener()
+        unregisterQuickBlockPrefsListener()
+        unregisterScreenStateReceiver()
+        runCatching { quickBlockExecutor.shutdownNow() }
         dismissShieldOverlayImmediate("onDestroy")
         super.onDestroy()
     }

@@ -133,17 +133,16 @@ fun QuickBlockSection(
         while (true) {
             val now = SystemClock.elapsedRealtime()
             nowElapsedMsState.longValue = now
-            val rem = activeSessions.maxOfOrNull { QuickBlockEngine.remainingMs(it, now) } ?: 0L
-            if (rem <= 0L) {
-                activeSessionsState.value = withContext(Dispatchers.IO) {
+            val minRem = activeSessions.minOfOrNull { QuickBlockEngine.remainingMs(it, now) } ?: 0L
+            if (minRem <= 0L) {
+                val refreshed = withContext(Dispatchers.IO) {
                     QuickBlockManager.reconcileActiveQuickBlocks(appContext)
                     QuickBlockManager.getActiveSessions(appContext)
                 }
-                nowElapsedMsState.longValue = SystemClock.elapsedRealtime()
-                onQuickBlockReconciled()
-                break
+                activeSessionsState.value = refreshed; if (refreshed.isEmpty()) feedbackMessageState.value = null
+                nowElapsedMsState.longValue = SystemClock.elapsedRealtime(); onQuickBlockReconciled(); break
             }
-            delay(1_000L)
+            delay(minOf(1_000L, minRem.coerceAtLeast(1L)))
         }
     }
 

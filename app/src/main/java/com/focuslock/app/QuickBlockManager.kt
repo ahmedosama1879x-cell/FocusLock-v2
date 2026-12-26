@@ -219,6 +219,13 @@ object QuickBlockManager {
         }
     }
 
+    fun getAppliedPackages(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            return QuickBlockStorageAlarmHelper.readState(appContext).appliedPackages
+        }
+    }
+
     /** Emergency Recovery teardown hook: clears all Quick Block sessions, cancels alarm, and unsuspends owned packages. */
     fun emergencyClearAll(context: Context): ReconcileResult {
         val appContext = context.applicationContext
@@ -247,9 +254,9 @@ object QuickBlockManager {
         extraProtected: Set<String>
     ): ReconcileResult {
         val stored = QuickBlockStorageAlarmHelper.readState(appContext)
-        val externallyLocked = collectExternallyLockedPackages(appContext, browserLockArmed)
+        val externalLockReasons = collectExternalLockReasons(appContext, browserLockArmed)
         val plan: QuickBlockReconcilePlan = QuickBlockReconcileMath.computeReconcilePlan(
-            stored.sessions, stored.appliedPackages, externallyLocked, extraProtected,
+            stored.sessions, stored.appliedPackages, externalLockReasons.keys, extraProtected,
             browserLockArmed, nowElapsedMs, stored.savedBootCount, currentBootCount
         )
 
@@ -265,15 +272,11 @@ object QuickBlockManager {
             )
         }
 
-        val suspended = LinkedHashSet<String>()
-        val unsuspended = LinkedHashSet<String>()
-        var failedCount = 0
-        for (pkg in plan.packagesToSuspend) {
-            if (AppSuspensionManager.setPackageSuspended(appContext, pkg, true).isSuccess) suspended.add(pkg) else failedCount++
-        }
-        for (pkg in plan.packagesToUnsuspend) {
-            if (AppSuspensionManager.setPackageSuspended(appContext, pkg, false).isSuccess) unsuspended.add(pkg) else failedCount++
-        }
+        val suspendBatch = AppSuspensionManager.applyDpmSuspensionOnly(appContext, plan.packagesToSuspend, suspended = true)
+        val unsuspendBatch = AppSuspensionManager.applyDpmSuspensionOnly(appContext, plan.packagesToUnsuspend, suspended = false)
+        val suspended = suspendBatch.succeededPackages
+        val unsuspended = unsuspendBatch.succeededPackages
+        val failedCount = suspendBatch.failedPackages.size + unsuspendBatch.failedPackages.size
 
         val nextApplied = QuickBlockReconcileMath.computeNextAppliedPackages(
             stored.appliedPackages, plan.activePackages, suspended, plan.packagesToUnsuspend, unsuspended
@@ -283,14 +286,17 @@ object QuickBlockManager {
         QuickBlockStorageAlarmHelper.syncExpiryAlarm(appContext, plan.activeSessions)
         QuickBlockStorageAlarmHelper.notifyStateChanged()
 
-        Log.i(
-            TAG,
-            "reconcile[$reason]: sessions=${plan.activeSessions.size}, pruned=${plan.prunedSessionCount}, " +
-                "suspended=${suspended.size}, unsuspended=${unsuspended.size}, preserved=${plan.preservedExternalPackages.size}, failed=$failedCount"
-        )
+        Log.i(TAG, "reconcile[$reason]: sessions=${plan.activeSessions.size}, pruned=${plan.prunedSessionCount}, suspended=${suspended.size}, unsuspended=${unsuspended.size}, preserved=${plan.preservedExternalPackages.size}, failed=$failedCount")
+        if (plan.prunedSessionCount > 0 || plan.rebootEpochReset || unsuspended.isNotEmpty() || plan.preservedExternalPackages.isNotEmpty() || unsuspendBatch.failedPackages.isNotEmpty()) {
+            val keptSummary = plan.preservedExternalPackages.sorted().joinToString(", ") { pkg ->
+                "$pkg(${externalLockReasons[pkg]?.sorted()?.joinToString("+") ?: "external"})"
+            }
+            Log.i(TAG, "expiry[$reason]: autoUnsuspended=${unsuspended.sorted()}, keptSuspended=[$keptSummary], failedUnsuspend=${unsuspendBatch.failedPackages.sorted()}")
+        }
         return ReconcileResult(
             plan.activeSessions.size, plan.prunedSessionCount, plan.rebootEpochReset, plan.activePackages,
-            suspended.size, unsuspended.size, plan.preservedExternalPackages.size, plan.skippedProtectedPackages.size, failedCount, true
+            suspended.size, unsuspended.size, plan.preservedExternalPackages.size,
+            plan.skippedProtectedPackages.size + suspendBatch.skippedProtectedPackages.size, failedCount, true
         )
     }
 
@@ -301,30 +307,32 @@ object QuickBlockManager {
     }
 
     private fun collectExtraProtectedPackages(appContext: Context, includeDarkRoomBenign: Boolean = false): Set<String> {
-        val protected = HashSet<String>()
-        protected.add(appContext.packageName)
+        val protected = HashSet<String>().apply { add(appContext.packageName) }
         if (includeDarkRoomBenign) protected.addAll(DarkRoomGuardMath.BENIGN_ALWAYS_EXCLUDED_PACKAGES)
         runCatching { protected.addAll(AppSuspensionManager.getProtectedFromFreezePackages(appContext)) }
         return protected
     }
 
-    private fun collectExternallyLockedPackages(appContext: Context, browserLockArmed: Boolean): Set<String> {
-        val locked = HashSet<String>()
-        locked.addAll(WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext))
-        locked.addAll(WatchdogPreferences.getHiddenPackagesDirectBoot(appContext))
+    private fun collectExternalLockReasons(appContext: Context, browserLockArmed: Boolean): Map<String, Set<String>> {
+        val reasons = HashMap<String, MutableSet<String>>()
+        fun addReason(pkgs: Collection<String>, tag: String) {
+            for (pkg in pkgs) pkg.trim().takeIf { it.isNotEmpty() }?.let { reasons.getOrPut(it) { LinkedHashSet() }.add(tag) }
+        }
+        addReason(WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext), "manual")
+        addReason(WatchdogPreferences.getHiddenPackagesDirectBoot(appContext), "manual")
         val scheduleApplied = WatchdogPreferences.isScheduleAppliedActiveDirectBoot(appContext)
         val scheduleWindowActive = runCatching {
             ScheduleMath.isAnyRuleActiveAt(WatchdogPreferences.getScheduleRulesDirectBoot(appContext), ZonedDateTime.now())
         }.getOrDefault(false)
-        if (scheduleApplied || scheduleWindowActive) locked.addAll(WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext))
+        if (scheduleApplied || scheduleWindowActive) addReason(WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext), "overnight_schedule")
         if (browserLockArmed) {
-            locked.add(QuickBlockReconcileMath.CHROME_PACKAGE)
-            locked.addAll(WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext))
+            addReason(listOf(QuickBlockReconcileMath.CHROME_PACKAGE), "browser_lock")
+            addReason(WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext), "browser_lock")
         }
         if (WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)) {
-            locked.addAll(WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext))
-            locked.addAll(WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext))
+            addReason(WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext), "oem_escape_lock")
+            addReason(WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext), "oem_escape_lock")
         }
-        return locked
+        return reasons
     }
 }

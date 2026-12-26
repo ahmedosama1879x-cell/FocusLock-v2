@@ -258,6 +258,9 @@ class MainActivity : ComponentActivity() {
         reconcileActiveLockTaskSession(source = "onResume")
         consumePendingBootShieldTrigger()
         runCatching { DarkRoomGuardManager.syncLifecycle(applicationContext) }
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { QuickBlockManager.reconcileActiveQuickBlocks(applicationContext) }
+        }
     }
 
     override fun onPause() {
@@ -909,19 +912,31 @@ private fun reconcileSuspendLocksOnIo(
     }
     val browserOwnedSuspended = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
     val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
+    val quickBlockOwned = QuickBlockManager.getActivePackages(appContext) +
+        QuickBlockManager.getAppliedPackages(appContext)
+    val scheduleOwned = if (WatchdogPreferences.isScheduleAppliedActiveDirectBoot(appContext)) {
+        WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext)
+    } else {
+        emptySet()
+    }
     val oemEscapeArmed = WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)
     val oemEscapeOwnedHidden = WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext)
     val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
 
-    // Upgrade backfill (zero lockout surprise): pre-Patch-2 suspended/hidden apps default to 30s
+    // Upgrade backfill (zero lockout surprise): pre-Patch-2 suspended/hidden apps default to 30s.
+    // Never backfill packages owned exclusively by Browser Lock, QuickBlock (incl. Dark-Room 15m),
+    // or Overnight Schedule into Shields manual userSuspendedPackages / CooldownManager keys.
     for (app in loadedApps) {
         if (app.isSuspended) {
             val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+            val hasManualRecord = userSuspended.contains(app.packageName) ||
+                CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)
             val exclusivelyBrowserOwned = browserStatus.isBrowserLockArmed &&
                 (browserManagedPkgs.contains(app.packageName) || browserOwnedSuspended.contains(app.packageName)) &&
-                !userSuspended.contains(app.packageName) &&
-                !CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)
-            if (!exclusivelyBrowserOwned) {
+                !hasManualRecord
+            val exclusivelyQuickBlockOwned = quickBlockOwned.contains(app.packageName) && !hasManualRecord
+            val exclusivelyScheduleOwned = scheduleOwned.contains(app.packageName) && !hasManualRecord
+            if (!exclusivelyBrowserOwned && !exclusivelyQuickBlockOwned && !exclusivelyScheduleOwned) {
                 if (!CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)) {
                     CooldownManager.recordArmedDuration(
                         appContext,
@@ -1625,6 +1640,7 @@ private fun FocusLockApp(
         isRefreshingApps = true
         jobHolder.appsRefreshJob = scope.launch {
             val (apps, browserStatus, timerSnapshot) = withContext(Dispatchers.IO) {
+                runCatching { QuickBlockManager.reconcileActiveQuickBlocks(appContext) }
                 val loaded = AppSuspensionManager.loadApps(appContext, includeSystem = includeSystem)
                 val browserDns = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
                 reconcileSuspendLocksOnIo(appContext, loaded, browserDns)
@@ -2281,12 +2297,18 @@ private fun FocusLockApp(
                                     } else {
                                         emptySet()
                                     }
+                                    val quickBlockActive = QuickBlockManager.getActivePackages(appContext)
+                                    val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
                                     for (app in installedApps) {
                                         val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
                                         val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
                                         val isBrowserManaged = browserStatus.isBrowserLockArmed &&
                                             managedBrowsers.contains(app.packageName)
+                                        val hasManualSuspend = userSuspended.contains(app.packageName) ||
+                                            CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)
+                                        val isQuickBlockOnly = quickBlockActive.contains(app.packageName) && !hasManualSuspend
                                         val hasUserSuspend = app.isSuspended &&
+                                            !isQuickBlockOnly &&
                                             (!isBrowserManaged || CooldownManager.hasRecordedArmedDuration(appContext, suspendKey))
                                         if (hasUserSuspend && CooldownManager.getPendingCooldown(appContext, suspendKey) == null) {
                                             CooldownManager.startSnapshottedUnlockCooldown(

@@ -493,4 +493,105 @@ class QuickBlockMathTest {
         assertEquals(1, roundTripped.size)
         assertEquals(now + QuickBlockEngine.MAX_DURATION_MS, roundTripped[0].endsAtElapsedMs)
     }
+
+    @Test
+    fun darkRoomQuickBlockExpiryReturnsAllDistractionAppsToUnsuspendWithZeroManualConfirmation() {
+        val minute = 60L * 1_000L
+        val startMs = 500_000L
+        val instagramPkg = "com.instagram.android"
+        val tiktokPkg = "com.zhiliaoapp.musically"
+        val distractionApps = setOf(instagramPkg, tiktokPkg, youtubePkg)
+
+        // 1. Dark-Room Guard triggers a 15m QuickBlock (without touching manualSuspendedPackages)
+        val sessions = QuickBlockEngine.mergeExternalActivation(
+            existingSessions = emptyList(),
+            profileId = "dark_room_quick_block",
+            packages = distractionApps,
+            nowElapsedMs = startMs,
+            requestedDurationMs = DarkRoomGuardMath.ENFORCED_SUSPEND_DURATION_MS,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        val expiryMs = startMs + 15L * minute
+        assertEquals(1, sessions.size)
+        assertEquals(expiryMs, sessions[0].endsAtElapsedMs)
+
+        // 2. 1ms before 00:00 -> still active, nothing unsuspended yet
+        val beforeExpiryPlan = QuickBlockReconcileMath.computeReconcilePlan(
+            storedSessions = sessions,
+            previouslyAppliedPackages = distractionApps,
+            externallyLockedPackages = emptySet(),
+            nowElapsedMs = expiryMs - 1L,
+            savedBootCount = 3,
+            currentBootCount = 3
+        )
+        assertEquals(1, beforeExpiryPlan.activeSessions.size)
+        assertEquals(distractionApps, beforeExpiryPlan.activePackages)
+        assertTrue(beforeExpiryPlan.packagesToUnsuspend.isEmpty())
+
+        // 3. At exact 00:00 expiry -> ALL distraction apps returned in packagesToUnsuspend automatically
+        val atExpiryPlan = QuickBlockReconcileMath.computeReconcilePlan(
+            storedSessions = sessions,
+            previouslyAppliedPackages = distractionApps,
+            externallyLockedPackages = emptySet(),
+            nowElapsedMs = expiryMs,
+            savedBootCount = 3,
+            currentBootCount = 3
+        )
+        assertTrue(atExpiryPlan.activeSessions.isEmpty())
+        assertTrue(atExpiryPlan.activePackages.isEmpty())
+        assertEquals(1, atExpiryPlan.prunedSessionCount)
+        assertEquals(distractionApps, atExpiryPlan.packagesToUnsuspend)
+        assertTrue(atExpiryPlan.preservedExternalPackages.isEmpty())
+
+        val nextApplied = QuickBlockReconcileMath.computeNextAppliedPackages(
+            previouslyAppliedPackages = distractionApps,
+            activePackages = atExpiryPlan.activePackages,
+            successfullySuspended = emptySet(),
+            toUnsuspend = atExpiryPlan.packagesToUnsuspend,
+            successfullyUnsuspended = atExpiryPlan.packagesToUnsuspend
+        )
+        assertTrue(nextApplied.isEmpty())
+    }
+
+    @Test
+    fun expiredQuickBlockUnsuspendsOnlyQuickBlockOwnedAppsAndPreservesGenuineManualSuspensions() {
+        val minute = 60L * 1_000L
+        val startMs = 900_000L
+        val instagramPkg = "com.instagram.android"
+        val redditPkg = "com.reddit.frontpage"
+        val distractionApps = setOf(instagramPkg, redditPkg, youtubePkg)
+        val manualSuspendedPackages = setOf(youtubePkg) // Genuinely manually suspended in Shields
+
+        val sessions = QuickBlockEngine.mergeExternalActivation(
+            existingSessions = emptyList(),
+            profileId = "dark_room_quick_block",
+            packages = distractionApps,
+            nowElapsedMs = startMs,
+            requestedDurationMs = 15L * minute,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        val expiryMs = startMs + 15L * minute
+
+        val plan = QuickBlockReconcileMath.computeReconcilePlan(
+            storedSessions = sessions,
+            previouslyAppliedPackages = distractionApps,
+            externallyLockedPackages = manualSuspendedPackages,
+            nowElapsedMs = expiryMs,
+            savedBootCount = 4,
+            currentBootCount = 4
+        )
+        assertTrue(plan.activeSessions.isEmpty())
+        assertEquals(setOf(instagramPkg, redditPkg), plan.packagesToUnsuspend)
+        assertEquals(setOf(youtubePkg), plan.preservedExternalPackages)
+
+        // After auto-unsuspending QuickBlock-owned apps, applied set clears completely while manual lock stays intact
+        val nextApplied = QuickBlockReconcileMath.computeNextAppliedPackages(
+            previouslyAppliedPackages = distractionApps,
+            activePackages = plan.activePackages,
+            successfullySuspended = emptySet(),
+            toUnsuspend = plan.packagesToUnsuspend,
+            successfullyUnsuspended = plan.packagesToUnsuspend
+        )
+        assertTrue(nextApplied.isEmpty())
+    }
 }

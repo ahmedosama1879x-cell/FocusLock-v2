@@ -4,6 +4,7 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.os.Build
 import android.util.Log
 import com.focuslock.app.domain.QuickBlockEngine
@@ -27,9 +28,9 @@ internal object QuickBlockStorageAlarmHelper {
 
     private const val TAG = QuickBlockManager.TAG
     private const val DE_PREFS_NAME = "focuslock_quick_block_de"
-    private const val DE_KEY_SESSIONS = "active_sessions_v1"
+    internal const val DE_KEY_SESSIONS = "active_sessions_v1"
     private const val DE_KEY_APPLIED_PACKAGES = "applied_packages_v1"
-    private const val DE_KEY_BOOT_COUNT = "saved_boot_count_v1"
+    internal const val DE_KEY_BOOT_COUNT = "saved_boot_count_v1"
     private const val REQUEST_CODE_QUICK_BLOCK_EXPIRE = 11_004
     private const val EXPIRY_WAKE_BUFFER_MS = 250L
 
@@ -40,9 +41,22 @@ internal object QuickBlockStorageAlarmHelper {
         _stateVersion.value = _stateVersion.value + 1L
     }
 
-    private fun getDeviceProtectedPrefs(appContext: Context) =
-        appContext.createDeviceProtectedStorageContext()
+    internal fun getDirectBootSharedPreferences(appContext: Context): SharedPreferences =
+        appContext.applicationContext.createDeviceProtectedStorageContext()
             .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+
+    internal fun readNextExpiryElapsedMs(prefs: SharedPreferences, currentBootCount: Int): Long {
+        val savedBootCount = prefs.getInt(DE_KEY_BOOT_COUNT, QuickBlockReconcileMath.BOOT_COUNT_UNSET)
+        val sessions = QuickBlockEngine.decodeSessions(prefs.getString(DE_KEY_SESSIONS, null))
+        if (sessions.isEmpty()) return 0L
+        if (savedBootCount >= 0 && currentBootCount >= 0 && savedBootCount != currentBootCount) {
+            return 1L // Force immediate reconcile on next check to prune pre-reboot sessions
+        }
+        return sessions.minOfOrNull { it.endsAtElapsedMs } ?: 0L
+    }
+
+    private fun getDeviceProtectedPrefs(appContext: Context): SharedPreferences =
+        getDirectBootSharedPreferences(appContext)
 
     fun readState(appContext: Context): StoredQuickBlockState {
         val prefs = getDeviceProtectedPrefs(appContext)
