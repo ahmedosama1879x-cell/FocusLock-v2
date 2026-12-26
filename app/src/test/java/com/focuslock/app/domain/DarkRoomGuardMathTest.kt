@@ -601,4 +601,189 @@ class DarkRoomGuardMathTest {
             )
         )
     }
+
+    @Test
+    fun layer1DistractionAppGateBlocksBenignAndNonMonitoredAppsEvenIfInMonitoredSet() {
+        val benignPackages = listOf(
+            "com.focus.launcher",
+            "com.sec.android.app.launcher",
+            "com.samsung.android.dialer",
+            "com.android.phone",
+            "com.sec.android.app.camera",
+            "com.sec.android.app.clockpackage",
+            "com.android.settings",
+            "com.focuslock.app"
+        )
+        // Even if benign packages are erroneously present in monitoredPackages, Layer 1 MUST reject them
+        val cfg = DarkRoomGuardConfig(
+            monitoredPackages = (benignPackages + "com.google.android.youtube").toSet(),
+            nightWindowEnabled = false
+        )
+        for (pkg in benignPackages) {
+            assertFalse(DarkRoomGuardMath.isEligibleDistractionPackage(pkg, cfg.monitoredPackages))
+            val d = DarkRoomGuardMath.evaluateGuardedTick(
+                prev = DarkRoomGuardState(),
+                nowElapsedMs = 10_000L,
+                freshLux = 0.0f,
+                screenOn = true,
+                isArmed = true,
+                foregroundPackage = pkg,
+                localMinuteOfDay = 23 * 60,
+                config = cfg
+            )
+            assertEquals(DarkRoomGuardPhase.NON_DISTRACTION_APP, d.phase)
+            assertFalse(d.enteredWarningNow)
+            assertFalse(d.shouldEnforceNow)
+        }
+        // Unselected third-party app also does not accumulate dwell
+        val dOther = DarkRoomGuardMath.evaluateGuardedTick(
+            prev = DarkRoomGuardState(),
+            nowElapsedMs = 10_000L,
+            freshLux = 0.0f,
+            screenOn = true,
+            isArmed = true,
+            foregroundPackage = "com.example.reader",
+            localMinuteOfDay = 23 * 60,
+            config = cfg
+        )
+        assertEquals(DarkRoomGuardPhase.NON_DISTRACTION_APP, dOther.phase)
+
+        // Monitored distraction app accumulates dwell
+        val dYoutube = DarkRoomGuardMath.evaluateGuardedTick(
+            prev = DarkRoomGuardState(),
+            nowElapsedMs = 10_000L,
+            freshLux = 0.0f,
+            screenOn = true,
+            isArmed = true,
+            foregroundPackage = "com.google.android.youtube",
+            localMinuteOfDay = 23 * 60,
+            config = cfg
+        )
+        assertEquals(DarkRoomGuardPhase.DWELLING, dYoutube.phase)
+        assertEquals(20_000L, dYoutube.dwellRemainingMs)
+    }
+
+    @Test
+    fun layer2Requires20sDwellThen10sWarningAndEnforcesOnlyOnUncancelledExpiry() {
+        val cfg = DarkRoomGuardConfig(
+            monitoredPackages = setOf("com.instagram.android"),
+            nightWindowEnabled = true
+        )
+        var st = DarkRoomGuardState()
+        val nightMin = 23 * 60 + 30
+
+        // t=1s: enters dwell (20s remaining)
+        val d0 = DarkRoomGuardMath.evaluateGuardedTick(st, 1_000L, 1.0f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.DWELLING, d0.phase)
+        assertEquals(20_000L, d0.dwellRemainingMs)
+        assertFalse(d0.enteredWarningNow)
+        assertFalse(d0.shouldEnforceNow)
+        st = d0.nextState
+
+        // t=15s: still dwelling via last-seen lux hold (freshLux = null)
+        val dMid = DarkRoomGuardMath.evaluateGuardedTick(st, 15_000L, null, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.DWELLING, dMid.phase)
+        assertEquals(6_000L, dMid.dwellRemainingMs)
+        assertFalse(dMid.enteredWarningNow)
+        st = dMid.nextState
+
+        // t=21s (20s elapsed): enters 10s WARNING phase, still does NOT enforce yet
+        val dWarn = DarkRoomGuardMath.evaluateGuardedTick(st, 21_000L, null, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.WARNING, dWarn.phase)
+        assertTrue(dWarn.enteredWarningNow)
+        assertFalse(dWarn.shouldEnforceNow)
+        assertEquals(10_000L, dWarn.warningRemainingMs)
+        st = dWarn.nextState
+
+        // t=26s: 5s left in warning
+        val dWarnMid = DarkRoomGuardMath.evaluateGuardedTick(st, 26_000L, 4.5f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.WARNING, dWarnMid.phase)
+        assertFalse(dWarnMid.enteredWarningNow)
+        assertFalse(dWarnMid.shouldEnforceNow)
+        assertEquals(5_000L, dWarnMid.warningRemainingMs)
+        st = dWarnMid.nextState
+
+        // t=31s (10s warning expired uncancelled): ENFORCED fires once
+        val dEnforce = DarkRoomGuardMath.evaluateGuardedTick(st, 31_000L, null, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.ENFORCED, dEnforce.phase)
+        assertTrue(dEnforce.shouldEnforceNow)
+        assertEquals("com.instagram.android", dEnforce.triggerPackage)
+        st = dEnforce.nextState
+
+        // Subsequent dark tick stays ENFORCED without re-firing
+        val dStay = DarkRoomGuardMath.evaluateGuardedTick(st, 35_000L, 1.0f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.ENFORCED, dStay.phase)
+        assertFalse(dStay.shouldEnforceNow)
+        st = dStay.nextState
+
+        // Bright light (>= 6.0 lx) clears cleanly and flags clearedByLightNow
+        val dBright = DarkRoomGuardMath.evaluateGuardedTick(st, 36_000L, 7.0f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.BRIGHT, dBright.phase)
+        assertTrue(dBright.clearedByLightNow)
+    }
+
+    @Test
+    fun layer2AccidentalCancelAbortsWarningWithoutEnforcementAndSuppressesImmediateRetrigger() {
+        val cfg = DarkRoomGuardConfig(
+            monitoredPackages = setOf("com.instagram.android"),
+            nightWindowEnabled = true
+        )
+        var st = DarkRoomGuardState()
+        val nightMin = 2 * 60 // 02:00 AM
+
+        st = DarkRoomGuardMath.evaluateGuardedTick(st, 1_000L, 0.5f, true, true, "com.instagram.android", nightMin, cfg).nextState
+        val dWarn = DarkRoomGuardMath.evaluateGuardedTick(st, 21_000L, null, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.WARNING, dWarn.phase)
+        assertTrue(dWarn.enteredWarningNow)
+
+        // User taps "Accidental / Cancel" at t=24s
+        val (cancelledState, didCancel) = DarkRoomGuardMath.cancelWarning(dWarn.nextState, 24_000L, cfg)
+        assertTrue(didCancel)
+        assertEquals(DarkRoomGuardPhase.CANCELLED_COOLDOWN, cancelledState.phase)
+
+        // Even at t=40s (past old 31s deadline), enforcement MUST NOT fire
+        val dSuppressed = DarkRoomGuardMath.evaluateGuardedTick(cancelledState, 40_000L, 0.5f, true, true, "com.instagram.android", nightMin, cfg)
+        assertEquals(DarkRoomGuardPhase.CANCELLED_COOLDOWN, dSuppressed.phase)
+        assertFalse(dSuppressed.shouldEnforceNow)
+        assertFalse(dSuppressed.enteredWarningNow)
+    }
+
+    @Test
+    fun layer3NightWindow2200To0600GatesEnforcementAndRespectsToggleOff() {
+        assertFalse(DarkRoomGuardMath.isWithinNightWindow(21 * 60 + 59))
+        assertTrue(DarkRoomGuardMath.isWithinNightWindow(22 * 60))
+        assertTrue(DarkRoomGuardMath.isWithinNightWindow(23 * 60 + 59))
+        assertTrue(DarkRoomGuardMath.isWithinNightWindow(0))
+        assertTrue(DarkRoomGuardMath.isWithinNightWindow(5 * 60 + 59))
+        assertFalse(DarkRoomGuardMath.isWithinNightWindow(6 * 60))
+        assertFalse(DarkRoomGuardMath.isWithinNightWindow(14 * 60))
+
+        val nightOnCfg = DarkRoomGuardConfig(monitoredPackages = setOf("com.youtube"), nightWindowEnabled = true)
+        val daytimeBlocked = DarkRoomGuardMath.evaluateGuardedTick(
+            DarkRoomGuardState(), 1_000L, 0.0f, true, true, "com.youtube", 14 * 60, nightOnCfg
+        )
+        assertEquals(DarkRoomGuardPhase.OUTSIDE_NIGHT_WINDOW, daytimeBlocked.phase)
+        assertFalse(daytimeBlocked.shouldEnforceNow)
+
+        val nightOffCfg = nightOnCfg.copy(nightWindowEnabled = false)
+        val daytimeAllowed = DarkRoomGuardMath.evaluateGuardedTick(
+            DarkRoomGuardState(), 1_000L, 0.0f, true, true, "com.youtube", 14 * 60, nightOffCfg
+        )
+        assertEquals(DarkRoomGuardPhase.DWELLING, daytimeAllowed.phase)
+    }
+
+    @Test
+    fun enforcedGrayscaleLockIsUpwardOnlyAtLeast1HourAndPreservesLongerLocks() {
+        val oneHour = 60L * 60L * 1_000L
+        val sixHours = 6L * oneHour
+
+        // Unlocked -> locks for 1h
+        assertEquals(oneHour, DarkRoomGuardMath.computeEnforcedGrayscaleLockDurationMs(false, null, null))
+        // Shorter existing 30s lock -> ratchets up to 1h
+        assertEquals(oneHour, DarkRoomGuardMath.computeEnforcedGrayscaleLockDurationMs(true, 30_000L, null))
+        // Longer existing 6h lock -> preserves 6h (never shortens)
+        assertEquals(sixHours, DarkRoomGuardMath.computeEnforcedGrayscaleLockDurationMs(true, sixHours, null))
+        // Pending cooldown for 24h -> preserves 24h
+        assertEquals(24L * oneHour, DarkRoomGuardMath.computeEnforcedGrayscaleLockDurationMs(true, oneHour, 24L * oneHour))
+    }
 }

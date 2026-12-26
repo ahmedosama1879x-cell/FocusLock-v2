@@ -772,7 +772,7 @@ object EmergencyRecoveryManager {
             PrivateDnsManager.clearToOpportunistic(appContext, forceEmergencyClear = true)
         }
         runCatching {
-            DarkRoomGuardManager.setArmed(appContext, enabled = false, forceEmergencyClear = true)
+            DarkRoomGuardManager.emergencyClearAll(appContext)
         }
         runCatching {
             UsageBehaviorMonitor.setBingeVelocityArmed(appContext, enabled = false, forceEmergencyClear = true)

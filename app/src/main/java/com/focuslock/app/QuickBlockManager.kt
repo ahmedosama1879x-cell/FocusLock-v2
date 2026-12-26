@@ -425,6 +425,9 @@ object QuickBlockManager {
             locked.addAll(WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext))
         }
 
+        // M18C Dark-Room 15m suspension ownership
+        locked.addAll(DarkRoomEnforcementHelper.getActiveSuspendedPackages(appContext))
+
         return locked
     }
 

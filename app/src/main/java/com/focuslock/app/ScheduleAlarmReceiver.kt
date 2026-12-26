@@ -25,7 +25,14 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         scope.launch {
             try {
                 withTimeout(ALARM_WORK_TIMEOUT_MS) {
-                    ScheduleManager.reconcileAndScheduleNext(appContext, "alarm")
+                    when (intent.action) {
+                        DarkRoomEnforcementHelper.ACTION_DARK_ROOM_CANCEL_WARNING ->
+                            DarkRoomGuardManager.handleWarningCancelled(appContext)
+                        DarkRoomEnforcementHelper.ACTION_DARK_ROOM_SUSPEND_EXPIRE ->
+                            DarkRoomGuardManager.reconcileSuspensions(appContext, "alarm_expire")
+                        else ->
+                            ScheduleManager.reconcileAndScheduleNext(appContext, "alarm")
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "ScheduleAlarmReceiver failed for action=${intent.action}", e)

@@ -1,8 +1,5 @@
 package com.focuslock.app.domain
 
-import kotlin.math.acos
-import kotlin.math.sqrt
-
 /** Hardware-verified Galaxy A14 (`STK33512`) calibrated light-only Dark-Room Guard config. */
 data class DarkRoomLuxConfig(
     val enterLux: Float = DarkRoomGuardMath.DEFAULT_ENTER_LUX,
@@ -94,117 +91,191 @@ object DarkRoomGuardMath {
         coreTimerArmed = coreTimerArmed,
         forceEmergencyClear = forceEmergencyClear
     )
-}
 
-/** Legacy tilt + motion Dark-Room Guard config preserved for backward-compatible domain suite. */
-data class DarkRoomConfig(
-    val enterLuxThreshold: Float = 14f,
-    val exitHysteresisLux: Float = 8f,
-    val minHandheldTiltDeg: Float = 12f,
-    val maxMotionVarianceMs2: Float = 2.5f,
-    val enterDebounceMs: Long = 8_000L,
-    val exitDebounceMs: Long = 5_000L,
-    val lockDurationMs: Long = QuickBlockProfile.DEFAULT_LOOPHOLE_PROFILE.defaultDurationMs,
-    val targetPackages: Set<String> = QuickBlockProfile.DEFAULT_LOOPHOLE_PROFILE.packages,
-    val cooldownAfterTriggerMs: Long = 5L * 60L * 1_000L
-) {
-    val exitLuxThreshold: Float get() = enterLuxThreshold + exitHysteresisLux
-}
+    const val GUARD_DEFAULT_DWELL_SECONDS: Int = DarkRoomCalibrationMath.DEFAULT_DWELL_SECONDS
+    const val GUARD_WARNING_SECONDS: Int = 10
+    const val DEFAULT_NIGHT_START_MINUTE: Int = 22 * 60
+    const val DEFAULT_NIGHT_END_MINUTE: Int = 6 * 60
+    const val ENFORCED_GRAYSCALE_LOCK_DURATION_MS: Long = DarkRoomCalibrationMath.IMMUTABLE_GRAYSCALE_LOCK_MS
+    const val ENFORCED_SUSPEND_DURATION_MS: Long = DarkRoomCalibrationMath.IMMUTABLE_SUSPEND_DURATION_MS
+    const val CANCEL_SUPPRESS_COOLDOWN_MS: Long = 60_000L
 
-data class SensorSample(
-    val elapsedRealtimeMs: Long,
-    val lux: Float,
-    val ax: Float,
-    val ay: Float,
-    val az: Float,
-    val accelStdDevMs2: Float,
-    val screenInteractive: Boolean,
-    val foregroundPackage: String?,
-    val isGuardEnabled: Boolean,
-    val isInAllowedStudyWindow: Boolean = false
-)
+    val BENIGN_ALWAYS_EXCLUDED_PACKAGES: Set<String> = setOf(
+        "android", "com.focuslock.app", "com.android.systemui", "com.android.settings",
+        "com.samsung.accessibility", "com.samsung.android.lool",
+        "com.focus.launcher", "com.sec.android.app.launcher", "com.sec.android.emergencylauncher",
+        "com.android.launcher", "com.android.launcher3", "com.google.android.apps.nexuslauncher",
+        "com.android.phone", "com.android.server.telecom", "com.android.dialer",
+        "com.google.android.dialer", "com.samsung.android.dialer", "com.samsung.android.incallui",
+        "com.android.emergency", "com.samsung.android.emergency",
+        "com.sec.android.app.camera", "com.android.camera", "com.android.camera2", "com.google.android.GoogleCamera",
+        "com.sec.android.app.clockpackage", "com.google.android.deskclock", "com.android.deskclock",
+        "com.android.vending", "com.google.android.googlequicksearchbox"
+    )
 
-enum class DarkRoomState { DISABLED, SCREEN_OFF, BRIGHT, FLAT_OR_MOVING, ARMED_COUNTDOWN, TRIGGER_LOCK, COOLDOWN }
+    fun isWithinNightWindow(
+        localMinuteOfDay: Int,
+        startMinuteOfDay: Int = DEFAULT_NIGHT_START_MINUTE,
+        endMinuteOfDay: Int = DEFAULT_NIGHT_END_MINUTE
+    ): Boolean {
+        val m = localMinuteOfDay.coerceIn(0, 1439)
+        val start = startMinuteOfDay.coerceIn(0, 1439)
+        val end = endMinuteOfDay.coerceIn(0, 1439)
+        return when {
+            start == end -> true
+            start > end -> m >= start || m < end
+            else -> m in start until end
+        }
+    }
 
-data class DarkRoomInternalState(
-    val lastSampleMs: Long = -1L,
-    val isDarkLatched: Boolean = false,
-    val darkConditionStartedMs: Long? = null,
-    val brightSinceElapsedMs: Long? = null,
-    val cooldownUntilElapsedMs: Long = 0L,
-    val lastState: DarkRoomState = DarkRoomState.DISABLED,
-    val lastCountdownRemainingMs: Long = 0L
-)
+    fun isEligibleDistractionPackage(
+        foregroundPackage: String?,
+        monitoredPackages: Set<String>,
+        extraBenignPackages: Set<String> = emptySet()
+    ): Boolean {
+        val pkg = foregroundPackage?.trim().orEmpty()
+        if (pkg.isEmpty() || pkg in BENIGN_ALWAYS_EXCLUDED_PACKAGES || pkg in extraBenignPackages) return false
+        return pkg in monitoredPackages
+    }
 
-data class DarkRoomDecision(
-    val state: DarkRoomState,
-    val countdownRemainingMs: Long,
-    val shouldTriggerQuickBlock: Boolean,
-    val updatedSession: QuickBlockSession?,
-    val tiltDegFromFlatFaceUp: Float,
-    val nextInternalState: DarkRoomInternalState
-)
+    /** Computes the upward-only Greyscale Lock duration (>= 1h, preserving any longer existing lock). */
+    fun computeEnforcedGrayscaleLockDurationMs(
+        existingCardLockArmed: Boolean,
+        existingArmedDurationMs: Long?,
+        pendingCooldownDurationMs: Long? = null
+    ): Long {
+        val existingArmed = if (existingCardLockArmed) (existingArmedDurationMs ?: 0L).coerceAtLeast(0L) else 0L
+        val existingPending = (pendingCooldownDurationMs ?: 0L).coerceAtLeast(0L)
+        return maxOf(ENFORCED_GRAYSCALE_LOCK_DURATION_MS, existingArmed, existingPending)
+    }
 
-fun computeTiltDegFromFlatFaceUp(ax: Float, ay: Float, az: Float): Float {
-    if (!ax.isFinite() || !ay.isFinite() || !az.isFinite()) return 0f
-    val norm = sqrt((ax.toDouble() * ax.toDouble()) + (ay.toDouble() * ay.toDouble()) + (az.toDouble() * az.toDouble()))
-    if (!norm.isFinite() || norm < 1e-4) return 0f
-    return Math.toDegrees(acos((az.toDouble() / norm).coerceIn(-1.0, 1.0))).toFloat()
-}
+    fun evaluateGuardedTick(
+        prev: DarkRoomGuardState,
+        nowElapsedMs: Long,
+        freshLux: Float?,
+        screenOn: Boolean,
+        isArmed: Boolean,
+        foregroundPackage: String?,
+        localMinuteOfDay: Int,
+        config: DarkRoomGuardConfig = DarkRoomGuardConfig()
+    ): DarkRoomGuardDecision {
+        if (nowElapsedMs < 0L || (prev.lastTickMs >= 0L && nowElapsedMs < prev.lastTickMs)) {
+            return DarkRoomGuardDecision(prev.phase, prev.lastSeenLux, 0L, 0L, false, false, false, prev.activeTriggerPackage, prev)
+        }
+        if (!isArmed) {
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.DISARMED, null, 0L, 0L, false, false, false, null, DarkRoomGuardState(lastTickMs = nowElapsedMs, phase = DarkRoomGuardPhase.DISARMED))
+        }
+        if (!screenOn) {
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.SCREEN_OFF, null, 0L, 0L, false, false, false, null, DarkRoomGuardState(lastTickMs = nowElapsedMs, phase = DarkRoomGuardPhase.SCREEN_OFF))
+        }
+        val effectiveLux = if (freshLux != null && freshLux.isFinite() && freshLux >= 0f) freshLux else prev.lastSeenLux
+        if (config.nightWindowEnabled && !isWithinNightWindow(localMinuteOfDay, config.nightStartMinuteOfDay, config.nightEndMinuteOfDay)) {
+            val next = DarkRoomGuardState(lastTickMs = nowElapsedMs, lastSeenLux = effectiveLux, phase = DarkRoomGuardPhase.OUTSIDE_NIGHT_WINDOW)
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.OUTSIDE_NIGHT_WINDOW, effectiveLux, 0L, 0L, false, false, false, null, next)
+        }
+        val pkg = foregroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+        if (!isEligibleDistractionPackage(pkg, config.monitoredPackages, config.extraBenignPackages)) {
+            val next = DarkRoomGuardState(lastTickMs = nowElapsedMs, lastSeenLux = effectiveLux, cancelledUntilElapsedMs = prev.cancelledUntilElapsedMs, phase = DarkRoomGuardPhase.NON_DISTRACTION_APP)
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.NON_DISTRACTION_APP, effectiveLux, 0L, 0L, false, false, false, null, next)
+        }
+        if (effectiveLux == null) {
+            val next = prev.copy(lastTickMs = nowElapsedMs, phase = DarkRoomGuardPhase.AWAITING_SENSOR)
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.AWAITING_SENSOR, null, 0L, 0L, false, false, false, pkg, next)
+        }
+        val clamped = DarkRoomCalibrationMath.clampParameters(DarkRoomParameters(config.enterLux, config.exitLux, config.dwellSeconds))
+        val isDarkNow = if (prev.isDarkLatched) effectiveLux < clamped.exitLux else effectiveLux <= clamped.enterLux
+        if (!isDarkNow) {
+            val clearedByLight = prev.phase == DarkRoomGuardPhase.WARNING || prev.phase == DarkRoomGuardPhase.ENFORCED
+            val next = DarkRoomGuardState(lastTickMs = nowElapsedMs, lastSeenLux = effectiveLux, phase = DarkRoomGuardPhase.BRIGHT)
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.BRIGHT, effectiveLux, 0L, 0L, false, false, clearedByLight, prev.activeTriggerPackage ?: pkg, next)
+        }
+        if (prev.cancelledUntilElapsedMs > 0L && nowElapsedMs < prev.cancelledUntilElapsedMs) {
+            val next = prev.copy(lastTickMs = nowElapsedMs, lastSeenLux = effectiveLux, isDarkLatched = true, darkSinceElapsedMs = null, warningSinceElapsedMs = null, phase = DarkRoomGuardPhase.CANCELLED_COOLDOWN)
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.CANCELLED_COOLDOWN, effectiveLux, 0L, 0L, false, false, false, pkg, next)
+        }
+        if (prev.phase == DarkRoomGuardPhase.ENFORCED) {
+            val next = prev.copy(lastTickMs = nowElapsedMs, lastSeenLux = effectiveLux, isDarkLatched = true, activeTriggerPackage = prev.activeTriggerPackage ?: pkg)
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.ENFORCED, effectiveLux, 0L, 0L, false, false, false, next.activeTriggerPackage, next)
+        }
+        val warnMs = config.warningSeconds.coerceAtLeast(1).toLong() * 1_000L
+        if (prev.phase == DarkRoomGuardPhase.WARNING) {
+            val warnStart = prev.warningSinceElapsedMs ?: nowElapsedMs
+            val elapsedWarn = (nowElapsedMs - warnStart).coerceAtLeast(0L)
+            if (elapsedWarn < warnMs) {
+                val rem = warnMs - elapsedWarn
+                val next = prev.copy(lastTickMs = nowElapsedMs, lastSeenLux = effectiveLux, isDarkLatched = true, warningSinceElapsedMs = warnStart, activeTriggerPackage = pkg)
+                return DarkRoomGuardDecision(DarkRoomGuardPhase.WARNING, effectiveLux, 0L, rem, false, false, false, pkg, next)
+            }
+            val next = prev.copy(lastTickMs = nowElapsedMs, lastSeenLux = effectiveLux, isDarkLatched = true, activeTriggerPackage = pkg, phase = DarkRoomGuardPhase.ENFORCED)
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.ENFORCED, effectiveLux, 0L, 0L, false, true, false, pkg, next)
+        }
+        val darkStart = prev.darkSinceElapsedMs ?: nowElapsedMs
+        val dwellMs = clamped.dwellSeconds.toLong() * 1_000L
+        val elapsedDark = (nowElapsedMs - darkStart).coerceAtLeast(0L)
+        if (elapsedDark < dwellMs) {
+            val rem = dwellMs - elapsedDark
+            val next = DarkRoomGuardState(nowElapsedMs, effectiveLux, true, darkStart, null, 0L, pkg, DarkRoomGuardPhase.DWELLING)
+            return DarkRoomGuardDecision(DarkRoomGuardPhase.DWELLING, effectiveLux, rem, 0L, false, false, false, pkg, next)
+        }
+        val next = DarkRoomGuardState(nowElapsedMs, effectiveLux, true, darkStart, nowElapsedMs, 0L, pkg, DarkRoomGuardPhase.WARNING)
+        return DarkRoomGuardDecision(DarkRoomGuardPhase.WARNING, effectiveLux, 0L, warnMs, true, false, false, pkg, next)
+    }
 
-object DarkRoomGuardEvaluator {
-
-    fun step(
-        prevState: DarkRoomInternalState,
-        sample: SensorSample,
-        existingSession: QuickBlockSession? = null,
-        config: DarkRoomConfig = DarkRoomConfig()
-    ): DarkRoomDecision {
-        val tilt = computeTiltDegFromFlatFaceUp(sample.ax, sample.ay, sample.az)
-        if (sample.elapsedRealtimeMs < 0L || (prevState.lastSampleMs >= 0L && sample.elapsedRealtimeMs < prevState.lastSampleMs)) {
-            return DarkRoomDecision(prevState.lastState, prevState.lastCountdownRemainingMs, false, null, tilt, prevState)
-        }
-        val nowMs = sample.elapsedRealtimeMs
-        if (!sample.isGuardEnabled || sample.isInAllowedStudyWindow) {
-            val next = prevState.copy(lastSampleMs = nowMs, isDarkLatched = false, darkConditionStartedMs = null, brightSinceElapsedMs = null, lastState = DarkRoomState.DISABLED, lastCountdownRemainingMs = 0L)
-            return DarkRoomDecision(DarkRoomState.DISABLED, 0L, false, null, tilt, next)
-        }
-        if (!sample.screenInteractive) {
-            val next = prevState.copy(lastSampleMs = nowMs, isDarkLatched = false, darkConditionStartedMs = null, brightSinceElapsedMs = null, lastState = DarkRoomState.SCREEN_OFF, lastCountdownRemainingMs = 0L)
-            return DarkRoomDecision(DarkRoomState.SCREEN_OFF, 0L, false, null, tilt, next)
-        }
-        val isDark = if (!sample.lux.isFinite()) false else if (prevState.isDarkLatched) sample.lux < config.exitLuxThreshold else sample.lux < config.enterLuxThreshold
-        if (nowMs < prevState.cooldownUntilElapsedMs) {
-            val next = prevState.copy(lastSampleMs = nowMs, isDarkLatched = isDark, darkConditionStartedMs = null, brightSinceElapsedMs = if (isDark) null else (prevState.brightSinceElapsedMs ?: nowMs), lastState = DarkRoomState.COOLDOWN, lastCountdownRemainingMs = 0L)
-            return DarkRoomDecision(DarkRoomState.COOLDOWN, 0L, false, null, tilt, next)
-        }
-        if (!isDark) {
-            val next = prevState.copy(lastSampleMs = nowMs, isDarkLatched = false, darkConditionStartedMs = null, brightSinceElapsedMs = prevState.brightSinceElapsedMs ?: nowMs, lastState = DarkRoomState.BRIGHT, lastCountdownRemainingMs = 0L)
-            return DarkRoomDecision(DarkRoomState.BRIGHT, 0L, false, null, tilt, next)
-        }
-        val isHandheld = tilt >= config.minHandheldTiltDeg
-        val isStill = sample.accelStdDevMs2.isFinite() && sample.accelStdDevMs2 >= 0f && sample.accelStdDevMs2 <= config.maxMotionVarianceMs2
-        if (!isHandheld || !isStill) {
-            val next = prevState.copy(lastSampleMs = nowMs, isDarkLatched = true, darkConditionStartedMs = null, brightSinceElapsedMs = null, lastState = DarkRoomState.FLAT_OR_MOVING, lastCountdownRemainingMs = 0L)
-            return DarkRoomDecision(DarkRoomState.FLAT_OR_MOVING, 0L, false, null, tilt, next)
-        }
-        val reqDebounce = config.enterDebounceMs.coerceAtLeast(0L)
-        if (sample.foregroundPackage != null && sample.foregroundPackage !in config.targetPackages) {
-            val next = prevState.copy(lastSampleMs = nowMs, isDarkLatched = true, darkConditionStartedMs = null, brightSinceElapsedMs = null, lastState = DarkRoomState.ARMED_COUNTDOWN, lastCountdownRemainingMs = reqDebounce)
-            return DarkRoomDecision(DarkRoomState.ARMED_COUNTDOWN, reqDebounce, false, null, tilt, next)
-        }
-        val startedAt = prevState.darkConditionStartedMs ?: nowMs
-        val elapsedDark = (nowMs - startedAt).coerceAtLeast(0L)
-        if (elapsedDark < reqDebounce) {
-            val rem = reqDebounce - elapsedDark
-            val next = prevState.copy(lastSampleMs = nowMs, isDarkLatched = true, darkConditionStartedMs = startedAt, brightSinceElapsedMs = null, lastState = DarkRoomState.ARMED_COUNTDOWN, lastCountdownRemainingMs = rem)
-            return DarkRoomDecision(DarkRoomState.ARMED_COUNTDOWN, rem, false, null, tilt, next)
-        }
-        val targets = config.targetPackages.ifEmpty { QuickBlockProfile.DEFAULT_LOOPHOLE_PROFILE.packages }
-        val updated = QuickBlockEngine.startOrExtend(existingSession, QuickBlockProfile.DEFAULT_LOOPHOLE_PROFILE.id, targets, nowMs, config.lockDurationMs, QuickBlockSource.DARK_ROOM_GUARD)
-        val cooldown = config.cooldownAfterTriggerMs.coerceAtLeast(0L)
-        val until = if (Long.MAX_VALUE - nowMs < cooldown) Long.MAX_VALUE else nowMs + cooldown
-        val next = prevState.copy(lastSampleMs = nowMs, isDarkLatched = true, darkConditionStartedMs = null, brightSinceElapsedMs = null, cooldownUntilElapsedMs = until, lastState = DarkRoomState.TRIGGER_LOCK, lastCountdownRemainingMs = 0L)
-        return DarkRoomDecision(DarkRoomState.TRIGGER_LOCK, 0L, true, updated, tilt, next)
+    fun cancelWarning(
+        prev: DarkRoomGuardState,
+        nowElapsedMs: Long,
+        config: DarkRoomGuardConfig = DarkRoomGuardConfig()
+    ): Pair<DarkRoomGuardState, Boolean> {
+        if (prev.phase != DarkRoomGuardPhase.WARNING) return prev to false
+        val suppressMs = config.cancelSuppressCooldownMs.coerceAtLeast(0L)
+        val until = if (Long.MAX_VALUE - nowElapsedMs < suppressMs) Long.MAX_VALUE else nowElapsedMs + suppressMs
+        val next = prev.copy(
+            lastTickMs = maxOf(prev.lastTickMs, nowElapsedMs),
+            darkSinceElapsedMs = null,
+            warningSinceElapsedMs = null,
+            cancelledUntilElapsedMs = until,
+            phase = DarkRoomGuardPhase.CANCELLED_COOLDOWN
+        )
+        return next to true
     }
 }
+
+enum class DarkRoomGuardPhase {
+    DISARMED, SCREEN_OFF, OUTSIDE_NIGHT_WINDOW, NON_DISTRACTION_APP, AWAITING_SENSOR, BRIGHT, DWELLING, WARNING, ENFORCED, CANCELLED_COOLDOWN
+}
+
+data class DarkRoomGuardConfig(
+    val enterLux: Float = DarkRoomCalibrationMath.DEFAULT_ENTER_LUX,
+    val exitLux: Float = DarkRoomCalibrationMath.DEFAULT_EXIT_LUX,
+    val dwellSeconds: Int = DarkRoomGuardMath.GUARD_DEFAULT_DWELL_SECONDS,
+    val warningSeconds: Int = DarkRoomGuardMath.GUARD_WARNING_SECONDS,
+    val nightWindowEnabled: Boolean = true,
+    val nightStartMinuteOfDay: Int = DarkRoomGuardMath.DEFAULT_NIGHT_START_MINUTE,
+    val nightEndMinuteOfDay: Int = DarkRoomGuardMath.DEFAULT_NIGHT_END_MINUTE,
+    val monitoredPackages: Set<String> = emptySet(),
+    val extraBenignPackages: Set<String> = emptySet(),
+    val cancelSuppressCooldownMs: Long = DarkRoomGuardMath.CANCEL_SUPPRESS_COOLDOWN_MS
+)
+
+data class DarkRoomGuardState(
+    val lastTickMs: Long = -1L,
+    val lastSeenLux: Float? = null,
+    val isDarkLatched: Boolean = false,
+    val darkSinceElapsedMs: Long? = null,
+    val warningSinceElapsedMs: Long? = null,
+    val cancelledUntilElapsedMs: Long = 0L,
+    val activeTriggerPackage: String? = null,
+    val phase: DarkRoomGuardPhase = DarkRoomGuardPhase.DISARMED
+)
+
+data class DarkRoomGuardDecision(
+    val phase: DarkRoomGuardPhase,
+    val effectiveLux: Float?,
+    val dwellRemainingMs: Long,
+    val warningRemainingMs: Long,
+    val enteredWarningNow: Boolean,
+    val shouldEnforceNow: Boolean,
+    val clearedByLightNow: Boolean,
+    val triggerPackage: String?,
+    val nextState: DarkRoomGuardState
+)
