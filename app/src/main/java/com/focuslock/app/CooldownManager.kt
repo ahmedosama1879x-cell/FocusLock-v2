@@ -5,6 +5,10 @@ import com.focuslock.app.domain.CooldownMath
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
 @Immutable
@@ -35,6 +39,14 @@ data class RatchetResult(
 object CooldownManager {
 
     private const val TAG = "FocusLock"
+
+    private val lockStateVersionCounter = AtomicLong(0L)
+    private val _lockStateVersion = MutableStateFlow(0L)
+    val lockStateVersion: StateFlow<Long> = _lockStateVersion.asStateFlow()
+
+    fun notifyLockStateChanged() {
+        _lockStateVersion.value = lockStateVersionCounter.incrementAndGet()
+    }
 
     const val LOCK_KEY_INSTALL = "install_lock"
     const val LOCK_KEY_SELF_UPDATE = "self_update_lock"
@@ -812,6 +824,7 @@ object CooldownManager {
             root.put(key, obj)
         }
         return WatchdogPreferences.setPendingCooldownsJsonDirectBoot(appContext, root.toString())
+            .also { saved -> if (saved) notifyLockStateChanged() }
     }
 
     private fun readArmedDurationsLocked(appContext: Context): Map<String, Long> {
@@ -825,7 +838,7 @@ object CooldownManager {
         return WatchdogPreferences.setArmedLockDurationsJsonDirectBoot(
             appContext,
             serializeDurationMapJson(records)
-        )
+        ).also { saved -> if (saved) notifyLockStateChanged() }
     }
 
     private fun readPreferredDurationsLocked(appContext: Context): Map<String, Long> {
@@ -839,7 +852,7 @@ object CooldownManager {
         return WatchdogPreferences.setPreferredLockDurationsJsonDirectBoot(
             appContext,
             serializeDurationMapJson(records)
-        )
+        ).also { saved -> if (saved) notifyLockStateChanged() }
     }
 
     private fun parseDurationMapJson(raw: String, label: String): Map<String, Long> {

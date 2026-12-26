@@ -14,9 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -30,7 +28,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -42,7 +39,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.focuslock.app.InstalledAppItem
 import com.focuslock.app.QuickBlockManager
+import com.focuslock.app.UsageBehaviorMonitor
 import com.focuslock.app.domain.QuickBlockEngine
+import com.focuslock.app.domain.QuickBlockPerAppMath
 import com.focuslock.app.domain.QuickBlockReconcileMath
 import com.focuslock.app.domain.QuickBlockSession
 import com.focuslock.app.domain.QuickBlockSource
@@ -69,9 +68,8 @@ private val QUICK_BLOCK_PRESETS = listOf(
 private val QuickBlockShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Tactical Pixel HUD card for bounded, truly additive Quick Block sessions with `AlarmManager` expiry.
- * Shows live countdowns immediately when triggered manually, via Loadouts, or via Dark-Room Guard (15m).
- * Extending while active computes `min(existingEndMs + D, nowMs + 24h)` (zero FOREVER, zero early cancel).
+ * Tactical Pixel HUD card for bounded, independent per-app Quick Block timers with `AlarmManager` expiry.
+ * Each blocked app displays its own live countdown and per-app `+Extend` chip (capped at 24h; zero FOREVER).
  */
 @Composable
 fun QuickBlockSection(
@@ -108,6 +106,7 @@ fun QuickBlockSection(
     val pickerExpanded = pickerExpandedState.value; val isApplying = isApplyingState.value
     val feedbackMessage = feedbackMessageState.value; val feedbackIsError = feedbackIsErrorState.value
 
+    val appLabelMap = remember(installedApps) { installedApps.associate { it.packageName to it.label } }
     val blockableApps = remember(installedApps, isBrowserLockArmed, appContext.packageName) {
         val candidates = installedApps.filter { !it.isSystemApp && !it.isProtectedFromFreeze }
         val allowed = QuickBlockReconcileMath.filterAllowedPackages(
@@ -146,12 +145,49 @@ fun QuickBlockSection(
         }
     }
 
-    val activePackages = remember(activeSessions, nowElapsedMs) { QuickBlockEngine.activePackages(activeSessions, nowElapsedMs) }
-    val remainingMs = remember(activeSessions, nowElapsedMs) { activeSessions.maxOfOrNull { QuickBlockEngine.remainingMs(it, nowElapsedMs) } ?: 0L }
-    val isActive = activePackages.isNotEmpty() && remainingMs > 0L
+    val activeEndTimes = remember(activeSessions, nowElapsedMs) { QuickBlockPerAppMath.extractPackageEndTimes(activeSessions, nowElapsedMs) }
+    val activePackages = activeEndTimes.keys
+    val activeRows = remember(activeEndTimes, appLabelMap, appContext) {
+        activeEndTimes.entries
+            .sortedWith(compareBy<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
+            .map { (pkg, endMs) ->
+                val label = appLabelMap[pkg] ?: UsageBehaviorMonitor.resolveAppLabel(appContext, pkg)
+                QuickBlockActiveAppRow(pkg, label, endMs)
+            }
+    }
+    val isActive = activeRows.isNotEmpty()
+    val hasNewSelectedApps = selectedPackages.any { it !in activePackages }
     val selectedPresetLabel = remember(selectedDurationMs) { QUICK_BLOCK_PRESETS.firstOrNull { it.durationMs == selectedDurationMs }?.label ?: "30m" }
     val mood = if (isActive) HudMood.LOCKED else HudMood.FOCUS
     val accent = com.focuslock.app.ui.theme.LocalTacticalPalette.current.accentFor(mood)
+
+    fun runQuickBlockMutation(clearSelectionOnSuccess: Boolean, block: () -> com.focuslock.app.QuickBlockResult) {
+        isApplyingState.value = true
+        feedbackMessageState.value = null
+        scope.launch {
+            val outcome = runCatching {
+                withContext(Dispatchers.IO) { block() to QuickBlockManager.getActiveSessions(appContext) }
+            }
+            isApplyingState.value = false
+            outcome.onSuccess { (res, refreshed) ->
+                nowElapsedMsState.longValue = SystemClock.elapsedRealtime()
+                activeSessionsState.value = refreshed
+                feedbackIsErrorState.value = !res.applied
+                feedbackMessageState.value = if (res.applied) {
+                    val skipped = if (res.rejectedPackages.isNotEmpty()) " (${res.rejectedPackages.size} protected skipped)" else ""
+                    "${res.message}: ${res.allowedPackages.size} app(s)$skipped."
+                } else res.message
+                if (res.applied) {
+                    if (clearSelectionOnSuccess) selectedPackagesState.value = emptySet()
+                    pickerExpandedState.value = false
+                    onQuickBlockReconciled()
+                }
+            }.onFailure { err ->
+                feedbackIsErrorState.value = true
+                feedbackMessageState.value = err.localizedMessage ?: "Quick Block failed."
+            }
+        }
+    }
 
     val triggerActivateOrExtend: () -> Unit = {
         when {
@@ -167,38 +203,26 @@ fun QuickBlockSection(
             else -> {
                 val targetPkgs = selectedPackagesState.value.toSet()
                 val targetMs = clampQuickBlockDuration(selectedDurationMsState.longValue)
-                val extendingNow = isActive
-                isApplyingState.value = true
-                feedbackMessageState.value = null
-                scope.launch {
-                    val outcome = runCatching {
-                        withContext(Dispatchers.IO) {
-                            val res = if (extendingNow) {
-                                QuickBlockManager.extendActiveQuickBlock(appContext, targetMs, targetPkgs, QuickBlockManager.MANUAL_QUICK_BLOCK_PROFILE_ID, QuickBlockSource.MANUAL)
-                            } else {
-                                QuickBlockManager.startOrExtendQuickBlock(appContext, QuickBlockManager.MANUAL_QUICK_BLOCK_PROFILE_ID, targetPkgs, targetMs, QuickBlockSource.MANUAL)
-                            }
-                            res to QuickBlockManager.getActiveSessions(appContext)
-                        }
-                    }
-                    isApplyingState.value = false
-                    outcome.onSuccess { (res, refreshed) ->
-                        nowElapsedMsState.longValue = SystemClock.elapsedRealtime()
-                        activeSessionsState.value = refreshed
-                        feedbackIsErrorState.value = !res.applied
-                        feedbackMessageState.value = if (res.applied) {
-                            val skipped = if (res.rejectedPackages.isNotEmpty()) " (${res.rejectedPackages.size} protected skipped)" else ""
-                            "${res.message}: ${res.allowedPackages.size} app(s)$skipped."
-                        } else res.message
-                        if (res.applied) {
-                            pickerExpandedState.value = false
-                            onQuickBlockReconciled()
-                        }
-                    }.onFailure { err ->
-                        feedbackIsErrorState.value = true
-                        feedbackMessageState.value = err.localizedMessage ?: "Quick Block failed."
+                val addNewMode = !isActive || hasNewSelectedApps
+                runQuickBlockMutation(clearSelectionOnSuccess = addNewMode) {
+                    if (addNewMode) {
+                        QuickBlockManager.startOrExtendQuickBlock(appContext, QuickBlockManager.MANUAL_QUICK_BLOCK_PROFILE_ID, targetPkgs, targetMs, QuickBlockSource.MANUAL)
+                    } else {
+                        QuickBlockManager.extendActiveQuickBlock(appContext, targetMs, targetPkgs, QuickBlockManager.MANUAL_QUICK_BLOCK_PROFILE_ID, QuickBlockSource.MANUAL)
                     }
                 }
+            }
+        }
+    }
+
+    val triggerExtendPackage: (String) -> Unit = { pkg ->
+        if (!isDeviceOwner) {
+            feedbackIsErrorState.value = true
+            feedbackMessageState.value = "Device Owner is inactive — cannot extend Quick Block."
+        } else {
+            val targetMs = clampQuickBlockDuration(selectedDurationMsState.longValue)
+            runQuickBlockMutation(clearSelectionOnSuccess = false) {
+                QuickBlockManager.extendPackageQuickBlock(appContext, pkg, targetMs, QuickBlockSource.MANUAL)
             }
         }
     }
@@ -217,30 +241,24 @@ fun QuickBlockSection(
                     else PixelShieldSprite(accent, Modifier.size(16.dp))
                     Text("QUICK BLOCK", color = TacticalTokens.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                QuickBlockBadge(if (isActive) "ACTIVE · ADDITIVE" else "READY", accent)
+                QuickBlockBadge(if (isActive) "ACTIVE · PER-APP" else "READY", accent)
             }
 
             if (isActive) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().clip(QuickBlockShape)
-                        .background(TacticalTokens.AccentLocked.copy(alpha = 0.12f))
-                        .border(TacticalTokens.BorderWidth, TacticalTokens.AccentLocked.copy(alpha = 0.5f), QuickBlockShape)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                        Text(formatQuickBlockCountdown(remainingMs), color = TacticalTokens.AccentLocked, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1)
-                        Text("${activePackages.size} ${if (activePackages.size == 1) "APP" else "APPS"} LOCKED", color = TacticalTokens.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1)
-                    }
-                    Text("Additive extend (+15m..+2h, max 24h) · Auto-unblocks on expiry.", color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                QuickBlockActiveAppsList(
+                    activeEntries = activeRows,
+                    nowElapsedMs = nowElapsedMs,
+                    selectedPresetLabel = selectedPresetLabel,
+                    isApplying = isApplying,
+                    onExtendPackage = triggerExtendPackage
+                )
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 QUICK_BLOCK_PRESETS.forEach { preset ->
                     val validatedMs = clampQuickBlockDuration(preset.durationMs)
                     val selected = selectedDurationMs == validatedMs
-                    val chipText = if (isActive) "+${preset.label}" else preset.label
+                    val chipText = if (isActive && !hasNewSelectedApps) "+${preset.label}" else preset.label
                     Box(
                         modifier = Modifier.weight(1f).heightIn(min = TacticalTokens.MinTouchTarget).clip(QuickBlockShape)
                             .background(if (selected) accent.copy(alpha = 0.16f) else TacticalTokens.BgElevated)
@@ -267,43 +285,17 @@ fun QuickBlockSection(
             }
 
             if (pickerExpanded) {
-                if (blockableApps.isEmpty()) {
-                    Text("No eligible user apps loaded yet.", color = TacticalTokens.TextMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                } else {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState())
-                            .clip(QuickBlockShape).background(TacticalTokens.BgCanvas)
-                            .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, QuickBlockShape).padding(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        blockableApps.forEach { app ->
-                            val isSelected = app.packageName in selectedPackages
-                            val alreadyLocked = app.packageName in activePackages
-                            Row(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = TacticalTokens.MinTouchTarget).clip(QuickBlockShape)
-                                    .background(if (isSelected) accent.copy(alpha = 0.14f) else TacticalTokens.BgElevated)
-                                    .border(TacticalTokens.BorderWidth, if (isSelected) accent else TacticalTokens.BorderHairline, QuickBlockShape)
-                                    .clickable(enabled = !isApplying) {
-                                        selectedPackagesState.value = if (isSelected) selectedPackages - app.packageName else selectedPackages + app.packageName
-                                        feedbackMessageState.value = null
-                                    }.padding(horizontal = 10.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(app.label, color = TacticalTokens.TextPrimary, fontSize = 12.sp, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(app.packageName, color = TacticalTokens.TextMuted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                Text(
-                                    text = when { alreadyLocked -> "LOCKED"; isSelected -> "[X]"; else -> "[ ]" },
-                                    color = if (isSelected || alreadyLocked) accent else TacticalTokens.TextMuted,
-                                    fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.padding(start = 8.dp)
-                                )
-                            }
-                        }
+                QuickBlockTargetAppsPicker(
+                    blockableApps = blockableApps,
+                    selectedPackages = selectedPackages,
+                    activePackages = activePackages,
+                    accent = accent,
+                    isApplying = isApplying,
+                    onTogglePackage = { pkg ->
+                        selectedPackagesState.value = if (pkg in selectedPackages) selectedPackages - pkg else selectedPackages + pkg
+                        feedbackMessageState.value = null
                     }
-                }
+                )
             }
 
             Box(
@@ -316,7 +308,8 @@ fun QuickBlockSection(
                 Text(
                     text = when {
                         isApplying -> "APPLYING QUICK BLOCK..."
-                        isActive -> "EXTEND QUICK BLOCK (+$selectedPresetLabel)"
+                        isActive && hasNewSelectedApps -> "ADD TO QUICK BLOCK ($selectedPresetLabel)"
+                        isActive -> "EXTEND ALL (+$selectedPresetLabel)"
                         else -> "ACTIVATE QUICK BLOCK"
                     },
                     color = if (isApplying) TacticalTokens.TextMuted else accent,
@@ -331,17 +324,4 @@ fun QuickBlockSection(
     }
 }
 
-@Composable
-private fun QuickBlockBadge(text: String, accent: Color) {
-    Box(Modifier.clip(QuickBlockShape).background(accent.copy(alpha = 0.14f)).border(TacticalTokens.BorderWidth, accent.copy(alpha = 0.6f), QuickBlockShape).padding(horizontal = 6.dp, vertical = 3.dp), Alignment.Center) {
-        Text(text, color = accent, fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
-    }
-}
-
 private fun clampQuickBlockDuration(durationMs: Long): Long = durationMs.coerceIn(QuickBlockEngine.MIN_DURATION_MS, QuickBlockEngine.MAX_DURATION_MS)
-
-private fun formatQuickBlockCountdown(remainingMs: Long): String {
-    val s = (remainingMs.coerceIn(0L, QuickBlockEngine.MAX_DURATION_MS) + 999L) / 1_000L
-    val h = s / 3_600L; val m = (s % 3_600L) / 60L; val sec = s % 60L
-    return if (h > 0L) String.format(Locale.US, "%02d:%02d:%02d", h, m, sec) else String.format(Locale.US, "%02d:%02d", m, sec)
-}

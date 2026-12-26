@@ -12,6 +12,21 @@ enum class ShieldMutationDecision {
     REJECT_LOCKED
 }
 
+enum class TimerDialSlotState {
+    DISABLED_SHORTER,
+    ACTIVE_LOCKED,
+    UPWARD_EXTEND,
+    UNLOCKED_SELECTED,
+    UNLOCKED_AVAILABLE
+}
+
+data class TimerDialSyncState(
+    val isLocked: Boolean,
+    val activeSlotDurationMs: Long,
+    val slotStates: Map<Long, TimerDialSlotState>,
+    val hasLongerSlot: Boolean
+)
+
 /**
  * Pure-JVM OR-gating math for VAULT Shield cards (History Accountability, Chrome URL Blocklist,
  * Greyscale / Zen) combining each card's own bounded `CooldownManager` unlock timer with the
@@ -26,6 +41,18 @@ enum class ShieldMutationDecision {
  * Zero `android.*` dependencies.
  */
 object ShieldCardLockMath {
+
+    val STANDARD_TIMER_DIAL_SLOTS_MS: List<Long> = listOf(
+        30_000L,
+        1L * 60L * 60L * 1_000L,
+        6L * 60L * 60L * 1_000L,
+        12L * 60L * 60L * 1_000L,
+        24L * 60L * 60L * 1_000L,
+        2L * 24L * 60L * 60L * 1_000L,
+        3L * 24L * 60L * 60L * 1_000L,
+        5L * 24L * 60L * 60L * 1_000L,
+        7L * 24L * 60L * 60L * 1_000L
+    )
 
     fun isEffectivelyLocked(
         cardCooldownLockArmed: Boolean,
@@ -85,5 +112,61 @@ object ShieldCardLockMath {
         ShieldLockSource.CARD_TIMER -> "Timer Lock"
         ShieldLockSource.CORE_TIMER -> "Monotonic Core Timer"
         ShieldLockSource.NONE -> ""
+    }
+
+    /**
+     * Maps an armed or preferred duration to the matching Timer Lock dial slot:
+     * exact match if present, otherwise the smallest available slot `>= durationMs`,
+     * or the largest available slot if `durationMs` exceeds the ladder.
+     */
+    fun resolveDialSlotDurationMs(
+        durationMs: Long,
+        availableSlotDurationsMs: List<Long> = STANDARD_TIMER_DIAL_SLOTS_MS
+    ): Long {
+        val sorted = availableSlotDurationsMs.filter { it > 0L }.distinct().sorted()
+        if (sorted.isEmpty()) return durationMs.coerceAtLeast(30_000L)
+        val safeDuration = durationMs.coerceAtLeast(0L)
+        return sorted.firstOrNull { it >= safeDuration } ?: sorted.last()
+    }
+
+    /**
+     * Derives the Timer Lock dial's highlighted active square and per-slot visual states directly
+     * from live lock status and armed/pending/preferred durations.
+     */
+    fun resolveTimerDialSyncState(
+        isLocked: Boolean,
+        armedDurationMs: Long?,
+        preferredDurationMs: Long,
+        pendingCooldownDurationMs: Long? = null,
+        availableSlotDurationsMs: List<Long> = STANDARD_TIMER_DIAL_SLOTS_MS
+    ): TimerDialSyncState {
+        val sorted = availableSlotDurationsMs.filter { it > 0L }.distinct().sorted()
+        val effectiveRawDuration = if (isLocked) {
+            maxOf(pendingCooldownDurationMs ?: 0L, armedDurationMs ?: 0L)
+                .takeIf { it > 0L }
+                ?: preferredDurationMs
+        } else {
+            preferredDurationMs
+        }
+        val activeSlot = resolveDialSlotDurationMs(effectiveRawDuration, sorted)
+        val states = LinkedHashMap<Long, TimerDialSlotState>(sorted.size)
+        for (slot in sorted) {
+            states[slot] = if (isLocked) {
+                when {
+                    slot < activeSlot -> TimerDialSlotState.DISABLED_SHORTER
+                    slot == activeSlot -> TimerDialSlotState.ACTIVE_LOCKED
+                    else -> TimerDialSlotState.UPWARD_EXTEND
+                }
+            } else {
+                if (slot == activeSlot) TimerDialSlotState.UNLOCKED_SELECTED
+                else TimerDialSlotState.UNLOCKED_AVAILABLE
+            }
+        }
+        return TimerDialSyncState(
+            isLocked = isLocked,
+            activeSlotDurationMs = activeSlot,
+            slotStates = states,
+            hasLongerSlot = isLocked && sorted.any { it > activeSlot }
+        )
     }
 }

@@ -311,6 +311,24 @@ object QuickBlockEngine {
     fun decodeSessions(raw: String?): List<QuickBlockSession> =
         QuickBlockSessionCodec.decodeSessions(raw, MAX_DURATION_MS)
 
+    fun startOrMergePackages(existingEndTimes: Map<String, Long>, packages: Set<String>, nowElapsedMs: Long, durationMs: Long): Map<String, Long> =
+        QuickBlockPerAppMath.startOrMergePackages(existingEndTimes, packages, nowElapsedMs, durationMs)
+
+    fun extendPackage(existingEndTimes: Map<String, Long>, packageName: String, nowElapsedMs: Long, deltaMs: Long): Map<String, Long> =
+        QuickBlockPerAppMath.extendPackage(existingEndTimes, packageName, nowElapsedMs, deltaMs)
+
+    fun extendAllPackages(existingEndTimes: Map<String, Long>, nowElapsedMs: Long, deltaMs: Long, additionalPackages: Set<String> = emptySet()): Map<String, Long> =
+        QuickBlockPerAppMath.extendAllPackages(existingEndTimes, nowElapsedMs, deltaMs, additionalPackages)
+
+    fun partitionExpired(entries: Map<String, Long>, nowElapsedMs: Long): QuickBlockExpiryPartition =
+        QuickBlockPerAppMath.partitionExpired(entries, nowElapsedMs)
+
+    fun encodePerAppTimers(timers: Map<String, Long>): String =
+        QuickBlockSessionCodec.encodePerAppTimers(timers)
+
+    fun decodePerAppTimers(raw: String?): Map<String, Long> =
+        QuickBlockSessionCodec.decodePerAppTimers(raw, MAX_DURATION_MS)
+
     private fun normalizePackages(packages: Set<String>): Set<String> =
         packages.asSequence()
             .map { it.trim() }

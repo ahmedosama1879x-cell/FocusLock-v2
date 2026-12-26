@@ -16,6 +16,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +34,7 @@ import com.focuslock.app.CooldownManager
 import com.focuslock.app.CooldownPresetGrid
 import com.focuslock.app.PendingCooldown
 import com.focuslock.app.WatchdogPreferences
+import com.focuslock.app.domain.ShieldCardLockMath
 import com.focuslock.app.ui.theme.TacticalTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -61,8 +63,8 @@ private fun readShieldCardTimerSnapshot(appContext: Context, lockKey: String): S
 /** Arms the card's CooldownManager lock with the currently selected duration slot. */
 internal fun armShieldCardLockOnIo(appContext: Context, lockKey: String): Long {
     val preferredMs = CooldownManager.getPreferredDurationMs(appContext, lockKey)
-    CooldownManager.recordArmedDuration(appContext, lockKey, preferredMs)
     WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
+    CooldownManager.recordArmedDuration(appContext, lockKey, preferredMs)
     return preferredMs
 }
 
@@ -83,9 +85,10 @@ internal fun requestShieldCardUnlockOnIo(
     val pending = CooldownManager.getPendingCooldown(appContext, lockKey)
     if (pending != null) {
         if (CooldownManager.isReadyToUnlock(appContext, lockKey)) {
+            WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, false)
             CooldownManager.consumeAndClearCooldown(appContext, lockKey)
             CooldownManager.clearArmedDuration(appContext, lockKey)
-            WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, false)
+            CooldownManager.notifyLockStateChanged()
             return onImmediateDisarm()
         }
         val rem = CooldownManager.getRemainingMs(appContext, lockKey)
@@ -102,10 +105,8 @@ internal fun requestShieldCardUnlockOnIo(
 
 /**
  * Unified per-card `CooldownManager` Timer Lock grid matching `LockFeatureCard` UX in `LockControlsUi.kt`:
- * - Zero separate arm or manual cooldown buttons.
- * - `Timer Lock` / `Timer Lock · X · UPWARD ONLY` 3x3 preset grid (`30s`–`7d`, green `↑` extend chips).
- * - Inline cooldown panel (`Confirm Unlock Now` / `Cancel Unlock (Keep Locked)`) shown ONLY when
- *   flipping the card's main Switch OFF has initiated a cooldown.
+ * - Collects live `CooldownManager.lockStateVersion` so external enforcement (e.g., Dark-Room 1h Greyscale)
+ *   immediately updates the active amber dial square, header, and green upward-only extend buttons.
  */
 @Composable
 internal fun ShieldCardTimerBar(
@@ -120,12 +121,13 @@ internal fun ShieldCardTimerBar(
     onStateChanged: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val lockStateVersion = CooldownManager.lockStateVersion.collectAsState()
     val snapState = remember { mutableStateOf(ShieldCardTimerSnapshot()) }
     val remainingState = remember { mutableLongStateOf(0L) }
     val busyState = remember { mutableStateOf(false) }
     val noteState = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
-    LaunchedEffect(appContext, lockKey, refreshSignal, isFeatureArmed) {
+    LaunchedEffect(appContext, lockKey, refreshSignal, isFeatureArmed, lockStateVersion.value) {
         val loaded = withContext(Dispatchers.IO) { readShieldCardTimerSnapshot(appContext, lockKey) }
         snapState.value = loaded
         remainingState.longValue = loaded.remainingMs
@@ -147,9 +149,19 @@ internal fun ShieldCardTimerBar(
 
     val snap = snapState.value
     val isTimerLocked = isFeatureArmed || snap.isCardLockArmed || snap.pendingCooldown != null
-    val effectiveMs = snap.pendingCooldown?.durationMs ?: snap.armedMs ?: snap.preferredMs
     val presets = remember(lockKey) { CooldownManager.presetsForLockKey(lockKey) }
-    val hasLongerSlot = isTimerLocked && presets.any { it.durationMs > effectiveMs }
+    val presetDurations = remember(presets) { presets.map { it.durationMs } }
+    val dialSync = remember(isTimerLocked, snap.armedMs, snap.preferredMs, snap.pendingCooldown, presetDurations) {
+        ShieldCardLockMath.resolveTimerDialSyncState(
+            isLocked = isTimerLocked,
+            armedDurationMs = snap.armedMs,
+            preferredDurationMs = snap.preferredMs,
+            pendingCooldownDurationMs = snap.pendingCooldown?.durationMs,
+            availableSlotDurationsMs = presetDurations
+        )
+    }
+    val effectiveMs = dialSync.activeSlotDurationMs
+    val hasLongerSlot = dialSync.hasLongerSlot
     val controlsEnabled = enabled && !busyState.value
 
     fun runTimerMutation(block: () -> Pair<String, Boolean>) {
@@ -229,15 +241,15 @@ internal fun ShieldCardTimerBar(
 
             CooldownPresetGrid(
                 presets = presets,
-                selectedDurationMs = if (isTimerLocked) effectiveMs else snap.preferredMs,
+                selectedDurationMs = effectiveMs,
                 enabled = controlsEnabled,
                 lockedFloorDurationMs = if (isTimerLocked) effectiveMs else null,
                 onSelectDuration = { nextMs ->
                     runTimerMutation {
                         if (isTimerLocked) {
                             if (!WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, lockKey)) {
-                                CooldownManager.recordArmedDuration(appContext, lockKey, effectiveMs)
                                 WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
+                                CooldownManager.recordArmedDuration(appContext, lockKey, effectiveMs)
                             }
                             val r = CooldownManager.ratchetArmedDurationUp(appContext, lockKey, nextMs)
                             if (r.success) {
@@ -296,9 +308,10 @@ internal fun ShieldCardTimerBar(
                             if (!CooldownManager.isReadyToUnlock(appContext, lockKey)) {
                                 "Cooldown not yet complete." to true
                             } else {
+                                WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, false)
                                 CooldownManager.consumeAndClearCooldown(appContext, lockKey)
                                 CooldownManager.clearArmedDuration(appContext, lockKey)
-                                WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, false)
+                                CooldownManager.notifyLockStateChanged()
                                 onConfirmUnlock()
                             }
                         }

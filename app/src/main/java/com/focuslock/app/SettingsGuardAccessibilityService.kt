@@ -506,7 +506,10 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         runCatching { unregisterReceiver(screenStateReceiver) }
     }
 
-    private fun refreshQuickBlockExpiryCache(qbPrefs: SharedPreferences) {
+    private fun refreshQuickBlockExpiryCache(
+        qbPrefs: SharedPreferences,
+        allowImmediateRecheck: Boolean = true
+    ) {
         val expiryMs = runCatching {
             QuickBlockStorageAlarmHelper.readNextExpiryElapsedMs(qbPrefs, cachedBootCount)
         }.getOrDefault(0L)
@@ -515,7 +518,11 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         if (expiryMs > 0L) {
             val remainingMs = expiryMs - SystemClock.elapsedRealtime()
             if (remainingMs <= 0L) {
-                checkQuickBlockExpiryIfDue("cache_refresh_due")
+                if (allowImmediateRecheck) {
+                    checkQuickBlockExpiryIfDue("cache_refresh_due")
+                } else {
+                    mainHandler.postDelayed(quickBlockExpiryRunnable, 1_000L)
+                }
             } else {
                 mainHandler.postDelayed(quickBlockExpiryRunnable, remainingMs + 300L)
             }
@@ -535,10 +542,10 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 } catch (e: Exception) {
                     Log.w(QuickBlockManager.TAG, "SettingsGuard background expiry trigger[$trigger] failed", e)
                 } finally {
+                    quickBlockReconcileInFlight.set(false)
                     val qbPrefs = registeredQuickBlockPrefs
                         ?: QuickBlockStorageAlarmHelper.getDirectBootSharedPreferences(applicationContext)
-                    refreshQuickBlockExpiryCache(qbPrefs)
-                    quickBlockReconcileInFlight.set(false)
+                    refreshQuickBlockExpiryCache(qbPrefs, allowImmediateRecheck = false)
                 }
             }
         }.onFailure {

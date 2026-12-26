@@ -81,6 +81,57 @@ internal object QuickBlockSessionCodec {
         return minOf(endsAtElapsedMs, maxAllowed)
     }
 
+    private const val PER_APP_VERSION_PREFIX = "v2"
+
+    /**
+     * Encodes per-package Quick Block timers (`packageName -> endTimeMs`) as deterministic
+     * newline-delimited `v2|<escapedPkg>|<endTimeMs>` lines sorted by package name.
+     */
+    fun encodePerAppTimers(timers: Map<String, Long>): String {
+        if (timers.isEmpty()) return ""
+        return timers.entries
+            .asSequence()
+            .mapNotNull { (rawPkg, endMs) ->
+                val pkg = rawPkg.trim()
+                if (pkg.isEmpty() || endMs <= 0L) null else pkg to endMs
+            }
+            .sortedBy { it.first }
+            .joinToString(RECORD_SEPARATOR) { (pkg, endMs) ->
+                "$PER_APP_VERSION_PREFIX$FIELD_SEPARATOR${escapeToken(pkg)}$FIELD_SEPARATOR$endMs"
+            }
+    }
+
+    /**
+     * Decodes persisted per-package Quick Block timers from either:
+     * - v2 per-app lines (`v2|<pkg>|<endTimeMs>`), or
+     * - legacy v1 single-expiry session lines (`profileId|pkg1,pkg2|startedAt|endsAt|source`),
+     * preserving the maximum expiry if a package appears on multiple lines.
+     */
+    fun decodePerAppTimers(raw: String?, maxDurationMs: Long): Map<String, Long> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val result = LinkedHashMap<String, Long>()
+        for (line in raw.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val parts = trimmed.split(FIELD_SEPARATOR)
+            if (parts.size == 3 && parts[0] == PER_APP_VERSION_PREFIX) {
+                val pkg = unescapeToken(parts[1]).trim()
+                val endMs = parts[2].trim().toLongOrNull()
+                if (pkg.isNotEmpty() && endMs != null && endMs > 0L) {
+                    val prev = result[pkg]
+                    if (prev == null || endMs > prev) result[pkg] = endMs
+                }
+            } else {
+                val legacy = parseLine(trimmed, maxDurationMs) ?: continue
+                for (pkg in legacy.packages) {
+                    val prev = result[pkg]
+                    if (prev == null || legacy.endsAtElapsedMs > prev) result[pkg] = legacy.endsAtElapsedMs
+                }
+            }
+        }
+        return result
+    }
+
     private fun escapeToken(token: String): String =
         token.replace("%", "%25")
             .replace("|", "%7C")

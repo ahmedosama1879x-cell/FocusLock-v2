@@ -7,9 +7,14 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Build
 import android.util.Log
+import com.focuslock.app.domain.DarkRoomGuardMath
 import com.focuslock.app.domain.QuickBlockEngine
+import com.focuslock.app.domain.QuickBlockPerAppMath
 import com.focuslock.app.domain.QuickBlockReconcileMath
 import com.focuslock.app.domain.QuickBlockSession
+import com.focuslock.app.domain.QuickBlockSource
+import com.focuslock.app.domain.ScheduleMath
+import java.time.ZonedDateTime
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,7 +52,9 @@ internal object QuickBlockStorageAlarmHelper {
 
     internal fun readNextExpiryElapsedMs(prefs: SharedPreferences, currentBootCount: Int): Long {
         val savedBootCount = prefs.getInt(DE_KEY_BOOT_COUNT, QuickBlockReconcileMath.BOOT_COUNT_UNSET)
-        val sessions = QuickBlockEngine.decodeSessions(prefs.getString(DE_KEY_SESSIONS, null))
+        val sessions = QuickBlockPerAppMath.toPerPackageSessions(
+            QuickBlockEngine.decodeSessions(prefs.getString(DE_KEY_SESSIONS, null))
+        )
         if (sessions.isEmpty()) return 0L
         if (savedBootCount >= 0 && currentBootCount >= 0 && savedBootCount != currentBootCount) {
             return 1L // Force immediate reconcile on next check to prune pre-reboot sessions
@@ -60,7 +67,9 @@ internal object QuickBlockStorageAlarmHelper {
 
     fun readState(appContext: Context): StoredQuickBlockState {
         val prefs = getDeviceProtectedPrefs(appContext)
-        val sessions = QuickBlockEngine.decodeSessions(prefs.getString(DE_KEY_SESSIONS, null))
+        val sessions = QuickBlockPerAppMath.toPerPackageSessions(
+            QuickBlockEngine.decodeSessions(prefs.getString(DE_KEY_SESSIONS, null))
+        )
         val applied = prefs.getStringSet(DE_KEY_APPLIED_PACKAGES, emptySet())
             ?.asSequence()
             ?.map { it.trim() }
@@ -76,8 +85,9 @@ internal object QuickBlockStorageAlarmHelper {
         sessions: List<QuickBlockSession>,
         bootCount: Int
     ): Boolean {
+        val normalized = QuickBlockPerAppMath.toPerPackageSessions(sessions)
         val committed = getDeviceProtectedPrefs(appContext).edit()
-            .putString(DE_KEY_SESSIONS, QuickBlockEngine.encodeSessions(sessions))
+            .putString(DE_KEY_SESSIONS, QuickBlockEngine.encodeSessions(normalized))
             .putInt(DE_KEY_BOOT_COUNT, bootCount)
             .commit()
         if (!committed) Log.e(TAG, "Failed to commit Quick Block sessions to Direct-Boot storage")
@@ -90,8 +100,9 @@ internal object QuickBlockStorageAlarmHelper {
         appliedPackages: Set<String>,
         bootCount: Int
     ): Boolean {
+        val normalized = QuickBlockPerAppMath.toPerPackageSessions(sessions)
         val committed = getDeviceProtectedPrefs(appContext).edit()
-            .putString(DE_KEY_SESSIONS, QuickBlockEngine.encodeSessions(sessions))
+            .putString(DE_KEY_SESSIONS, QuickBlockEngine.encodeSessions(normalized))
             .putStringSet(DE_KEY_APPLIED_PACKAGES, HashSet(appliedPackages))
             .putInt(DE_KEY_BOOT_COUNT, bootCount)
             .commit()
@@ -129,6 +140,42 @@ internal object QuickBlockStorageAlarmHelper {
         runCatching {
             appContext.getSystemService(AlarmManager::class.java)?.cancel(buildExpiryPendingIntent(appContext))
         }
+    }
+
+    internal fun parseExternalSource(raw: String): QuickBlockSource = when (raw.trim().uppercase()) {
+        "DARK_ROOM", "DARK_ROOM_GUARD" -> QuickBlockSource.DARK_ROOM_GUARD
+        "RESET_TIMER" -> QuickBlockSource.RESET_TIMER
+        else -> QuickBlockSource.MANUAL
+    }
+
+    internal fun collectExtraProtectedPackages(appContext: Context, includeDarkRoomBenign: Boolean = false): Set<String> {
+        val protected = HashSet<String>().apply { add(appContext.packageName) }
+        if (includeDarkRoomBenign) protected.addAll(DarkRoomGuardMath.BENIGN_ALWAYS_EXCLUDED_PACKAGES)
+        runCatching { protected.addAll(AppSuspensionManager.getProtectedFromFreezePackages(appContext)) }
+        return protected
+    }
+
+    internal fun collectExternalLockReasons(appContext: Context, browserLockArmed: Boolean): Map<String, Set<String>> {
+        val reasons = HashMap<String, MutableSet<String>>()
+        fun addReason(pkgs: Collection<String>, tag: String) {
+            for (pkg in pkgs) pkg.trim().takeIf { it.isNotEmpty() }?.let { reasons.getOrPut(it) { LinkedHashSet() }.add(tag) }
+        }
+        addReason(WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext), "manual")
+        addReason(WatchdogPreferences.getHiddenPackagesDirectBoot(appContext), "manual")
+        val scheduleApplied = WatchdogPreferences.isScheduleAppliedActiveDirectBoot(appContext)
+        val scheduleWindowActive = runCatching {
+            ScheduleMath.isAnyRuleActiveAt(WatchdogPreferences.getScheduleRulesDirectBoot(appContext), ZonedDateTime.now())
+        }.getOrDefault(false)
+        if (scheduleApplied || scheduleWindowActive) addReason(WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext), "overnight_schedule")
+        if (browserLockArmed) {
+            addReason(listOf(QuickBlockReconcileMath.CHROME_PACKAGE), "browser_lock")
+            addReason(WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext), "browser_lock")
+        }
+        if (WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)) {
+            addReason(WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext), "oem_escape_lock")
+            addReason(WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext), "oem_escape_lock")
+        }
+        return reasons
     }
 
     private fun buildExpiryPendingIntent(appContext: Context): PendingIntent {

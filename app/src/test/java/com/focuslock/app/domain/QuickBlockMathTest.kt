@@ -594,4 +594,146 @@ class QuickBlockMathTest {
         )
         assertTrue(nextApplied.isEmpty())
     }
+
+    @Test
+    fun staggeredPerAppExpiriesUnblockExpiredAppAndAdvanceNextAlarmToRemainingApp() {
+        val minute = 60L * 1_000L
+        val startMs = 1_000_000L
+        val appA = "com.instagram.android"
+        val appB = youtubePkg
+
+        // App A blocked for 15m, App B blocked for 2h independently
+        val withA = QuickBlockEngine.startOrMergePackages(emptyMap(), setOf(appA), startMs, 15L * minute)
+        val both = QuickBlockEngine.startOrMergePackages(withA, setOf(appB), startMs, 120L * minute)
+        assertEquals(startMs + 15L * minute, both[appA])
+        assertEquals(startMs + 120L * minute, both[appB])
+
+        // At t = 15m -> App A expires while App B remains active and nextAlarmAtMs advances to App B
+        val at15m = startMs + 15L * minute
+        val partition = QuickBlockEngine.partitionExpired(both, at15m)
+        assertEquals(setOf(appA), partition.expiredPackages)
+        assertEquals(mapOf(appB to (startMs + 120L * minute)), partition.remainingEntries)
+        assertEquals(startMs + 120L * minute, partition.nextAlarmAtMs)
+
+        // End-to-end session reconciliation unblocks ONLY App A and keeps App B suspended
+        val sessionsWithA = QuickBlockPerAppMath.startOrMergePerAppSessions(
+            emptyList(), "dark_room_quick_block", setOf(appA), startMs, 15L * minute, QuickBlockSource.DARK_ROOM_GUARD
+        )
+        val sessionsBoth = QuickBlockPerAppMath.startOrMergePerAppSessions(
+            sessionsWithA, "manual_quick_block", setOf(appB), startMs, 120L * minute, QuickBlockSource.MANUAL
+        )
+        val plan = QuickBlockReconcileMath.computeReconcilePlan(
+            storedSessions = sessionsBoth,
+            previouslyAppliedPackages = setOf(appA, appB),
+            externallyLockedPackages = emptySet(),
+            nowElapsedMs = at15m,
+            savedBootCount = 5,
+            currentBootCount = 5
+        )
+        assertEquals(setOf(appA), plan.packagesToUnsuspend)
+        assertEquals(setOf(appB), plan.activePackages)
+        assertEquals(setOf(appB), plan.packagesToSuspend)
+        assertEquals(startMs + 120L * minute, plan.activeSessions.minOfOrNull { it.endsAtElapsedMs })
+    }
+
+    @Test
+    fun perAppAdditiveExtendLeavesOtherBlockedAppsUnchangedAndCapsAt24Hours() {
+        val minute = 60L * 1_000L
+        val now = 2_000_000L
+        val appA = "com.instagram.android"
+        val appB = youtubePkg
+        val appAEnd = now + 15L * minute
+        val appBEnd = now + 118L * minute
+
+        val initial = mapOf(appA to appAEnd, appB to appBEnd)
+        val extended = QuickBlockEngine.extendPackage(initial, appB, now, 120L * minute)
+        assertEquals(appAEnd, extended[appA])
+        assertEquals(now + 238L * minute, extended[appB])
+
+        // Session-level per-app extend preserves App A untouched and extends only App B
+        val sA = QuickBlockSession("dark_room_quick_block", setOf(appA), now - minute, appAEnd, QuickBlockSource.DARK_ROOM_GUARD)
+        val sB = QuickBlockSession("manual_quick_block", setOf(appB), now - 2L * minute, appBEnd, QuickBlockSource.MANUAL)
+        val extendedSessions = QuickBlockPerAppMath.extendPackageInSessions(
+            existingSessions = listOf(sA, sB),
+            packageName = appB,
+            nowElapsedMs = now,
+            deltaMs = 120L * minute,
+            fallbackProfileId = "manual_quick_block",
+            source = QuickBlockSource.MANUAL
+        )
+        val endMap = QuickBlockPerAppMath.extractPackageEndTimes(extendedSessions, now)
+        assertEquals(appAEnd, endMap[appA])
+        assertEquals(now + 238L * minute, endMap[appB])
+
+        // Global additive extend adds deltaMs independently to each app (preserving stagger) and caps at 24h
+        val extendedAll = QuickBlockEngine.extendAllPackages(initial, now, 30L * minute)
+        assertEquals(appAEnd + 30L * minute, extendedAll[appA])
+        assertEquals(appBEnd + 30L * minute, extendedAll[appB])
+
+        val capped = QuickBlockEngine.extendPackage(mapOf(appB to (now + 23L * 60L * minute)), appB, now, 120L * minute)
+        assertEquals(now + QuickBlockEngine.MAX_DURATION_MS, capped[appB])
+    }
+
+    @Test
+    fun darkRoomUpwardOnlyMergePreservesLongerAppAndSetsNewAppIndependently() {
+        val minute = 60L * 1_000L
+        val now = 3_000_000L
+        val appA = "com.instagram.android"
+        val appB = youtubePkg
+        val appC = notebookPkg
+
+        // App B already manually QuickBlocked for 1h, App C for 45m; App A not blocked
+        val existing = mapOf(appB to (now + 60L * minute), appC to (now + 45L * minute))
+        val merged = QuickBlockEngine.startOrMergePackages(
+            existingEndTimes = existing,
+            packages = setOf(appA, appB),
+            nowElapsedMs = now,
+            durationMs = 15L * minute
+        )
+        assertEquals(now + 15L * minute, merged[appA])
+        assertEquals(now + 60L * minute, merged[appB])
+        assertEquals(now + 45L * minute, merged[appC])
+
+        // Session-level verification for Dark-Room Guard 15m trigger
+        val existingSessions = listOf(
+            QuickBlockSession("manual_quick_block", setOf(appB), now - minute, now + 60L * minute, QuickBlockSource.MANUAL),
+            QuickBlockSession("manual_quick_block", setOf(appC), now - minute, now + 45L * minute, QuickBlockSource.MANUAL)
+        )
+        val mergedSessions = QuickBlockPerAppMath.startOrMergePerAppSessions(
+            existingSessions = existingSessions,
+            profileId = "dark_room_quick_block",
+            packages = setOf(appA, appB),
+            nowElapsedMs = now,
+            durationMs = DarkRoomGuardMath.ENFORCED_SUSPEND_DURATION_MS,
+            source = QuickBlockSource.DARK_ROOM_GUARD
+        )
+        val endMap = QuickBlockPerAppMath.extractPackageEndTimes(mergedSessions, now)
+        assertEquals(now + 15L * minute, endMap[appA])
+        assertEquals(now + 60L * minute, endMap[appB])
+        assertEquals(now + 45L * minute, endMap[appC])
+    }
+
+    @Test
+    fun perAppCodecRoundTripsStaggeredTimersAndDecodesLegacySingleExpiryPayload() {
+        val minute = 60L * 1_000L
+        val appA = "com.instagram.android"
+        val appB = youtubePkg
+        val staggered = mapOf(appA to (100_000L + 15L * minute), appB to (100_000L + 120L * minute))
+
+        val encoded = QuickBlockEngine.encodePerAppTimers(staggered)
+        assertEquals(2, encoded.lines().size)
+        assertEquals(staggered, QuickBlockEngine.decodePerAppTimers(encoded))
+
+        // Backward-compatible decoding of legacy v1 single-expiry multi-package session line
+        val legacyRaw = "manual_quick_block|$appA,$appB|100000|1900000|MANUAL"
+        val decodedLegacy = QuickBlockEngine.decodePerAppTimers(legacyRaw)
+        assertEquals(mapOf(appA to 1_900_000L, appB to 1_900_000L), decodedLegacy)
+
+        // Legacy multi-package session expands cleanly into independent per-package sessions
+        val legacySessions = QuickBlockEngine.decodeSessions(legacyRaw)
+        val expanded = QuickBlockPerAppMath.toPerPackageSessions(legacySessions)
+        assertEquals(2, expanded.size)
+        assertEquals(setOf(appA, appB), expanded.flatMap { it.packages }.toSet())
+        assertTrue(expanded.all { it.packages.size == 1 && it.endsAtElapsedMs == 1_900_000L })
+    }
 }

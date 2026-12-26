@@ -115,18 +115,19 @@ object DarkRoomEnforcementHelper {
 
             if (!alreadyArmed) {
                 CooldownManager.cancelCooldown(appContext, lockKey)
-                CooldownManager.recordArmedDuration(appContext, lockKey, targetMs)
                 WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
+                CooldownManager.recordArmedDuration(appContext, lockKey, targetMs)
             } else if (targetMs > (currentArmedMs ?: 0L)) {
                 val res = CooldownManager.ratchetArmedDurationUp(appContext, lockKey, targetMs)
                 if (!res.success) {
                     CooldownManager.cancelCooldown(appContext, lockKey)
-                    CooldownManager.recordArmedDuration(appContext, lockKey, targetMs)
                     WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
+                    CooldownManager.recordArmedDuration(appContext, lockKey, targetMs)
                 }
             } else {
                 CooldownManager.cancelCooldown(appContext, lockKey)
             }
+            CooldownManager.notifyLockStateChanged()
             Log.i(TAG, "Enforced Greyscale Timer Lock upward-only: target=${CooldownManager.formatDurationShort(targetMs)} (wasArmed=$alreadyArmed)")
         }
     }

@@ -122,4 +122,77 @@ class ShieldCardLockMathTest {
         assertFalse(ShieldCardLockMath.lockReasonLabel(true, false).contains("Card Lock", ignoreCase = true))
         assertFalse(ShieldCardLockMath.lockReasonLabel(true, true).contains("Card Lock", ignoreCase = true))
     }
+
+    @Test
+    fun darkRoomOneHourGrayscaleLockMapsToOneHourDialSlotWithShorterDisabledAndLongerExtendable() {
+        val dur30s = 30_000L
+        val dur1h = 1L * 60L * 60L * 1_000L
+        val dur6h = 6L * 60L * 60L * 1_000L
+        val dur7d = 7L * 24L * 60L * 60L * 1_000L
+
+        // Dark-Room Guard enforces 1h upward-only Greyscale Lock when previously unlocked (preferred 30s)
+        val enforcedMs = DarkRoomGuardMath.computeEnforcedGrayscaleLockDurationMs(
+            existingCardLockArmed = false,
+            existingArmedDurationMs = null,
+            pendingCooldownDurationMs = null
+        )
+        assertEquals(dur1h, enforcedMs)
+
+        val dial = ShieldCardLockMath.resolveTimerDialSyncState(
+            isLocked = true,
+            armedDurationMs = enforcedMs,
+            preferredDurationMs = dur30s,
+            pendingCooldownDurationMs = null
+        )
+        assertTrue(dial.isLocked)
+        assertEquals(dur1h, dial.activeSlotDurationMs)
+        assertTrue(dial.hasLongerSlot)
+        assertEquals(TimerDialSlotState.DISABLED_SHORTER, dial.slotStates[dur30s])
+        assertEquals(TimerDialSlotState.ACTIVE_LOCKED, dial.slotStates[dur1h])
+        for (longerSlot in ShieldCardLockMath.STANDARD_TIMER_DIAL_SLOTS_MS.filter { it > dur1h }) {
+            assertEquals(TimerDialSlotState.UPWARD_EXTEND, dial.slotStates[longerSlot])
+        }
+        assertEquals(TimerDialSlotState.UPWARD_EXTEND, dial.slotStates[dur6h])
+        assertEquals(TimerDialSlotState.UPWARD_EXTEND, dial.slotStates[dur7d])
+    }
+
+    @Test
+    fun darkRoomOneHourTriggerPreservesHigherArmedSixHourDialSlotAndMapsNonExactDurationsUpward() {
+        val dur30s = 30_000L
+        val dur1h = 1L * 60L * 60L * 1_000L
+        val dur6h = 6L * 60L * 60L * 1_000L
+        val dur12h = 12L * 60L * 60L * 1_000L
+        val dur7d = 7L * 24L * 60L * 60L * 1_000L
+
+        // User already armed 6h -> Dark-Room 1h trigger must keep 6h active slot
+        val preservedMs = DarkRoomGuardMath.computeEnforcedGrayscaleLockDurationMs(
+            existingCardLockArmed = true,
+            existingArmedDurationMs = dur6h,
+            pendingCooldownDurationMs = null
+        )
+        assertEquals(dur6h, preservedMs)
+
+        val dial6h = ShieldCardLockMath.resolveTimerDialSyncState(
+            isLocked = true,
+            armedDurationMs = preservedMs,
+            preferredDurationMs = dur30s
+        )
+        assertEquals(dur6h, dial6h.activeSlotDurationMs)
+        assertEquals(TimerDialSlotState.DISABLED_SHORTER, dial6h.slotStates[dur30s])
+        assertEquals(TimerDialSlotState.DISABLED_SHORTER, dial6h.slotStates[dur1h])
+        assertEquals(TimerDialSlotState.ACTIVE_LOCKED, dial6h.slotStates[dur6h])
+        assertEquals(TimerDialSlotState.UPWARD_EXTEND, dial6h.slotStates[dur12h])
+        assertTrue(dial6h.hasLongerSlot)
+
+        // Non-exact duration (45m) maps to smallest slot >= armedDurationMs (1h)
+        assertEquals(dur1h, ShieldCardLockMath.resolveDialSlotDurationMs(45L * 60L * 1_000L))
+        // Max slot (7d) has no longer upward slot
+        val dial7d = ShieldCardLockMath.resolveTimerDialSyncState(
+            isLocked = true,
+            armedDurationMs = dur7d,
+            preferredDurationMs = dur30s
+        )
+        assertEquals(dur7d, dial7d.activeSlotDurationMs)
+        assertFalse(dial7d.hasLongerSlot)
+    }
 }

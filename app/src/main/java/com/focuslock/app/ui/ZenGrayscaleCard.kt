@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +68,7 @@ private fun readGreyscaleLockSnapshot(appContext: Context): GreyscaleLockUiSnaps
 internal fun ZenGrayscaleCard(appContext: Context) {
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val lockStateVersion = CooldownManager.lockStateVersion.collectAsState()
     val snapState = remember { mutableStateOf(GreyscaleLockUiSnapshot()) }
     val refreshTick = remember { mutableStateOf(0) }
     val busyState = remember { mutableStateOf(false) }
@@ -79,7 +81,7 @@ internal fun ZenGrayscaleCard(appContext: Context) {
         }
     }
 
-    LaunchedEffect(appContext) {
+    LaunchedEffect(appContext, lockStateVersion.value) {
         snapState.value = withContext(Dispatchers.IO) { readGreyscaleLockSnapshot(appContext) }
     }
 
