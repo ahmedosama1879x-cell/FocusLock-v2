@@ -46,11 +46,13 @@ object ScheduleManager {
             if (isDeviceOwner) {
                 runCatching { SystemPolicyManager.reconcileInstallLockRestriction(appContext) }
                     .onFailure { Log.w(TAG, "reconcile[$reason]: install lock reconcile failed", it) }
-                runCatching { AppStoreLockManager.sweepAndEnforceIfArmed(appContext) }
-                    .onFailure { Log.w(TAG, "reconcile[$reason]: app stores sweep failed", it) }
+                runCatching { AppStoreLockManager.restoreLegacyHeldPackagesIfAny(appContext) }
+                    .onFailure { Log.w(TAG, "reconcile[$reason]: legacy app stores restore failed", it) }
                 runCatching { BrowserDnsPolicyManager.reconcileChromeDownloadRestrictionsIfActive(appContext) }
                     .onFailure { Log.w(TAG, "reconcile[$reason]: chrome download policy reconcile failed", it) }
             }
+            runCatching { DarkRoomGuardManager.syncLifecycle(appContext) }
+                .onFailure { Log.w(TAG, "reconcile[$reason]: dark-room lifecycle sync failed", it) }
 
             if (isDeviceOwner && targetPackages.isNotEmpty()) {
                 val browserLockArmed = WatchdogPreferences.isBrowserLockEnabledDirectBoot(appContext)

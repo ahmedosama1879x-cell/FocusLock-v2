@@ -773,7 +773,6 @@ object SystemPolicyManager {
         val active = LinkedHashSet<String>()
         if (status.isInstallLockArmed) active.add(CooldownManager.LOCK_KEY_INSTALL)
         if (status.isSelfUpdateLockArmed) active.add(CooldownManager.LOCK_KEY_SELF_UPDATE)
-        if (status.isAppStoresLockArmed) active.add(CooldownManager.LOCK_KEY_APP_STORES)
         if (status.isUninstallLockArmed) active.add(CooldownManager.LOCK_KEY_UNINSTALL)
         if (status.isSelfUninstallLockArmed) active.add(CooldownManager.LOCK_KEY_SELF_UNINSTALL)
         if (bootShieldEnabled) active.add(CooldownManager.LOCK_KEY_BOOT_SHIELD)
@@ -1282,23 +1281,27 @@ object SystemPolicyManager {
 
     fun reconcileInstallLockRestriction(context: Context): Boolean {
         val appContext = context.applicationContext
-        if (!WatchdogPreferences.isInstallLockEnabledDirectBoot(appContext)) return true
+        val installArmed = WatchdogPreferences.isInstallLockEnabledDirectBoot(appContext)
+        val unknownSourcesArmed = WatchdogPreferences.isUnknownSourcesLockEnabledDirectBoot(appContext)
+        if (!installArmed && !unknownSourcesArmed) return true
         if (!AppSuspensionManager.isDeviceOwner(appContext)) return false
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return false
         val um = appContext.getSystemService(UserManager::class.java)
         val admin = AppSuspensionManager.getAdminComponent(appContext)
         var ok = true
-        val hasInstall = runCatching { um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_APPS) == true }.getOrDefault(false)
-        if (!hasInstall) {
-            runCatching {
-                dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-                Log.i(TAG, "reconcileInstallLockRestriction: re-asserted DISALLOW_INSTALL_APPS")
-            }.onFailure { err ->
-                ok = false
-                Log.e(TAG, "reconcileInstallLockRestriction: failed re-asserting DISALLOW_INSTALL_APPS", err)
+        if (installArmed) {
+            val hasInstall = runCatching { um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_APPS) == true }.getOrDefault(false)
+            if (!hasInstall) {
+                runCatching {
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
+                    Log.i(TAG, "reconcileInstallLockRestriction: re-asserted DISALLOW_INSTALL_APPS")
+                }.onFailure { err ->
+                    ok = false
+                    Log.e(TAG, "reconcileInstallLockRestriction: failed re-asserting DISALLOW_INSTALL_APPS", err)
+                }
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (installArmed || unknownSourcesArmed)) {
             val hasUnknown = runCatching {
                 um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY) == true
             }.getOrDefault(false)

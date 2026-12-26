@@ -769,6 +769,15 @@ object EmergencyRecoveryManager {
             ZenRuleManager.clearManagedRule(appContext, forceEmergencyClear = true)
         }
         runCatching {
+            PrivateDnsManager.clearToOpportunistic(appContext, forceEmergencyClear = true)
+        }
+        runCatching {
+            DarkRoomGuardManager.setArmed(appContext, enabled = false, forceEmergencyClear = true)
+        }
+        runCatching {
+            UsageBehaviorMonitor.setBingeVelocityArmed(appContext, enabled = false, forceEmergencyClear = true)
+        }
+        runCatching {
             BrowserDnsPolicyManager.reconcileChromeDownloadRestrictionsIfActive(appContext)
         }
         runCatching {

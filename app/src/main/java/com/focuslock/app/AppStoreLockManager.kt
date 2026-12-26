@@ -1,23 +1,23 @@
 package com.focuslock.app
 
-import android.Manifest
 import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import com.focuslock.app.domain.AppStoreDiscoveryResult
 import com.focuslock.app.domain.AppStoreLockMath
+import com.focuslock.app.domain.InstalledAppStoreCandidate
 
 @Immutable
 data class AppStoresLockStatus(
     val isArmed: Boolean = false,
     val suspendedPackages: Set<String> = emptySet(),
+    val hiddenPackages: Set<String> = emptySet(),
     val detectedKnownStores: List<String> = emptyList(),
     val detectedDynamicStores: List<String> = emptyList()
 )
@@ -29,13 +29,11 @@ data class AppStoresMutationResult(
 )
 
 /**
- * Manages the Google Play & App Stores Lock independently from Global Install Lock and SUSPEND.
+ * Manages Google Play & App Stores Lock independently from Global Install Lock and SUSPEND.
  *
- * Invariants:
- * - Suspends known app stores + non-system 3rd-party installers requesting REQUEST_INSTALL_PACKAGES
- *   (excluding FocusLock, browsers, and standard file managers via [AppStoreLockMath]).
- * - Tracks only packages suspended by this lock for ownership-safe unlock restoration.
- * - Never applies WebView managed restrictions to `com.android.vending` or any store package.
+ * Targets ONLY explicit known app-store packages ([AppStoreLockMath.KNOWN_APP_STORE_PACKAGES]),
+ * using `setPackagesSuspended` for other stores and `setApplicationHidden` for `com.android.vending`
+ * (or any unsuspended store), with full unhide/unsuspend teardown on unlock & Emergency Recovery.
  */
 object AppStoreLockManager {
 
@@ -48,23 +46,29 @@ object AppStoreLockManager {
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
         val admin = if (isOwner && dpm != null) AppSuspensionManager.getAdminComponent(appContext) else null
         val prefArmed = WatchdogPreferences.isAppStoresLockEnabledDirectBoot(appContext)
-        val held = WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext)
-        val discovery = discoverInstalledStores(appContext)
+        val heldSuspended = WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext)
+        val heldHidden = WatchdogPreferences.getAppStoresLockHiddenPackagesDirectBoot(appContext)
+        val discovery = discoverInstalledStores(appContext, dpm, admin)
+        val knownUnion = (discovery.knownStorePackages + heldSuspended + heldHidden)
+            .filter { AppStoreLockMath.isKnownAppStore(it) }.distinct().sorted()
 
-        val activelySuspended = if (isOwner && dpm != null && admin != null) {
-            (held + discovery.allTargetPackages).filter { pkg ->
-                runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
+        val activeSuspended = if (isOwner && dpm != null && admin != null) {
+            heldSuspended.filter { runCatching { dpm.isPackageSuspended(admin, it) }.getOrDefault(false) }.toSet()
+        } else emptySet()
+
+        val activeHidden = if (isOwner && dpm != null && admin != null) {
+            (heldHidden + AppStoreLockMath.PLAY_STORE_PACKAGE).filter { pkg ->
+                (heldHidden.contains(pkg) || (prefArmed && pkg == AppStoreLockMath.PLAY_STORE_PACKAGE)) &&
+                    runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
             }.toSet()
-        } else {
-            emptySet()
-        }
+        } else emptySet()
 
-        val effectiveArmed = prefArmed || (held.isNotEmpty() && held.any { activelySuspended.contains(it) })
         return AppStoresLockStatus(
-            isArmed = effectiveArmed,
-            suspendedPackages = held.filter { activelySuspended.contains(it) }.toSet(),
-            detectedKnownStores = discovery.knownStorePackages,
-            detectedDynamicStores = discovery.dynamicStorePackages
+            isArmed = prefArmed || activeSuspended.isNotEmpty() || activeHidden.isNotEmpty(),
+            suspendedPackages = activeSuspended,
+            hiddenPackages = activeHidden,
+            detectedKnownStores = knownUnion,
+            detectedDynamicStores = emptyList()
         )
     }
 
@@ -76,207 +80,221 @@ object AppStoreLockManager {
             return AppStoresMutationResult(false, getStatus(appContext), "FocusLock is not set as Device Owner.")
         }
         val admin = AppSuspensionManager.getAdminComponent(appContext)
-
         synchronized(storeLock) {
-            return if (enabled) {
-                armLocked(appContext, dpm, admin)
-            } else {
-                disarmLocked(appContext, dpm, admin)
+            return if (enabled) armLocked(appContext, dpm, admin) else disarmLocked(appContext, dpm, admin)
+        }
+    }
+
+    fun restoreLegacyHeldPackagesIfAny(context: Context): Boolean {
+        val appContext = context.applicationContext
+        if (!AppSuspensionManager.isDeviceOwner(appContext)) return false
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return false
+        val admin = AppSuspensionManager.getAdminComponent(appContext)
+        synchronized(storeLock) {
+            val prefArmed = WatchdogPreferences.isAppStoresLockEnabledDirectBoot(appContext)
+            val heldSuspended = WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext)
+            val heldHidden = WatchdogPreferences.getAppStoresLockHiddenPackagesDirectBoot(appContext)
+            val playHidden = runCatching {
+                dpm.isApplicationHidden(admin, AppStoreLockMath.PLAY_STORE_PACKAGE)
+            }.getOrDefault(false)
+            if (!prefArmed && heldSuspended.isEmpty() && heldHidden.isEmpty() && !playHidden) {
+                return false
             }
+            val result = disarmLocked(appContext, dpm, admin)
+            CooldownManager.consumeAndClearCooldown(appContext, CooldownManager.LOCK_KEY_APP_STORES, bypassVerified = true)
+            CooldownManager.clearArmedDuration(appContext, CooldownManager.LOCK_KEY_APP_STORES)
+            Log.i(TAG, "restoreLegacyHeldPackagesIfAny: restored legacy app-store locks (success=${result.success})")
+            return true
         }
     }
 
     fun sweepAndEnforceIfArmed(context: Context): Int {
         val appContext = context.applicationContext
-        if (!WatchdogPreferences.isAppStoresLockEnabledDirectBoot(appContext)) return 0
-        if (!AppSuspensionManager.isDeviceOwner(appContext)) return 0
+        if (!WatchdogPreferences.isAppStoresLockEnabledDirectBoot(appContext) || !AppSuspensionManager.isDeviceOwner(appContext)) return 0
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return 0
         val admin = AppSuspensionManager.getAdminComponent(appContext)
-
         synchronized(storeLock) {
             if (!WatchdogPreferences.isAppStoresLockEnabledDirectBoot(appContext)) return 0
-            val discovery = discoverInstalledStores(appContext)
-            val held = WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext).toMutableSet()
+            val discovery = discoverInstalledStores(appContext, dpm, admin)
+            val heldSuspended = WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext).toMutableSet()
+            val heldHidden = WatchdogPreferences.getAppStoresLockHiddenPackagesDirectBoot(appContext).toMutableSet()
             val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
             val browserHeld = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
-            var newlySuspended = 0
-
-            for (pkg in discovery.allTargetPackages) {
-                val alreadySuspended = runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
-                if (!alreadySuspended) {
-                    val failed = runCatching {
-                        dpm.setPackagesSuspended(admin, arrayOf(pkg), true)?.toSet().orEmpty()
-                    }.getOrDefault(setOf(pkg))
-                    if (!failed.contains(pkg)) {
-                        newlySuspended++
-                        if (!userSuspended.contains(pkg) && !browserHeld.contains(pkg)) {
-                            held.add(pkg)
-                        }
-                    }
-                } else if (!userSuspended.contains(pkg) && !browserHeld.contains(pkg)) {
-                    held.add(pkg)
-                }
+            val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
+            var newlyEnforced = 0
+            for (pkg in discovery.knownStorePackages) {
+                val err = enforceSingleStore(dpm, admin, pkg, userSuspended, browserHeld, userHidden, heldSuspended, heldHidden)
+                if (err == null && (heldSuspended.contains(pkg) || heldHidden.contains(pkg))) newlyEnforced++
             }
-            if (newlySuspended > 0) {
-                WatchdogPreferences.setAppStoresLockSuspendedPackagesDirectBoot(appContext, held)
-                Log.i(TAG, "sweepAndEnforceIfArmed: suspended $newlySuspended newly detected app store(s)")
+            WatchdogPreferences.setAppStoresLockSuspendedPackagesDirectBoot(appContext, heldSuspended)
+            WatchdogPreferences.setAppStoresLockHiddenPackagesDirectBoot(appContext, heldHidden)
+            if (newlyEnforced > 0) {
+                Log.i(TAG, "sweepAndEnforceIfArmed: enforced known stores (suspended=${heldSuspended.size}, hidden=${heldHidden.size})")
             }
-            return newlySuspended
+            return newlyEnforced
         }
     }
 
-    private fun armLocked(
-        appContext: Context,
-        dpm: DevicePolicyManager,
-        admin: android.content.ComponentName
-    ): AppStoresMutationResult {
-        val discovery = discoverInstalledStores(appContext)
-        val existingHeld = WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext)
+    private fun armLocked(appContext: Context, dpm: DevicePolicyManager, admin: ComponentName): AppStoresMutationResult {
+        val discovery = discoverInstalledStores(appContext, dpm, admin)
+        val updatedSuspended = LinkedHashSet<String>(WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext))
+        val updatedHidden = LinkedHashSet<String>(WatchdogPreferences.getAppStoresLockHiddenPackagesDirectBoot(appContext))
         val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
         val browserHeld = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
-
-        val updatedHeld = LinkedHashSet<String>(existingHeld)
+        val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
         val errors = ArrayList<String>()
 
-        for (pkg in discovery.allTargetPackages) {
-            val wasAlreadySuspended = runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
-            if (wasAlreadySuspended) {
-                if (!userSuspended.contains(pkg) && !browserHeld.contains(pkg)) {
-                    updatedHeld.add(pkg)
-                }
-                continue
-            }
-            try {
-                val unsuspended = dpm.setPackagesSuspended(admin, arrayOf(pkg), true)?.toSet().orEmpty()
-                if (unsuspended.contains(pkg)) {
-                    errors.add("Could not suspend $pkg")
-                } else if (!userSuspended.contains(pkg) && !browserHeld.contains(pkg)) {
-                    updatedHeld.add(pkg)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "armAppStoresLock: failed suspending $pkg", e)
-                errors.add("$pkg: ${e.localizedMessage ?: e.javaClass.simpleName}")
-            }
+        for (pkg in discovery.knownStorePackages) {
+            val err = enforceSingleStore(dpm, admin, pkg, userSuspended, browserHeld, userHidden, updatedSuspended, updatedHidden)
+            if (err != null) errors.add(err)
         }
-
-        WatchdogPreferences.setAppStoresLockSuspendedPackagesDirectBoot(appContext, updatedHeld)
+        WatchdogPreferences.setAppStoresLockSuspendedPackagesDirectBoot(appContext, updatedSuspended)
+        WatchdogPreferences.setAppStoresLockHiddenPackagesDirectBoot(appContext, updatedHidden)
         WatchdogPreferences.setAppStoresLockEnabledDirectBoot(appContext, true)
 
         val finalStatus = getStatus(appContext)
         val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
-        Log.i(
-            TAG,
-            "armAppStoresLock: known=${discovery.knownStorePackages.size}, dynamic=${discovery.dynamicStorePackages.size}, " +
-                "held=${updatedHeld.size}, error=${errorSummary ?: "none"}"
-        )
-        return AppStoresMutationResult(
-            success = finalStatus.isArmed && errors.isEmpty(),
-            status = finalStatus,
-            errorMessage = errorSummary
-        )
+        Log.i(TAG, "armAppStoresLock: known=${discovery.knownStorePackages.size}, suspended=${updatedSuspended.size}, hidden=${updatedHidden.size}, error=${errorSummary ?: "none"}")
+        return AppStoresMutationResult(finalStatus.isArmed && errors.isEmpty(), finalStatus, errorSummary)
     }
 
-    private fun disarmLocked(
-        appContext: Context,
+    private fun enforceSingleStore(
         dpm: DevicePolicyManager,
-        admin: android.content.ComponentName
-    ): AppStoresMutationResult {
-        val held = WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext)
+        admin: ComponentName,
+        pkg: String,
+        userSuspended: Set<String>,
+        browserHeld: Set<String>,
+        userHidden: Set<String>,
+        heldSuspended: MutableSet<String>,
+        heldHidden: MutableSet<String>
+    ): String? {
+        if (runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)) {
+            if (!userHidden.contains(pkg)) heldHidden.add(pkg)
+            return null
+        }
+        if (AppStoreLockMath.shouldUseHideDirectly(pkg)) {
+            return hideStorePackage(dpm, admin, pkg, userHidden, heldHidden)
+        }
+        if (runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)) {
+            if (!userSuspended.contains(pkg) && !browserHeld.contains(pkg)) heldSuspended.add(pkg)
+            return null
+        }
+        return try {
+            val unsuspended = dpm.setPackagesSuspended(admin, arrayOf(pkg), true)?.toSet().orEmpty()
+            if (unsuspended.contains(pkg)) {
+                hideStorePackage(dpm, admin, pkg, userHidden, heldHidden)
+            } else {
+                if (!userSuspended.contains(pkg) && !browserHeld.contains(pkg)) heldSuspended.add(pkg)
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "enforceSingleStore: suspend threw for $pkg; trying hide fallback", e)
+            hideStorePackage(dpm, admin, pkg, userHidden, heldHidden)
+        }
+    }
+
+    private fun hideStorePackage(
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        pkg: String,
+        userHidden: Set<String>,
+        heldHidden: MutableSet<String>
+    ): String? = try {
+        val ok = dpm.setApplicationHidden(admin, pkg, true)
+        val verifiedHidden = ok || runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
+        if (verifiedHidden) {
+            if (!userHidden.contains(pkg)) heldHidden.add(pkg)
+            null
+        } else "Could not hide $pkg"
+    } catch (e: Exception) {
+        Log.w(TAG, "hideStorePackage: failed hiding $pkg", e)
+        "$pkg: ${e.localizedMessage ?: e.javaClass.simpleName}"
+    }
+
+    private fun disarmLocked(appContext: Context, dpm: DevicePolicyManager, admin: ComponentName): AppStoresMutationResult {
+        val heldSuspended = WatchdogPreferences.getAppStoresLockSuspendedPackagesDirectBoot(appContext)
+        val heldHidden = WatchdogPreferences.getAppStoresLockHiddenPackagesDirectBoot(appContext)
         val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
         val browserHeld = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
-        val toUnsuspend = AppStoreLockMath.computeSafeUnsuspendTargets(
-            appStoreHeldPackages = held,
-            userSuspendedPackages = userSuspended,
-            browserLockHeldPackages = browserHeld
-        )
+        val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
+
+        val toUnsuspend = AppStoreLockMath.computeSafeUnsuspendTargets(heldSuspended, userSuspended, browserHeld)
+        val hiddenCandidates = LinkedHashSet<String>(heldHidden)
+        if (runCatching { dpm.isApplicationHidden(admin, AppStoreLockMath.PLAY_STORE_PACKAGE) }.getOrDefault(false)) {
+            hiddenCandidates.add(AppStoreLockMath.PLAY_STORE_PACKAGE)
+        }
+        val toUnhide = AppStoreLockMath.computeSafeUnhideTargets(hiddenCandidates, userHidden)
+
         val errors = ArrayList<String>()
-        val remainingHeld = LinkedHashSet<String>()
+        val remainingSuspended = LinkedHashSet<String>()
+        val remainingHidden = LinkedHashSet<String>()
 
         for (pkg in toUnsuspend) {
-            if (!BrowserDnsPolicyManager.isPackageInstalled(appContext.packageManager, pkg)) {
-                continue
-            }
+            if (!BrowserDnsPolicyManager.isPackageInstalled(appContext.packageManager, pkg)) continue
             try {
                 val failed = dpm.setPackagesSuspended(admin, arrayOf(pkg), false)?.toSet().orEmpty()
-                if (failed.contains(pkg)) {
-                    errors.add("Could not unsuspend $pkg")
-                    remainingHeld.add(pkg)
-                }
+                if (failed.contains(pkg)) { errors.add("Could not unsuspend $pkg"); remainingSuspended.add(pkg) }
             } catch (e: Exception) {
                 Log.w(TAG, "disarmAppStoresLock: failed unsuspending $pkg", e)
-                errors.add("$pkg: ${e.localizedMessage ?: e.javaClass.simpleName}")
-                remainingHeld.add(pkg)
+                errors.add("$pkg: ${e.localizedMessage ?: e.javaClass.simpleName}"); remainingSuspended.add(pkg)
+            }
+        }
+        for (pkg in toUnhide) {
+            if (!runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)) continue
+            try {
+                val ok = dpm.setApplicationHidden(admin, pkg, false)
+                if (runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(!ok)) {
+                    errors.add("Could not unhide $pkg"); remainingHidden.add(pkg)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "disarmAppStoresLock: failed unhiding $pkg", e)
+                errors.add("$pkg: ${e.localizedMessage ?: e.javaClass.simpleName}"); remainingHidden.add(pkg)
             }
         }
 
-        WatchdogPreferences.setAppStoresLockSuspendedPackagesDirectBoot(appContext, remainingHeld)
-        WatchdogPreferences.setAppStoresLockEnabledDirectBoot(appContext, remainingHeld.isNotEmpty())
+        WatchdogPreferences.setAppStoresLockSuspendedPackagesDirectBoot(appContext, remainingSuspended)
+        WatchdogPreferences.setAppStoresLockHiddenPackagesDirectBoot(appContext, remainingHidden)
+        WatchdogPreferences.setAppStoresLockEnabledDirectBoot(appContext, remainingSuspended.isNotEmpty() || remainingHidden.isNotEmpty())
 
         val finalStatus = getStatus(appContext)
         val errorSummary = errors.takeIf { it.isNotEmpty() }?.joinToString("; ")
-        Log.i(
-            TAG,
-            "disarmAppStoresLock: unsuspended=${toUnsuspend.size - remainingHeld.size}, " +
-                "remaining=${remainingHeld.size}, error=${errorSummary ?: "none"}"
-        )
-        return AppStoresMutationResult(
-            success = !finalStatus.isArmed && errors.isEmpty(),
-            status = finalStatus,
-            errorMessage = errorSummary
-        )
+        Log.i(TAG, "disarmAppStoresLock: unsuspended=${toUnsuspend.size - remainingSuspended.size}, unhidden=${toUnhide.size - remainingHidden.size}, error=${errorSummary ?: "none"}")
+        return AppStoresMutationResult(!finalStatus.isArmed && errors.isEmpty(), finalStatus, errorSummary)
     }
 
-    private fun discoverInstalledStores(appContext: Context): AppStoreDiscoveryResult {
-        val pm = appContext.packageManager
-        val installed = getInstalledPackagesWithPermissions(pm)
-        val extraBrowsers = queryInstalledBrowserPackages(pm)
-        val candidates = installed.mapNotNull { pkgInfo ->
-            val pkg = pkgInfo.packageName ?: return@mapNotNull null
-            val appInfo = pkgInfo.applicationInfo
-            val flags = appInfo?.flags ?: 0
+    private fun discoverInstalledStores(appContext: Context, dpm: DevicePolicyManager?, admin: ComponentName?): AppStoreDiscoveryResult {
+        val installed = getInstalledPackagesIncludingHidden(appContext.packageManager)
+        val seen = HashSet<String>(installed.size)
+        val candidates = ArrayList<InstalledAppStoreCandidate>(16)
+
+        for (pkgInfo in installed) {
+            val pkg = pkgInfo.packageName ?: continue
+            if (!AppStoreLockMath.isKnownAppStore(pkg)) continue
+            seen.add(pkg)
+            val flags = pkgInfo.applicationInfo?.flags ?: 0
             val isSystem = (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
-            val requestsInstall = pkgInfo.requestedPermissions?.any {
-                it == Manifest.permission.REQUEST_INSTALL_PACKAGES
-            } == true
-            com.focuslock.app.domain.InstalledAppStoreCandidate(
-                packageName = pkg,
-                isSystemApp = isSystem,
-                requestsInstallPackages = requestsInstall,
-                isBrowser = extraBrowsers.contains(pkg),
-                isFileManager = false
-            )
+            candidates.add(InstalledAppStoreCandidate(pkg, isSystem, requestsInstallPackages = false))
         }
-        return AppStoreLockMath.classifyAppStoreTargets(
-            candidates = candidates,
-            selfPackageName = appContext.packageName,
-            extraBrowserPackages = extraBrowsers
-        )
+        if (dpm != null && admin != null) {
+            for (pkg in AppStoreLockMath.KNOWN_APP_STORE_PACKAGES) {
+                if (seen.contains(pkg)) continue
+                if (runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)) {
+                    candidates.add(InstalledAppStoreCandidate(pkg, pkg == AppStoreLockMath.PLAY_STORE_PACKAGE, requestsInstallPackages = false))
+                }
+            }
+        }
+        return AppStoreLockMath.classifyAppStoreTargets(candidates, appContext.packageName)
     }
 
-    private fun getInstalledPackagesWithPermissions(pm: PackageManager): List<PackageInfo> {
+    private fun getInstalledPackagesIncludingHidden(pm: PackageManager): List<PackageInfo> {
+        val flags = PackageManager.MATCH_UNINSTALLED_PACKAGES
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
             } else {
                 @Suppress("DEPRECATION")
-                pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
+                pm.getInstalledPackages(flags)
             }
         }.getOrDefault(emptyList())
-    }
-
-    private fun queryInstalledBrowserPackages(pm: PackageManager): Set<String> {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).apply {
-            addCategory(Intent.CATEGORY_BROWSABLE)
-        }
-        val flags = PackageManager.MATCH_ALL
-        val resolved = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(flags.toLong()))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentActivities(intent, flags)
-            }
-        }.getOrDefault(emptyList())
-        return resolved.mapNotNull { it.activityInfo?.packageName }.toSet()
     }
 }

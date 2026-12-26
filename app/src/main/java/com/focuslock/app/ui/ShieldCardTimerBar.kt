@@ -7,8 +7,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -22,9 +26,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.focuslock.app.CooldownManager
+import com.focuslock.app.CooldownPresetGrid
 import com.focuslock.app.PendingCooldown
 import com.focuslock.app.WatchdogPreferences
 import com.focuslock.app.ui.theme.TacticalTokens
@@ -49,27 +55,68 @@ private fun readShieldCardTimerSnapshot(appContext: Context, lockKey: String): S
     val pending = CooldownManager.getPendingCooldown(appContext, lockKey)
     val armedMs = if (armed || pending != null) CooldownManager.getArmedDurationMs(appContext, lockKey) else null
     val remaining = if (pending != null) CooldownManager.getRemainingMs(appContext, lockKey) else 0L
-    return ShieldCardTimerSnapshot(
-        isCardLockArmed = armed,
-        preferredMs = preferred,
-        armedMs = armedMs,
-        pendingCooldown = pending,
-        remainingMs = remaining
-    )
+    return ShieldCardTimerSnapshot(armed, preferred, armedMs, pending, remaining)
+}
+
+/** Arms the card's CooldownManager lock with the currently selected duration slot. */
+internal fun armShieldCardLockOnIo(appContext: Context, lockKey: String): Long {
+    val preferredMs = CooldownManager.getPreferredDurationMs(appContext, lockKey)
+    CooldownManager.recordArmedDuration(appContext, lockKey, preferredMs)
+    WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
+    return preferredMs
 }
 
 /**
- * Reusable per-card bounded `CooldownManager` unlock timer section for VAULT Shield cards.
- * Matches `GuardedLockCard` lock-timer UX: 3x3 preset ladder (30s–7d), upward-only ratchet (`↑`),
- * start/cancel/complete cooldown unlock, and Direct-Boot persistence.
+ * Handles flipping a shield card's main Switch OFF using the exact `LockFeatureCard` flow:
+ * starts the snapshotted unlock cooldown if locked (or completes unlock if already ready/unlocked).
+ */
+internal fun requestShieldCardUnlockOnIo(
+    appContext: Context,
+    lockKey: String,
+    isCoreTimerArmed: Boolean,
+    label: String,
+    onImmediateDisarm: () -> Pair<String, Boolean>
+): Pair<String, Boolean> {
+    if (isCoreTimerArmed) {
+        return "$label is locked by Monotonic Core Timer." to true
+    }
+    val pending = CooldownManager.getPendingCooldown(appContext, lockKey)
+    if (pending != null) {
+        if (CooldownManager.isReadyToUnlock(appContext, lockKey)) {
+            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
+            CooldownManager.clearArmedDuration(appContext, lockKey)
+            WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, false)
+            return onImmediateDisarm()
+        }
+        val rem = CooldownManager.getRemainingMs(appContext, lockKey)
+        return "$label cooldown running (${CooldownManager.formatRemainingTime(rem)})." to false
+    }
+    val cardArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, lockKey)
+    if (cardArmed) {
+        val armedMs = CooldownManager.getArmedDurationMs(appContext, lockKey)
+        CooldownManager.startSnapshottedUnlockCooldown(appContext, lockKey, armedMs)
+        return "Started ${CooldownManager.formatDurationShort(armedMs)} unlock cooldown for $label." to false
+    }
+    return onImmediateDisarm()
+}
+
+/**
+ * Unified per-card `CooldownManager` timer grid matching `LockFeatureCard` UX in `LockControlsUi.kt`:
+ * - Zero separate `ARM CARD LOCK` or `START UNLOCK COOLDOWN` buttons.
+ * - `Unlock Timer` / `Locked with X · UPWARD ONLY` 3x3 preset grid (`30s`–`7d`, green `↑` extend chips).
+ * - Inline cooldown panel (`Confirm Unlock Now` / `Cancel Unlock (Keep Locked)`) shown ONLY when
+ *   flipping the card's main Switch OFF has initiated a cooldown.
  */
 @Composable
 internal fun ShieldCardTimerBar(
     appContext: Context,
     lockKey: String,
-    accent: Color,
+    labelPrefix: String,
+    isFeatureArmed: Boolean,
     enabled: Boolean,
     refreshSignal: Int = 0,
+    onRatchetExtended: ((Long) -> Unit)? = null,
+    onConfirmUnlock: () -> Pair<String, Boolean>,
     onStateChanged: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -78,7 +125,7 @@ internal fun ShieldCardTimerBar(
     val busyState = remember { mutableStateOf(false) }
     val noteState = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
-    LaunchedEffect(appContext, lockKey, refreshSignal) {
+    LaunchedEffect(appContext, lockKey, refreshSignal, isFeatureArmed) {
         val loaded = withContext(Dispatchers.IO) { readShieldCardTimerSnapshot(appContext, lockKey) }
         snapState.value = loaded
         remainingState.longValue = loaded.remainingMs
@@ -99,9 +146,10 @@ internal fun ShieldCardTimerBar(
     }
 
     val snap = snapState.value
-    val isLocked = snap.isCardLockArmed || snap.pendingCooldown != null
+    val isTimerLocked = isFeatureArmed || snap.isCardLockArmed || snap.pendingCooldown != null
     val effectiveMs = snap.pendingCooldown?.durationMs ?: snap.armedMs ?: snap.preferredMs
     val presets = remember(lockKey) { CooldownManager.presetsForLockKey(lockKey) }
+    val hasLongerSlot = isTimerLocked && presets.any { it.durationMs > effectiveMs }
     val controlsEnabled = enabled && !busyState.value
 
     fun runTimerMutation(block: () -> Pair<String, Boolean>) {
@@ -122,140 +170,158 @@ internal fun ShieldCardTimerBar(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(TimerBarShape)
-            .background(TacticalTokens.BgElevated)
-            .border(
-                TacticalTokens.BorderWidth,
-                if (isLocked) TacticalTokens.AccentLocked.copy(alpha = 0.5f) else TacticalTokens.BorderHairline,
-                TimerBarShape
-            )
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(TimerBarShape)
+                .background(TacticalTokens.BgElevated)
+                .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, TimerBarShape)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(
-                text = when {
-                    snap.pendingCooldown != null && remainingState.longValue > 0L ->
-                        "CARD COOLDOWN · ${CooldownManager.formatRemainingTime(remainingState.longValue)}"
-                    snap.pendingCooldown != null -> "CARD COOLDOWN READY"
-                    snap.isCardLockArmed -> "CARD TIMER LOCKED · ${CooldownManager.formatDurationShort(effectiveMs)}"
-                    else -> "CARD UNLOCK TIMER · OFF"
-                },
-                color = if (isLocked) TacticalTokens.AccentLocked else TacticalTokens.TextSecondary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isTimerLocked) {
+                    Text(
+                        text = "Locked with ${CooldownManager.formatDurationShort(effectiveMs)}",
+                        color = TacticalTokens.AccentReset,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Text(
+                        text = if (snap.pendingCooldown != null) "COOLING DOWN" else "UPWARD ONLY",
+                        color = if (hasLongerSlot) TacticalTokens.AccentReady else TacticalTokens.TextMuted,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                } else {
+                    Text(
+                        text = "Unlock Timer",
+                        color = TacticalTokens.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Text(
+                        text = "Selected: ${CooldownManager.formatDurationShort(snap.preferredMs)}",
+                        color = TacticalTokens.AccentShield,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            CooldownPresetGrid(
+                presets = presets,
+                selectedDurationMs = if (isTimerLocked) effectiveMs else snap.preferredMs,
+                enabled = controlsEnabled,
+                lockedFloorDurationMs = if (isTimerLocked) effectiveMs else null,
+                onSelectDuration = { nextMs ->
+                    runTimerMutation {
+                        if (isTimerLocked) {
+                            if (!WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, lockKey)) {
+                                CooldownManager.recordArmedDuration(appContext, lockKey, effectiveMs)
+                                WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
+                            }
+                            val r = CooldownManager.ratchetArmedDurationUp(appContext, lockKey, nextMs)
+                            if (r.success) {
+                                onRatchetExtended?.invoke(r.newDurationMs)
+                                "Extended to ${CooldownManager.formatDurationShort(r.newDurationMs)} (upward only)." to false
+                            } else {
+                                (r.errorMessage ?: "Ratchet rejected.") to true
+                            }
+                        } else {
+                            CooldownManager.setPreferredDurationMs(appContext, lockKey, nextMs)
+                            "Selected ${CooldownManager.formatDurationShort(nextMs)} unlock timer." to false
+                        }
+                    }
+                }
             )
-            Text(
-                text = if (isLocked) "↑ EXTEND ONLY" else "BOUNDED ≤7D",
-                color = TacticalTokens.TextMuted,
-                fontSize = 9.sp,
-                fontFamily = FontFamily.Monospace
-            )
+
+            if (isTimerLocked && hasLongerSlot) {
+                Text(
+                    text = "Tap a longer slot to extend immediately (upward only).",
+                    color = TacticalTokens.AccentReady,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         }
 
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            presets.chunked(3).forEach { rowPresets ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    rowPresets.forEach { preset ->
-                        val isCurrent = preset.durationMs == effectiveMs
-                        val isUpwardOption = isLocked && preset.durationMs > effectiveMs
-                        val chipEnabled = controlsEnabled && (!isLocked || isUpwardOption)
-                        val label = if (isUpwardOption) "↑ ${preset.label}" else preset.label
-                        ShieldChip(
-                            label = label,
-                            selected = isCurrent,
-                            accent = if (isLocked) TacticalTokens.AccentLocked else accent,
-                            enabled = chipEnabled,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            runTimerMutation {
-                                if (isLocked) {
-                                    val r = CooldownManager.ratchetArmedDurationUp(appContext, lockKey, preset.durationMs)
-                                    if (r.success) {
-                                        "Card timer extended to ${CooldownManager.formatDurationShort(r.newDurationMs)}." to false
-                                    } else {
-                                        (r.errorMessage ?: "Ratchet rejected.") to true
-                                    }
-                                } else {
-                                    CooldownManager.setPreferredDurationMs(appContext, lockKey, preset.durationMs)
-                                    "Selected ${preset.label} unlock timer." to false
-                                }
+        if (snap.pendingCooldown != null) {
+            val isReady = remainingState.longValue <= 0L
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(TimerBarShape)
+                    .background(TacticalTokens.BgElevated)
+                    .border(
+                        TacticalTokens.BorderWidth,
+                        if (isReady) TacticalTokens.AccentReady.copy(alpha = 0.45f) else TacticalTokens.AccentLocked.copy(alpha = 0.45f),
+                        TimerBarShape
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (isReady) {
+                        "$labelPrefix UNLOCK READY (00:00)"
+                    } else {
+                        "$labelPrefix UNLOCK COOLDOWN: ${CooldownManager.formatRemainingTime(remainingState.longValue)}"
+                    },
+                    color = if (isReady) TacticalTokens.AccentReady else TacticalTokens.AccentReset,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp
+                )
+                Button(
+                    onClick = {
+                        runTimerMutation {
+                            if (!CooldownManager.isReadyToUnlock(appContext, lockKey)) {
+                                "Cooldown not yet complete." to true
+                            } else {
+                                CooldownManager.consumeAndClearCooldown(appContext, lockKey)
+                                CooldownManager.clearArmedDuration(appContext, lockKey)
+                                WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, false)
+                                onConfirmUnlock()
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        when {
-            snap.pendingCooldown != null && remainingState.longValue > 0L -> {
-                ShieldActionButton(
-                    label = "CANCEL COOLDOWN",
-                    accent = TacticalTokens.AccentLocked,
-                    enabled = controlsEnabled,
-                    modifier = Modifier.fillMaxWidth()
+                    },
+                    enabled = controlsEnabled && isReady,
+                    shape = TimerBarShape,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = TacticalTokens.MinTouchTarget),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
                 ) {
-                    runTimerMutation {
-                        CooldownManager.cancelCooldown(appContext, lockKey)
-                        "Unlock cooldown cancelled; card remains locked." to false
-                    }
+                    Text("Confirm Unlock Now")
                 }
-            }
-
-            snap.pendingCooldown != null -> {
-                ShieldActionButton(
-                    label = "COMPLETE CARD UNLOCK",
-                    accent = TacticalTokens.AccentReady,
-                    enabled = controlsEnabled,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    runTimerMutation {
-                        if (!CooldownManager.isReadyToUnlock(appContext, lockKey)) {
-                            "Cooldown not yet complete." to true
-                        } else {
-                            CooldownManager.consumeAndClearCooldown(appContext, lockKey)
-                            CooldownManager.clearArmedDuration(appContext, lockKey)
-                            WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, false)
-                            "Card unlock timer cleared." to false
+                OutlinedButton(
+                    onClick = {
+                        runTimerMutation {
+                            CooldownManager.cancelCooldown(appContext, lockKey)
+                            "Unlock cancelled; $labelPrefix remains locked." to false
                         }
-                    }
-                }
-            }
-
-            snap.isCardLockArmed -> {
-                ShieldActionButton(
-                    label = "START UNLOCK COOLDOWN (${CooldownManager.formatDurationShort(effectiveMs)})",
-                    accent = TacticalTokens.AccentLocked,
+                    },
                     enabled = controlsEnabled,
-                    modifier = Modifier.fillMaxWidth()
+                    shape = TimerBarShape,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = TacticalTokens.MinTouchTarget)
                 ) {
-                    runTimerMutation {
-                        CooldownManager.startSnapshottedUnlockCooldown(appContext, lockKey, effectiveMs)
-                        "Started ${CooldownManager.formatDurationShort(effectiveMs)} unlock cooldown." to false
-                    }
-                }
-            }
-
-            else -> {
-                ShieldActionButton(
-                    label = "ARM CARD LOCK (${CooldownManager.formatDurationShort(snap.preferredMs)})",
-                    accent = accent,
-                    enabled = controlsEnabled,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    runTimerMutation {
-                        CooldownManager.recordArmedDuration(appContext, lockKey, snap.preferredMs)
-                        WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
-                        "Card lock armed (${CooldownManager.formatDurationShort(snap.preferredMs)})." to false
-                    }
+                    Text("Cancel Unlock (Keep Locked)")
                 }
             }
         }

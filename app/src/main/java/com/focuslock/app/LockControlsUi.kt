@@ -229,26 +229,6 @@ internal fun buildLockFeatureSpecs(
             canDisarm = true
         ),
         LockFeatureSpec(
-            lockKey = CooldownManager.LOCK_KEY_APP_STORES,
-            section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
-            title = "Google Play & App Stores Lock",
-            shortLabel = "APP STORES LOCK",
-            description = "Suspends Google Play, Galaxy Store, known 3rd-party stores, and non-system REQUEST_INSTALL_PACKAGES stores (never touches WebView restrictions on Play Store).",
-            statusSummary = buildString {
-                val appStores = policyStatus.appStoresLock
-                append("Status: ${if (appStores.isArmed) "LOCKED" else "OPEN"}")
-                append(" · Known: ${appStores.detectedKnownStores.size}")
-                append(" · 3rd-Party: ${appStores.detectedDynamicStores.size}")
-                if (appStores.suspendedPackages.isNotEmpty()) {
-                    append(" · Suspended: ${appStores.suspendedPackages.size}")
-                }
-            },
-            isArmed = policyStatus.isAppStoresLockArmed,
-            isOptIn = true,
-            canArm = isDeviceOwner,
-            canDisarm = isDeviceOwner
-        ),
-        LockFeatureSpec(
             lockKey = CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
             section = LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER,
             title = "Block APK Sideloading",

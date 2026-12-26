@@ -34,7 +34,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.focuslock.app.BrowserDnsMutationResult
 import com.focuslock.app.BrowserDnsPolicyManager
 import com.focuslock.app.CooldownManager
 import com.focuslock.app.CustomUrlBlocklistState
@@ -53,9 +52,9 @@ import kotlinx.coroutines.withContext
 private val UrlRowShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Per-card CooldownManager + Core Timer OR-gated Custom URL Blocklist card:
- * - Turning OFF preset or removing entries is blocked while EITHER card timer OR Core Timer is armed.
- * - Adding new rules or turning ON preset is always allowed (upward-only tighten).
+ * Custom URL Blocklist card matching `LockFeatureCard` UX:
+ * turning Adult-Game Hubs ON (or adding a rule) arms the selected timer immediately;
+ * flipping Switch OFF while locked triggers the inline unlock cooldown flow.
  */
 @Composable
 internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean) {
@@ -74,17 +73,18 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
         }
     }
 
-    fun runPolicyWrite(fallbackErr: String, clearInputOnSuccess: Boolean = false, action: () -> BrowserDnsMutationResult) {
+    fun runAction(fallbackErr: String, clearInputOnSuccess: Boolean = false, block: () -> Pair<String, Boolean>) {
         busyState.value = true
         feedbackState.value = null
         scope.launch(Dispatchers.IO) {
-            val outcome = runCatching { action() to BrowserDnsPolicyManager.getCustomUrlBlocklistState(appContext) }
+            val outcome = runCatching { block() to BrowserDnsPolicyManager.getCustomUrlBlocklistState(appContext) }
             withContext(Dispatchers.Main) {
                 busyState.value = false
-                outcome.onSuccess { (res, refreshed) ->
+                refreshTick.value += 1
+                outcome.onSuccess { (msgPair, refreshed) ->
                     state.value = refreshed
-                    if (clearInputOnSuccess && res.success) inputState.value = ""
-                    feedbackState.value = (res.errorMessage ?: res.noticeMessage ?: "Updated.") to !res.success
+                    if (clearInputOnSuccess && !msgPair.second) inputState.value = ""
+                    feedbackState.value = msgPair
                 }.onFailure { err ->
                     feedbackState.value = (err.localizedMessage ?: fallbackErr) to true
                 }
@@ -145,24 +145,14 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
         contentPadding = PaddingValues(TacticalTokens.CardPadding)
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap)) {
-            ShieldCardHeader(
-                title = "CHROME URL BLOCKLIST",
-                badge = badge,
-                accent = accent,
-                lockedIcon = anyLocked,
-                badgeColor = if (anyLocked) TacticalTokens.AccentLocked else accent
-            )
+            ShieldCardHeader("CHROME URL BLOCKLIST", badge, accent, lockedIcon = anyLocked, badgeColor = if (anyLocked) TacticalTokens.AccentLocked else accent)
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(UrlRowShape)
                     .background(TacticalTokens.BgElevated)
-                    .border(
-                        TacticalTokens.BorderWidth,
-                        if (isPresetLockedOn) TacticalTokens.AccentLocked.copy(alpha = 0.55f) else TacticalTokens.BorderHairline,
-                        UrlRowShape
-                    )
+                    .border(TacticalTokens.BorderWidth, if (isPresetLockedOn) TacticalTokens.AccentLocked.copy(alpha = 0.55f) else TacticalTokens.BorderHairline, UrlRowShape)
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -170,7 +160,7 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                 Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "ADULT-GAME HUBS PRESET",
+                            "ADULT-GAME HUBS PRESET",
                             color = if (isPresetLockedOn) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -182,11 +172,8 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                         if (isPresetLockedOn) UrlLockTag("LOCKED ON")
                     }
                     Text(
-                        text = if (isPresetLockedOn) {
-                            "LOCKED ON (${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} domains) · $lockReason."
-                        } else {
-                            "Blocks ${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} hubs (itch.io, f95zone, nutaku, vndb, etc.)."
-                        },
+                        if (isPresetLockedOn) "Toggle OFF to start unlock cooldown ($lockReason)."
+                        else "Blocks ${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} hubs (itch.io, f95zone, nutaku, vndb, etc.).",
                         color = TacticalTokens.TextSecondary,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
@@ -196,10 +183,24 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                 }
                 Switch(
                     checked = current.adultGameHubsEnabled,
-                    enabled = isDeviceOwner && !busyState.value && !isPresetLockedOn,
+                    enabled = isDeviceOwner && !busyState.value,
                     onCheckedChange = { nextEnabled ->
-                        runPolicyWrite("Preset update failed.") {
-                            BrowserDnsPolicyManager.setAdultGameHubsPreset(appContext, nextEnabled)
+                        runAction("Preset update failed.") {
+                            if (nextEnabled) {
+                                val res = BrowserDnsPolicyManager.setAdultGameHubsPreset(appContext, true)
+                                if (res.success) {
+                                    val dur = armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_URL_BLOCKLIST)
+                                    "Adult-Game Hubs locked (${CooldownManager.formatDurationShort(dur)})." to false
+                                } else (res.errorMessage ?: "Preset update failed.") to true
+                            } else {
+                                requestShieldCardUnlockOnIo(
+                                    appContext, CooldownManager.LOCK_KEY_URL_BLOCKLIST,
+                                    WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext), "URL Blocklist"
+                                ) {
+                                    val res = BrowserDnsPolicyManager.setAdultGameHubsPreset(appContext, false)
+                                    (res.errorMessage ?: res.noticeMessage ?: "Adult-Game Hubs disabled.") to !res.success
+                                }
+                            }
                         }
                     }
                 )
@@ -215,31 +216,24 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
                     textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = TacticalTokens.TextPrimary),
                     placeholder = { Text("domain.com or google.com/search*term*", fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 )
-                ShieldActionButton(
-                    label = if (busyState.value) "..." else "ADD",
-                    accent = accent,
-                    enabled = isDeviceOwner && !busyState.value && inputState.value.isNotBlank(),
-                    modifier = Modifier
-                ) {
+                ShieldActionButton(if (busyState.value) "..." else "ADD", accent, isDeviceOwner && !busyState.value && inputState.value.isNotBlank(), Modifier) {
                     val raw = inputState.value
                     val check = UrlBlocklistMath.normalizeAndValidateEntry(raw)
-                    if (!check.valid) {
-                        feedbackState.value = (check.errorMessage ?: "Invalid URL pattern.") to true
-                        return@ShieldActionButton
-                    }
-                    runPolicyWrite("Failed to add URL rule.", clearInputOnSuccess = true) {
-                        BrowserDnsPolicyManager.addCustomUrlBlocklistEntry(appContext, raw)
+                    if (!check.valid) { feedbackState.value = (check.errorMessage ?: "Invalid URL pattern.") to true; return@ShieldActionButton }
+                    runAction("Failed to add URL rule.", clearInputOnSuccess = true) {
+                        val res = BrowserDnsPolicyManager.addCustomUrlBlocklistEntry(appContext, raw)
+                        if (res.success && !WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, CooldownManager.LOCK_KEY_URL_BLOCKLIST)) {
+                            armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_URL_BLOCKLIST)
+                        }
+                        (res.errorMessage ?: res.noticeMessage ?: "URL rule added.") to !res.success
                     }
                 }
             }
 
             if (current.customEntries.isEmpty()) {
                 Text(
-                    text = if (isLocked) {
-                        "No custom rules yet. Adding rules is always allowed; removals lock ($lockReason)."
-                    } else {
-                        "No custom rules yet. Merges safely with History Accountability URL rules."
-                    },
+                    if (isLocked) "No custom rules yet. Adding rules is always allowed; removals lock ($lockReason)."
+                    else "No custom rules yet. Merges safely with History Accountability URL rules.",
                     color = TacticalTokens.TextMuted,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
@@ -248,20 +242,24 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
             } else {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     current.customEntries.forEach { entry ->
-                        CustomUrlEntryRow(
-                            entry = entry,
-                            locked = isLocked,
-                            enabled = isDeviceOwner && !busyState.value && !isLocked,
-                            onRemove = {
-                                if (!ShieldCardLockMath.canRemoveUrlRule(current.isCardLockArmed, current.isCoreTimerArmed)) {
-                                    feedbackState.value = "Removals are LOCKED ($lockReason)." to true
-                                    return@CustomUrlEntryRow
+                        CustomUrlEntryRow(entry, isLocked, isDeviceOwner && !busyState.value) {
+                            if (!ShieldCardLockMath.canRemoveUrlRule(current.isCardLockArmed, current.isCoreTimerArmed)) {
+                                runAction("Failed to start unlock cooldown.") {
+                                    requestShieldCardUnlockOnIo(
+                                        appContext, CooldownManager.LOCK_KEY_URL_BLOCKLIST,
+                                        WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext), "URL Blocklist"
+                                    ) {
+                                        val res = BrowserDnsPolicyManager.removeCustomUrlBlocklistEntry(appContext, entry)
+                                        (res.errorMessage ?: res.noticeMessage ?: "Rule removed.") to !res.success
+                                    }
                                 }
-                                runPolicyWrite("Failed to remove URL rule.") {
-                                    BrowserDnsPolicyManager.removeCustomUrlBlocklistEntry(appContext, entry)
+                            } else {
+                                runAction("Failed to remove URL rule.") {
+                                    val res = BrowserDnsPolicyManager.removeCustomUrlBlocklistEntry(appContext, entry)
+                                    (res.errorMessage ?: res.noticeMessage ?: "Rule removed.") to !res.success
                                 }
                             }
-                        )
+                        }
                     }
                 }
             }
@@ -269,12 +267,16 @@ internal fun CustomUrlBlocklistCard(appContext: Context, isDeviceOwner: Boolean)
             ShieldCardTimerBar(
                 appContext = appContext,
                 lockKey = CooldownManager.LOCK_KEY_URL_BLOCKLIST,
-                accent = accent,
+                labelPrefix = "URL BLOCKLIST",
+                isFeatureArmed = anyActive,
                 enabled = isDeviceOwner && !busyState.value,
                 refreshSignal = refreshTick.value,
+                onConfirmUnlock = {
+                    val res = if (current.adultGameHubsEnabled) BrowserDnsPolicyManager.setAdultGameHubsPreset(appContext, false) else null
+                    (res?.let { it.errorMessage ?: it.noticeMessage } ?: "URL Blocklist timer unlocked.") to (res != null && !res.success)
+                },
                 onStateChanged = { refreshState() }
             )
-
             ShieldFeedbackLine(feedbackState.value)
         }
     }
@@ -292,43 +294,25 @@ private fun CustomUrlEntryRow(entry: String, locked: Boolean, enabled: Boolean, 
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = entry,
-            color = TacticalTokens.TextPrimary,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(end = 8.dp)
-        )
-        if (locked) {
-            UrlLockTag("LOCKED")
-        } else {
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 28.dp)
-                    .clip(UrlRowShape)
-                    .background(TacticalTokens.AccentLocked.copy(alpha = 0.14f))
-                    .border(TacticalTokens.BorderWidth, TacticalTokens.AccentLocked.copy(alpha = 0.6f), UrlRowShape)
-                    .clickable(enabled = enabled, onClick = onRemove)
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("×", color = if (enabled) TacticalTokens.AccentLocked else TacticalTokens.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-            }
+        Text(entry, color = TacticalTokens.TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 8.dp))
+        Box(
+            modifier = Modifier
+                .heightIn(min = 28.dp)
+                .clip(UrlRowShape)
+                .background(TacticalTokens.AccentLocked.copy(alpha = 0.14f))
+                .border(TacticalTokens.BorderWidth, TacticalTokens.AccentLocked.copy(alpha = 0.6f), UrlRowShape)
+                .clickable(enabled = enabled, onClick = onRemove)
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(if (locked) "LOCKED" else "×", color = if (enabled) TacticalTokens.AccentLocked else TacticalTokens.TextMuted, fontSize = if (locked) 8.sp else 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
         }
     }
 }
 
 @Composable
 private fun UrlLockTag(label: String) {
-    Box(
-        modifier = Modifier
-            .clip(UrlRowShape)
-            .background(TacticalTokens.AccentLocked.copy(alpha = 0.16f))
-            .border(TacticalTokens.BorderWidth, TacticalTokens.AccentLocked.copy(alpha = 0.6f), UrlRowShape)
-            .padding(horizontal = 5.dp, vertical = 2.dp)
-    ) {
+    Box(Modifier.clip(UrlRowShape).background(TacticalTokens.AccentLocked.copy(alpha = 0.16f)).border(TacticalTokens.BorderWidth, TacticalTokens.AccentLocked.copy(alpha = 0.6f), UrlRowShape).padding(horizontal = 5.dp, vertical = 2.dp)) {
         Text(label, color = TacticalTokens.AccentLocked, fontSize = 8.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
     }
 }

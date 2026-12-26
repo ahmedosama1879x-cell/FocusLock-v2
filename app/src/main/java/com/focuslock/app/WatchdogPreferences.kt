@@ -103,10 +103,16 @@ object WatchdogPreferences {
     internal const val DE_KEY_SELF_UPDATE_LOCK_ENABLED = "self_update_lock_enabled"
     internal const val DE_KEY_APP_STORES_LOCK_ENABLED = "app_stores_lock_enabled"
     internal const val DE_KEY_APP_STORES_LOCK_SUSPENDED_PACKAGES = "app_stores_lock_suspended_packages"
+    internal const val DE_KEY_APP_STORES_LOCK_HIDDEN_PACKAGES = "app_stores_lock_hidden_packages"
     internal const val DE_KEY_HISTORY_CARD_LOCK_ARMED = "history_card_lock_armed"
     internal const val DE_KEY_URL_BLOCKLIST_CARD_LOCK_ARMED = "url_blocklist_card_lock_armed"
     internal const val DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED = "zen_grayscale_card_lock_armed"
-    internal const val DE_KEY_DND_ACCESS_EXEMPT_UNTIL_ELAPSED_MS = "dnd_access_exempt_until_elapsed_ms"
+    internal const val DE_KEY_PRIVATE_DNS_CARD_LOCK_ARMED = "private_dns_card_lock_armed"
+    internal const val DE_KEY_DARK_ROOM_GUARD_ENABLED = "dark_room_guard_enabled"
+    internal const val DE_KEY_DARK_ROOM_CARD_LOCK_ARMED = "dark_room_card_lock_armed"
+    internal const val DE_KEY_BINGE_VELOCITY_ENABLED = "binge_velocity_enabled"
+    internal const val DE_KEY_BINGE_VELOCITY_CARD_LOCK_ARMED = "binge_velocity_card_lock_armed"
+    internal const val DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS = "usage_access_exempt_until_elapsed_ms"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -1783,6 +1789,47 @@ object WatchdogPreferences {
         }
     }
 
+    fun getAppStoresLockHiddenPackagesDirectBoot(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getStringSet(DE_KEY_APP_STORES_LOCK_HIDDEN_PACKAGES, null)
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+                .orEmpty()
+        }
+    }
+
+    fun setAppStoresLockHiddenPackagesDirectBoot(context: Context, packages: Set<String>): Boolean {
+        val appContext = context.applicationContext
+        val sanitized = packages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putStringSet(DE_KEY_APP_STORES_LOCK_HIDDEN_PACKAGES, HashSet(sanitized))
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist appStoresLockHiddenPackages to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isDarkRoomGuardEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_DARK_ROOM_GUARD_ENABLED, defaultValue = false)
+
+    fun setDarkRoomGuardEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_DARK_ROOM_GUARD_ENABLED, enabled, "darkRoomGuardEnabled")
+
+    fun isBingeVelocityEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_BINGE_VELOCITY_ENABLED, defaultValue = false)
+
+    fun setBingeVelocityEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_BINGE_VELOCITY_ENABLED, enabled, "bingeVelocityEnabled")
+
     fun isShieldCardLockArmedDirectBoot(context: Context, lockKey: String): Boolean {
         val prefKey = shieldCardLockPrefKey(lockKey) ?: return false
         return readBooleanDirectBoot(context, prefKey, defaultValue = false)
@@ -1797,26 +1844,29 @@ object WatchdogPreferences {
         CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY -> DE_KEY_HISTORY_CARD_LOCK_ARMED
         CooldownManager.LOCK_KEY_URL_BLOCKLIST -> DE_KEY_URL_BLOCKLIST_CARD_LOCK_ARMED
         CooldownManager.LOCK_KEY_ZEN_GRAYSCALE -> DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_PRIVATE_DNS_CARD -> DE_KEY_PRIVATE_DNS_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_DARK_ROOM_GUARD -> DE_KEY_DARK_ROOM_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_BINGE_VELOCITY -> DE_KEY_BINGE_VELOCITY_CARD_LOCK_ARMED
         else -> null
     }
 
-    fun setDndAccessExemptUntilElapsedMsDirectBoot(context: Context, untilElapsedMs: Long): Boolean {
+    fun setUsageAccessExemptUntilElapsedMsDirectBoot(context: Context, untilElapsedMs: Long): Boolean {
         val appContext = context.applicationContext
         synchronized(prefsLock) {
             val dePrefs = getDeviceProtectedContext(appContext)
                 .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
             return dePrefs.edit()
-                .putLong(DE_KEY_DND_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, untilElapsedMs.coerceAtLeast(0L))
+                .putLong(DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, untilElapsedMs.coerceAtLeast(0L))
                 .commit()
         }
     }
 
-    fun getDndAccessExemptUntilElapsedMsDirectBoot(context: Context): Long {
+    fun getUsageAccessExemptUntilElapsedMsDirectBoot(context: Context): Long {
         val appContext = context.applicationContext
         synchronized(prefsLock) {
             val dePrefs = getDeviceProtectedContext(appContext)
                 .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
-            return dePrefs.getLong(DE_KEY_DND_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, 0L)
+            return dePrefs.getLong(DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, 0L)
         }
     }
 }

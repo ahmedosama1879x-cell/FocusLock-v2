@@ -448,4 +448,157 @@ class DarkRoomGuardMathTest {
         )
         assertEquals(DarkRoomState.ARMED_COUNTDOWN, atExactTilt.state)
     }
+
+    @Test
+    fun calibratedGalaxyA14DefaultsAre2LuxEnterAnd6LuxExit() {
+        assertEquals(2.0f, DarkRoomGuardMath.DEFAULT_ENTER_LUX, 0.001f)
+        assertEquals(6.0f, DarkRoomGuardMath.DEFAULT_EXIT_LUX, 0.001f)
+        val cfg = DarkRoomLuxConfig()
+        assertEquals(2.0f, cfg.enterLux, 0.001f)
+        assertEquals(6.0f, cfg.exitLux, 0.001f)
+    }
+
+    @Test
+    fun flatBlanketZeroLuxWithZeroNewCallbacksTriggersAfterDwell() {
+        var state = DarkRoomLuxState()
+        val cfg = DarkRoomLuxConfig() // enter=2.0f, exit=6.0f, dwell=8_000L
+
+        val d0 = DarkRoomGuardMath.evaluateTick(
+            prev = state,
+            nowElapsedMs = 1_000L,
+            freshLux = 0.0f,
+            screenOn = true,
+            isArmed = true,
+            config = cfg
+        )
+        assertEquals(DarkRoomLuxPhase.DWELLING, d0.phase)
+        assertEquals(0.0f, d0.effectiveLux!!, 0.001f)
+        assertEquals(8_000L, d0.dwellRemainingMs)
+        assertFalse(d0.shouldEnforceGuard)
+        assertFalse(d0.enteredGuardNow)
+
+        // STK33512 emits zero callbacks while flat at 0.0 lx -> freshLux = null retains last-seen 0.0f
+        state = d0.nextState
+        val dMid = DarkRoomGuardMath.evaluateTick(
+            prev = state,
+            nowElapsedMs = 5_000L,
+            freshLux = null,
+            screenOn = true,
+            isArmed = true,
+            config = cfg
+        )
+        assertEquals(DarkRoomLuxPhase.DWELLING, dMid.phase)
+        assertEquals(0.0f, dMid.effectiveLux!!, 0.001f)
+        assertEquals(4_000L, dMid.dwellRemainingMs)
+        assertFalse(dMid.shouldEnforceGuard)
+
+        state = dMid.nextState
+        val dTrigger = DarkRoomGuardMath.evaluateTick(
+            prev = state,
+            nowElapsedMs = 9_000L,
+            freshLux = null,
+            screenOn = true,
+            isArmed = true,
+            config = cfg
+        )
+        assertEquals(DarkRoomLuxPhase.DARK_TRIGGERED, dTrigger.phase)
+        assertEquals(0.0f, dTrigger.effectiveLux!!, 0.001f)
+        assertEquals(0L, dTrigger.dwellRemainingMs)
+        assertTrue(dTrigger.shouldEnforceGuard)
+        assertTrue(dTrigger.enteredGuardNow)
+    }
+
+    @Test
+    fun darkRoomOneLuxEntersFiveLuxStaysLatchedAndSevenLuxExitsCleanly() {
+        var state = DarkRoomLuxState()
+        val cfg = DarkRoomLuxConfig()
+
+        // 1.0 lx dark room -> starts dwell and triggers at 8s
+        val d0 = DarkRoomGuardMath.evaluateTick(state, 10_000L, freshLux = 1.0f, screenOn = true, isArmed = true, config = cfg)
+        assertEquals(DarkRoomLuxPhase.DWELLING, d0.phase)
+        assertTrue(d0.nextState.isDarkLatched)
+
+        state = d0.nextState
+        val dTriggered = DarkRoomGuardMath.evaluateTick(state, 18_000L, freshLux = 1.0f, screenOn = true, isArmed = true, config = cfg)
+        assertEquals(DarkRoomLuxPhase.DARK_TRIGGERED, dTriggered.phase)
+        assertTrue(dTriggered.shouldEnforceGuard)
+        assertTrue(dTriggered.enteredGuardNow)
+
+        // 5.0 lx stays latched (hysteresis below exitLux 6.0 lx)
+        state = dTriggered.nextState
+        val dHysteresis = DarkRoomGuardMath.evaluateTick(state, 20_000L, freshLux = 5.0f, screenOn = true, isArmed = true, config = cfg)
+        assertEquals(DarkRoomLuxPhase.DARK_TRIGGERED, dHysteresis.phase)
+        assertTrue(dHysteresis.shouldEnforceGuard)
+        assertFalse(dHysteresis.enteredGuardNow)
+        assertTrue(dHysteresis.nextState.isDarkLatched)
+
+        // 7.0 lx desk floor >= 6.0 lx -> exits cleanly
+        state = dHysteresis.nextState
+        val dExit = DarkRoomGuardMath.evaluateTick(state, 22_000L, freshLux = 7.0f, screenOn = true, isArmed = true, config = cfg)
+        assertEquals(DarkRoomLuxPhase.BRIGHT, dExit.phase)
+        assertFalse(dExit.shouldEnforceGuard)
+        assertFalse(dExit.nextState.isDarkLatched)
+
+        // Once bright, 5.0 lx (> 2.0 lx) must NOT re-enter dark room
+        state = dExit.nextState
+        val dStillBright = DarkRoomGuardMath.evaluateTick(state, 24_000L, freshLux = 5.0f, screenOn = true, isArmed = true, config = cfg)
+        assertEquals(DarkRoomLuxPhase.BRIGHT, dStillBright.phase)
+        assertFalse(dStillBright.shouldEnforceGuard)
+        assertFalse(dStillBright.nextState.isDarkLatched)
+    }
+
+    @Test
+    fun darkRoomToggleRespectsCardCooldownCoreTimerOrGatingAndEmergencyClear() {
+        // Unlocked: can freely disable
+        assertEquals(
+            ShieldMutationDecision.ALLOW,
+            DarkRoomGuardMath.evaluateArmedToggle(
+                currentlyArmed = true,
+                requestedArmed = false,
+                cardCooldownLockArmed = false,
+                coreTimerArmed = false
+            )
+        )
+        // Per-card CooldownManager timer locked: blocks disarm
+        assertEquals(
+            ShieldMutationDecision.REJECT_LOCKED,
+            DarkRoomGuardMath.evaluateArmedToggle(
+                currentlyArmed = true,
+                requestedArmed = false,
+                cardCooldownLockArmed = true,
+                coreTimerArmed = false
+            )
+        )
+        // COCKPIT Core Timer locked: blocks disarm
+        assertEquals(
+            ShieldMutationDecision.REJECT_LOCKED,
+            DarkRoomGuardMath.evaluateArmedToggle(
+                currentlyArmed = true,
+                requestedArmed = false,
+                cardCooldownLockArmed = false,
+                coreTimerArmed = true
+            )
+        )
+        // Upward-only tighten (enabling while locked) is allowed
+        assertEquals(
+            ShieldMutationDecision.ALLOW,
+            DarkRoomGuardMath.evaluateArmedToggle(
+                currentlyArmed = false,
+                requestedArmed = true,
+                cardCooldownLockArmed = true,
+                coreTimerArmed = true
+            )
+        )
+        // Emergency Recovery teardown always allows disarm
+        assertEquals(
+            ShieldMutationDecision.ALLOW,
+            DarkRoomGuardMath.evaluateArmedToggle(
+                currentlyArmed = true,
+                requestedArmed = false,
+                cardCooldownLockArmed = true,
+                coreTimerArmed = true,
+                forceEmergencyClear = true
+            )
+        )
+    }
 }

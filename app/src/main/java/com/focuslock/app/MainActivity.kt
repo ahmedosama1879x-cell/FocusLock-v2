@@ -257,6 +257,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         reconcileActiveLockTaskSession(source = "onResume")
         consumePendingBootShieldTrigger()
+        runCatching { DarkRoomGuardManager.syncLifecycle(applicationContext) }
     }
 
     override fun onPause() {
@@ -821,7 +822,7 @@ private fun batchExecutionOrder(lockKey: String): Int {
 
 private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
     runCatching { SystemPolicyManager.reconcileInstallLockRestriction(appContext) }
-    runCatching { AppStoreLockManager.sweepAndEnforceIfArmed(appContext) }
+    runCatching { AppStoreLockManager.restoreLegacyHeldPackagesIfAny(appContext) }
     runCatching { BrowserDnsPolicyManager.reconcileChromeDownloadRestrictionsIfActive(appContext) }
     val autoSuspendedBrowsers = BrowserDnsPolicyManager.sweepAndEnforceSecondaryBrowsersIfArmed(appContext)
     val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
@@ -4442,7 +4443,6 @@ private fun LocksTab(
         setOf(
             CooldownManager.LOCK_KEY_INSTALL,
             CooldownManager.LOCK_KEY_SELF_UPDATE,
-            CooldownManager.LOCK_KEY_APP_STORES,
             CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
             CooldownManager.LOCK_KEY_SELF_UNINSTALL,
             CooldownManager.LOCK_KEY_UNINSTALL

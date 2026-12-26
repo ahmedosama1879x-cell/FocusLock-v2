@@ -46,9 +46,9 @@ import kotlinx.coroutines.withContext
 private val HistoryCardShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Per-card CooldownManager + Core Timer OR-gated History Accountability card:
- * - Free to toggle ON or OFF when both card lock timer and Core Timer are disarmed.
- * - Upward-only tighten while EITHER card CooldownManager timer OR Core Timer is armed.
+ * History Accountability card matching `LockFeatureCard` UX:
+ * flipping Switch ON arms immediately with the selected duration; flipping Switch OFF while locked
+ * starts the snapshotted unlock cooldown (no dead switch, no extra arm/cooldown buttons).
  */
 @Composable
 internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boolean) {
@@ -101,10 +101,9 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
 
     val current = lockState.value
     val isPolicyArmed = isDeviceOwner && current.isPolicyArmed
-    val isEffectivelyLocked = current.isEffectivelyLocked
-    val isLockedOn = isPolicyArmed && isEffectivelyLocked
+    val isLockedOn = isPolicyArmed && current.isEffectivelyLocked
     val lockReason = ShieldCardLockMath.lockReasonLabel(current.isCardLockArmed, current.isCoreTimerArmed)
-    val switchEnabled = isDeviceOwner && !busyState.value && !isLockedOn
+    val switchEnabled = isDeviceOwner && !busyState.value
 
     val mood = when {
         !isDeviceOwner -> HudMood.RESET
@@ -117,7 +116,6 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
         !isDeviceOwner -> "NOT DEVICE OWNER"
         isLockedOn -> "LOCKED ON"
         isPolicyArmed -> "ARMED"
-        current.isCardLockArmed -> "CARD LOCKED"
         else -> "OFF"
     }
     val badgeColor = if (isLockedOn || current.isCardLockArmed) TacticalTokens.AccentLocked else accent
@@ -155,7 +153,6 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
                             !isDeviceOwner -> "Device Owner inactive"
                             isLockedOn -> "LOCKED ON · $lockReason"
                             isPolicyArmed -> "Chrome, Google App & GMS guarded"
-                            isEffectivelyLocked -> "$lockReason active · toggle ON to lock"
                             else -> "History + Gemini-safe guard"
                         },
                         color = if (isLockedOn) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
@@ -167,7 +164,7 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
                     )
                     Text(
                         text = if (isLockedOn) {
-                            "Cannot disable while $lockReason is armed."
+                            "Toggle OFF to start unlock cooldown ($lockReason)."
                         } else {
                             "Chrome Incognito/Guest/Delete OFF · Blocks myactivity, Chrome History & Google App (Gemini safe)."
                         },
@@ -185,17 +182,33 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
                         feedbackState.value = null
                         scope.launch(Dispatchers.IO) {
                             val outcome = runCatching {
-                                val res = BrowserDnsPolicyManager.setHistoryAccountabilityLock(
-                                    context = appContext,
-                                    enabled = nextEnabled
-                                )
-                                res to BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
+                                val msgPair = if (nextEnabled) {
+                                    val res = BrowserDnsPolicyManager.setHistoryAccountabilityLock(appContext, enabled = true)
+                                    if (res.success) {
+                                        val dur = armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY)
+                                        "History Accountability locked (${CooldownManager.formatDurationShort(dur)})." to false
+                                    } else {
+                                        (res.errorMessage ?: "History lock update failed.") to true
+                                    }
+                                } else {
+                                    requestShieldCardUnlockOnIo(
+                                        appContext = appContext,
+                                        lockKey = CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY,
+                                        isCoreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext),
+                                        label = "History Accountability"
+                                    ) {
+                                        val res = BrowserDnsPolicyManager.setHistoryAccountabilityLock(appContext, enabled = false)
+                                        (res.errorMessage ?: res.noticeMessage ?: "History Accountability unlocked.") to !res.success
+                                    }
+                                }
+                                msgPair to BrowserDnsPolicyManager.getHistoryAccountabilityLockState(appContext)
                             }
                             withContext(Dispatchers.Main) {
                                 busyState.value = false
-                                outcome.onSuccess { (res, refreshed) ->
+                                refreshTick.value += 1
+                                outcome.onSuccess { (msgPair, refreshed) ->
                                     lockState.value = refreshed
-                                    feedbackState.value = (res.errorMessage ?: res.noticeMessage ?: "Updated.") to !res.success
+                                    feedbackState.value = msgPair
                                 }.onFailure { err ->
                                     feedbackState.value = (err.localizedMessage ?: "History lock update failed.") to true
                                 }
@@ -207,9 +220,14 @@ internal fun HistoryAccountabilityCard(appContext: Context, isDeviceOwner: Boole
             ShieldCardTimerBar(
                 appContext = appContext,
                 lockKey = CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY,
-                accent = accent,
+                labelPrefix = "HISTORY LOCK",
+                isFeatureArmed = isPolicyArmed,
                 enabled = isDeviceOwner && !busyState.value,
                 refreshSignal = refreshTick.value,
+                onConfirmUnlock = {
+                    val res = BrowserDnsPolicyManager.setHistoryAccountabilityLock(appContext, enabled = false)
+                    (res.errorMessage ?: res.noticeMessage ?: "History Accountability unlocked.") to !res.success
+                },
                 onStateChanged = { refreshState() }
             )
             ShieldFeedbackLine(feedbackState.value)

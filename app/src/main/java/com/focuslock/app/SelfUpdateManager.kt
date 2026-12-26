@@ -11,6 +11,8 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.UserManager
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -23,24 +25,18 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-data class SelfUpdateInstallResult(
-    val success: Boolean,
-    val message: String
-)
+data class SelfUpdateInstallResult(val success: Boolean, val message: String)
 
 /**
  * Verified anti-downgrade in-app FocusLock APK updater + Self-Update Lock manager.
- *
- * Security invariants:
- * - Strictly rejects self-updates when FocusLock Self-Update Lock is armed.
- * - Requires packageName == com.focuslock.app, exact signing certificate SHA-256 match,
- *   and non-downgrade versionCode + semantic versionName via [SelfUpdateVerifyMath].
- * - Temporarily clears DISALLOW_INSTALL_APPS immediately before PackageInstaller.Session.commit()
- *   if Global Install Lock is armed, re-applies in `finally`, and relies on MY_PACKAGE_REPLACED
- *   reconcile via ScheduleManager/BootReceiver after process replacement.
+ * Clears DISALLOW_INSTALL_APPS, DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY, and
+ * DISALLOW_INSTALL_UNKNOWN_SOURCES right before `PackageInstaller.createSession` / `session.commit`,
+ * and re-applies only on synchronous `catch`, inside the PackageInstaller callback receiver, on a
+ * 15s fallback timer, and on `MY_PACKAGE_REPLACED` / app launch via `reconcileInstallLockRestriction`.
  */
 object SelfUpdateManager {
 
@@ -48,10 +44,12 @@ object SelfUpdateManager {
     private const val ACTION_SELF_UPDATE_STATUS = "com.focuslock.app.action.SELF_UPDATE_STATUS"
     private const val STAGING_APK_NAME = "focuslock_self_update_staging.apk"
     private const val MAX_APK_BYTES = 256L * 1024L * 1024L
-    private const val COMMIT_WAIT_TIMEOUT_SECONDS = 20L
+    private const val FALLBACK_REAPPLY_DELAY_MS = 15_000L
+    private const val COMMIT_WAIT_TIMEOUT_SECONDS = 14L
     private const val REQUEST_CODE_STATUS = 18_001
 
     private val updateLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     fun isSelfUpdateLockArmed(context: Context): Boolean =
         WatchdogPreferences.isSelfUpdateLockEnabledDirectBoot(context.applicationContext)
@@ -67,16 +65,10 @@ object SelfUpdateManager {
         val appContext = context.applicationContext
         synchronized(updateLock) {
             if (isSelfUpdateLockArmed(appContext)) {
-                return SelfUpdateInstallResult(
-                    success = false,
-                    message = "FocusLock Self-Update Lock is armed. Wait for its cooldown to expire."
-                )
+                return SelfUpdateInstallResult(false, "FocusLock Self-Update Lock is armed. Wait for its cooldown to expire.")
             }
             if (!AppSuspensionManager.isDeviceOwner(appContext)) {
-                return SelfUpdateInstallResult(
-                    success = false,
-                    message = "Device Owner mode is required for silent verified self-update."
-                )
+                return SelfUpdateInstallResult(false, "Device Owner mode is required for silent verified self-update.")
             }
             val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
                 ?: return SelfUpdateInstallResult(false, "DevicePolicyManager unavailable.")
@@ -84,37 +76,22 @@ object SelfUpdateManager {
             val stagingFile = File(appContext.cacheDir, STAGING_APK_NAME)
             try {
                 copyUriToStagingFile(appContext, apkUri, stagingFile).onFailure { err ->
-                    return SelfUpdateInstallResult(
-                        success = false,
-                        message = err.localizedMessage ?: "Failed to read selected APK file."
-                    )
+                    return SelfUpdateInstallResult(false, err.localizedMessage ?: "Failed to read selected APK file.")
                 }
-
                 val installedInfo = readInstalledSelfInfo(appContext)
                     ?: return SelfUpdateInstallResult(false, "Could not inspect installed FocusLock package.")
                 val candidateInfo = readArchiveInfo(appContext.packageManager, stagingFile)
                     ?: return SelfUpdateInstallResult(false, "Selected file is not a valid Android APK.")
 
-                val verification = SelfUpdateVerifyMath.verifySelfUpdate(
-                    candidate = candidateInfo,
-                    installed = installedInfo,
-                    isSelfUpdateLockArmed = isSelfUpdateLockArmed(appContext)
-                )
+                val verification = SelfUpdateVerifyMath.verifySelfUpdate(candidateInfo, installedInfo, isSelfUpdateLockArmed(appContext))
                 if (!verification.allowed) {
                     Log.w(TAG, "Self-update rejected (${verification.rejectReason}): ${verification.message}")
                     return SelfUpdateInstallResult(false, verification.message)
                 }
-
-                Log.i(
-                    TAG,
-                    "Verified FocusLock APK: v${candidateInfo.versionName} (code=${candidateInfo.longVersionCode}) " +
-                        "replacing v${installedInfo.versionName} (code=${installedInfo.longVersionCode})"
-                )
+                Log.i(TAG, "Verified FocusLock APK: v${candidateInfo.versionName} (code=${candidateInfo.longVersionCode})")
                 return commitVerifiedSession(appContext, dpm, stagingFile, candidateInfo)
             } finally {
-                runCatching {
-                    if (stagingFile.exists()) stagingFile.delete()
-                }
+                runCatching { if (stagingFile.exists()) stagingFile.delete() }
             }
         }
     }
@@ -128,42 +105,96 @@ object SelfUpdateManager {
         val admin = AppSuspensionManager.getAdminComponent(appContext)
         val um = appContext.getSystemService(UserManager::class.java)
         val installLockPref = WatchdogPreferences.isInstallLockEnabledDirectBoot(appContext)
-        val hadInstallRestriction = installLockPref ||
+        val unknownSourcesPref = WatchdogPreferences.isUnknownSourcesLockEnabledDirectBoot(appContext)
+        val hadInstallApps = installLockPref ||
             runCatching { um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_APPS) == true }.getOrDefault(false)
+        val hadUnknownGlobal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (
+            installLockPref || unknownSourcesPref ||
+                runCatching { um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY) == true }.getOrDefault(false)
+            )
+        @Suppress("DEPRECATION")
+        val hadUnknownLegacy = runCatching { um?.hasUserRestriction(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES) == true }.getOrDefault(false)
 
         val latch = CountDownLatch(1)
         val statusCode = AtomicInteger(Int.MIN_VALUE)
         val statusMessage = AtomicReference<String?>(null)
+        val reapplied = AtomicBoolean(false)
+        val receiverRegistered = AtomicBoolean(false)
+        val clearedInstallApps = AtomicBoolean(false)
+        val clearedUnknownGlobal = AtomicBoolean(false)
+        val clearedUnknownLegacy = AtomicBoolean(false)
 
-        val receiver = object : BroadcastReceiver() {
+        var fallbackRunnable: Runnable? = null
+        lateinit var receiver: BroadcastReceiver
+
+        fun unregisterReceiverOnce() {
+            if (receiverRegistered.compareAndSet(true, false)) {
+                runCatching { appContext.unregisterReceiver(receiver) }
+            }
+        }
+
+        fun reapplyRestrictionsOnce(reason: String) {
+            if (!reapplied.compareAndSet(false, true)) return
+            fallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            runCatching { SystemPolicyManager.reconcileInstallLockRestriction(appContext) }
+                .onFailure { Log.e(TAG, "reconcileInstallLockRestriction failed ($reason)", it) }
+            if (clearedInstallApps.get() && WatchdogPreferences.isInstallLockEnabledDirectBoot(appContext)) {
+                runCatching { dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS) }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && clearedUnknownGlobal.get() &&
+                (WatchdogPreferences.isInstallLockEnabledDirectBoot(appContext) || WatchdogPreferences.isUnknownSourcesLockEnabledDirectBoot(appContext))
+            ) {
+                runCatching { dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY) }
+            }
+            if (clearedUnknownLegacy.get()) {
+                @Suppress("DEPRECATION")
+                runCatching { dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES) }
+            }
+            Log.i(TAG, "Re-applied install restrictions ($reason)")
+        }
+
+        receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent?.action != ACTION_SELF_UPDATE_STATUS) return
                 val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
-                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                 statusCode.set(status)
-                statusMessage.set(msg)
+                statusMessage.set(intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE))
+                reapplyRestrictionsOnce("installer_callback_status_$status")
+                unregisterReceiverOnce()
                 latch.countDown()
             }
         }
 
+        fallbackRunnable = Runnable {
+            reapplyRestrictionsOnce("fallback_timer_15s")
+            unregisterReceiverOnce()
+        }
+
         val installer = appContext.packageManager.packageInstaller
         var session: PackageInstaller.Session? = null
-        var clearedInstallRestriction = false
+        var committed = false
 
         try {
-            ContextCompat.registerReceiver(
-                appContext,
-                receiver,
-                IntentFilter(ACTION_SELF_UPDATE_STATUS),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
+            ContextCompat.registerReceiver(appContext, receiver, IntentFilter(ACTION_SELF_UPDATE_STATUS), ContextCompat.RECEIVER_NOT_EXPORTED)
+            receiverRegistered.set(true)
+
+            if (hadInstallApps) { dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS); clearedInstallApps.set(true) }
+            if (hadUnknownGlobal && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY); clearedUnknownGlobal.set(true)
+            }
+            if (hadUnknownLegacy) {
+                @Suppress("DEPRECATION")
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES); clearedUnknownLegacy.set(true)
+            }
+            if (clearedInstallApps.get() || clearedUnknownGlobal.get() || clearedUnknownLegacy.get()) {
+                Log.i(TAG, "Temporarily cleared install restrictions before createSession (install=${clearedInstallApps.get()}, global=${clearedUnknownGlobal.get()}, legacy=${clearedUnknownLegacy.get()})")
+            }
 
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                 setAppPackageName(SelfUpdateVerifyMath.EXPECTED_PACKAGE_NAME)
                 setSize(stagingFile.length())
             }
-            val sessionId = installer.createSession(params)
-            val openedSession = installer.openSession(sessionId)
+            val openedSession = installer.openSession(installer.createSession(params))
             session = openedSession
 
             FileInputStream(stagingFile).use { input ->
@@ -179,73 +210,38 @@ object SelfUpdateManager {
             }
 
             val callbackIntent = Intent(ACTION_SELF_UPDATE_STATUS).setPackage(appContext.packageName)
-            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-            val pendingIntent = PendingIntent.getBroadcast(
-                appContext,
-                REQUEST_CODE_STATUS,
-                callbackIntent,
-                piFlags
-            )
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val pendingIntent = PendingIntent.getBroadcast(appContext, REQUEST_CODE_STATUS, callbackIntent, piFlags)
 
-            if (hadInstallRestriction) {
-                Log.i(TAG, "Temporarily clearing DISALLOW_INSTALL_APPS for verified FocusLock self-update")
-                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-                clearedInstallRestriction = true
-            }
-
+            mainHandler.postDelayed(fallbackRunnable, FALLBACK_REAPPLY_DELAY_MS)
             session.commit(pendingIntent.intentSender)
+            committed = true
             session.close()
             session = null
 
             val completed = latch.await(COMMIT_WAIT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             if (!completed) {
-                return SelfUpdateInstallResult(
-                    success = true,
-                    message = "Update v${candidateInfo.versionName ?: candidateInfo.longVersionCode} submitted to PackageInstaller."
-                )
+                return SelfUpdateInstallResult(true, "Update v${candidateInfo.versionName ?: candidateInfo.longVersionCode} submitted to PackageInstaller.")
             }
-
             return when (statusCode.get()) {
-                PackageInstaller.STATUS_SUCCESS -> SelfUpdateInstallResult(
-                    success = true,
-                    message = "FocusLock updated to v${candidateInfo.versionName ?: candidateInfo.longVersionCode}."
-                )
-
-                PackageInstaller.STATUS_PENDING_USER_ACTION -> SelfUpdateInstallResult(
-                    success = false,
-                    message = "System requested user confirmation (${statusMessage.get() ?: "pending action"})."
-                )
-
-                else -> SelfUpdateInstallResult(
-                    success = false,
-                    message = "PackageInstaller rejected update: ${statusMessage.get() ?: "status=${statusCode.get()}"}"
-                )
+                PackageInstaller.STATUS_SUCCESS -> SelfUpdateInstallResult(true, "FocusLock updated to v${candidateInfo.versionName ?: candidateInfo.longVersionCode}.")
+                PackageInstaller.STATUS_PENDING_USER_ACTION -> SelfUpdateInstallResult(false, "System requested user confirmation (${statusMessage.get() ?: "pending action"}).")
+                else -> SelfUpdateInstallResult(false, "PackageInstaller rejected update: ${statusMessage.get() ?: "status=${statusCode.get()}"}")
             }
         } catch (e: Exception) {
             Log.e(TAG, "commitVerifiedSession failed", e)
             runCatching { session?.abandon() }
-            return SelfUpdateInstallResult(
-                success = false,
-                message = "Self-update failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
-            )
+            reapplyRestrictionsOnce("sync_catch")
+            unregisterReceiverOnce()
+            return SelfUpdateInstallResult(false, "Self-update failed: ${e.localizedMessage ?: e.javaClass.simpleName}")
         } finally {
             runCatching { session?.close() }
-            runCatching { appContext.unregisterReceiver(receiver) }
-            if (clearedInstallRestriction || WatchdogPreferences.isInstallLockEnabledDirectBoot(appContext)) {
-                runCatching {
-                    dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-                    Log.i(TAG, "Re-applied DISALLOW_INSTALL_APPS in finally after self-update commit")
-                }.onFailure { err ->
-                    Log.e(TAG, "Failed to re-apply DISALLOW_INSTALL_APPS in finally", err)
-                }
-            }
+            if (!committed) unregisterReceiverOnce()
         }
     }
 
     private fun copyUriToStagingFile(appContext: Context, uri: Uri, dest: File): Result<Unit> = runCatching {
-        val stream = appContext.contentResolver.openInputStream(uri)
-            ?: throw IllegalStateException("Unable to open selected APK URI.")
+        val stream = appContext.contentResolver.openInputStream(uri) ?: throw IllegalStateException("Unable to open selected APK URI.")
         stream.use { input ->
             FileOutputStream(dest).use { out ->
                 val buf = ByteArray(64 * 1024)
@@ -254,14 +250,10 @@ object SelfUpdateManager {
                     val read = input.read(buf)
                     if (read <= 0) break
                     total += read
-                    if (total > MAX_APK_BYTES) {
-                        throw IllegalStateException("APK exceeds maximum supported size.")
-                    }
+                    if (total > MAX_APK_BYTES) throw IllegalStateException("APK exceeds maximum supported size.")
                     out.write(buf, 0, read)
                 }
-                if (total <= 0L) {
-                    throw IllegalStateException("Selected APK file is empty.")
-                }
+                if (total <= 0L) throw IllegalStateException("Selected APK file is empty.")
             }
         }
     }
@@ -269,56 +261,42 @@ object SelfUpdateManager {
     private fun readInstalledSelfInfo(appContext: Context): InstalledSelfInfo? {
         val pm = appContext.packageManager
         val pkgInfo = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageInfo(
-                    appContext.packageName,
-                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNATURES)
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                    pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                }
+                else -> {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNATURES)
+                }
             }
         }.getOrNull() ?: return null
-
-        return InstalledSelfInfo(
-            packageName = pkgInfo.packageName,
-            longVersionCode = extractLongVersionCode(pkgInfo),
-            versionName = pkgInfo.versionName,
-            signingCertSha256Hex = extractSigningCertSha256(pkgInfo)
-        )
+        return InstalledSelfInfo(pkgInfo.packageName, extractLongVersionCode(pkgInfo), pkgInfo.versionName, extractSigningCertSha256(pkgInfo))
     }
 
     private fun readArchiveInfo(pm: PackageManager, apkFile: File): SelfUpdateCandidateInfo? {
         val pkgInfo = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageArchiveInfo(
-                    apkFile.absolutePath,
-                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNATURES)
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                    pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+                }
+                else -> {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNATURES)
+                }
             }
         }.getOrNull() ?: return null
-
-        return SelfUpdateCandidateInfo(
-            packageName = pkgInfo.packageName,
-            longVersionCode = extractLongVersionCode(pkgInfo),
-            versionName = pkgInfo.versionName,
-            signingCertSha256Hex = extractSigningCertSha256(pkgInfo)
-        )
+        return SelfUpdateCandidateInfo(pkgInfo.packageName, extractLongVersionCode(pkgInfo), pkgInfo.versionName, extractSigningCertSha256(pkgInfo))
     }
 
     private fun extractLongVersionCode(info: PackageInfo): Long =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            info.longVersionCode
-        } else {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else {
             @Suppress("DEPRECATION")
             info.versionCode.toLong()
         }
@@ -326,9 +304,7 @@ object SelfUpdateManager {
     private fun extractSigningCertSha256(info: PackageInfo): Set<String> {
         val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val signingInfo = info.signingInfo ?: return emptySet()
-            signingInfo.apkContentsSigners?.takeIf { it.isNotEmpty() }
-                ?: signingInfo.signingCertificateHistory
-                ?: emptyArray()
+            signingInfo.apkContentsSigners?.takeIf { it.isNotEmpty() } ?: signingInfo.signingCertificateHistory ?: emptyArray()
         } else {
             @Suppress("DEPRECATION")
             info.signatures ?: emptyArray()
