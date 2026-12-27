@@ -1,8 +1,10 @@
 package com.focuslock.app
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -42,6 +44,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.focuslock.app.domain.DigitalDetoxLauncherMath
 import com.focuslock.app.domain.DigitalDetoxMath
 import com.focuslock.app.ui.DETOX_LYRIC_COUPLETS
 import com.focuslock.app.ui.DetoxAmbientLyricBlock
@@ -75,9 +78,19 @@ private val DETOX_EXTEND_CHIPS = listOf(
  */
 class DigitalDetoxOverlayActivity : ComponentActivity() {
 
+    private var closeReceiverRegistered: Boolean = false
+    private val closeOverlayReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == DigitalDetoxLauncherHelper.ACTION_DETOX_OVERLAY_CLOSE && !isFinishing) {
+                finish()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         suppressActivityTransitions()
+        registerCloseReceiver()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!DigitalDetoxManager.isActive(applicationContext)) finish()
@@ -96,6 +109,25 @@ class DigitalDetoxOverlayActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        DigitalDetoxLauncherHelper.setOverlayVisible(true)
+    }
+
+    override fun onStop() {
+        DigitalDetoxLauncherHelper.setOverlayVisible(false)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        DigitalDetoxLauncherHelper.setOverlayVisible(false)
+        if (closeReceiverRegistered) {
+            closeReceiverRegistered = false
+            runCatching { unregisterReceiver(closeOverlayReceiver) }
+        }
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         suppressActivityTransitions()
@@ -103,7 +135,35 @@ class DigitalDetoxOverlayActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (!DigitalDetoxManager.isActive(applicationContext)) finish()
+        val session = DigitalDetoxManager.getSessionState(applicationContext)
+        val decision = DigitalDetoxLauncherMath.computeOverlayResumeDecision(
+            session = session,
+            nowMs = System.currentTimeMillis(),
+            detoxAliasEnabled = DigitalDetoxLauncherHelper.isDetoxHomeAliasEnabled(applicationContext)
+        )
+        if (decision.shouldFinish) {
+            if (decision.shouldReconcileAndRestore) {
+                DigitalDetoxManager.reconcile(applicationContext)
+            }
+            if (decision.shouldLaunchRestoredHome) {
+                DigitalDetoxLauncherHelper.launchRestoredHome(applicationContext)
+            }
+            finish()
+        }
+    }
+
+    private fun registerCloseReceiver() {
+        if (closeReceiverRegistered) return
+        val filter = IntentFilter(DigitalDetoxLauncherHelper.ACTION_DETOX_OVERLAY_CLOSE)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(closeOverlayReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(closeOverlayReceiver, filter)
+            }
+            closeReceiverRegistered = true
+        }
     }
 
     private fun suppressActivityTransitions() {

@@ -48,6 +48,8 @@ internal object DigitalDetoxStore {
     private const val DE_KEY_CONFIG_ALLOWED_NOTIFS = "config_allowed_notifs_v1"
     private const val DE_KEY_CONFIG_MUTE_ENABLED = "config_mute_enabled_v1"
     private const val DE_KEY_CONFIG_NOTIFS_CUSTOMIZED = "config_notifs_customized_v1"
+    internal const val DE_KEY_ORIGINAL_HOME_COMPONENT = "original_home_component_v1"
+    internal const val DE_KEY_RESTORED_HOME_PINNED_COMPONENT = "restored_home_pinned_component_v1"
 
     private const val REQUEST_CODE_DETOX_EXPIRE = 11_005
     private const val EXPIRY_WAKE_BUFFER_MS = 250L
@@ -122,6 +124,34 @@ internal object DigitalDetoxStore {
             .commit()
         if (!committed) Log.e(TAG, "Failed committing Digital Detox config")
         return committed
+    }
+
+    fun readOriginalHomeComponent(appContext: Context): String? =
+        getDirectBootSharedPreferences(appContext)
+            .getString(DE_KEY_ORIGINAL_HOME_COMPONENT, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    fun writeOriginalHomeComponent(appContext: Context, flattenedComponent: String?): Boolean {
+        val editor = getDirectBootSharedPreferences(appContext).edit()
+        val value = flattenedComponent?.trim()?.takeIf { it.isNotEmpty() }
+        if (value == null) editor.remove(DE_KEY_ORIGINAL_HOME_COMPONENT)
+        else editor.putString(DE_KEY_ORIGINAL_HOME_COMPONENT, value)
+        return editor.commit()
+    }
+
+    fun readRestoredHomePinnedComponent(appContext: Context): String? =
+        getDirectBootSharedPreferences(appContext)
+            .getString(DE_KEY_RESTORED_HOME_PINNED_COMPONENT, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    fun writeRestoredHomePinnedComponent(appContext: Context, flattenedComponent: String?): Boolean {
+        val editor = getDirectBootSharedPreferences(appContext).edit()
+        val value = flattenedComponent?.trim()?.takeIf { it.isNotEmpty() }
+        if (value == null) editor.remove(DE_KEY_RESTORED_HOME_PINNED_COMPONENT)
+        else editor.putString(DE_KEY_RESTORED_HOME_PINNED_COMPONENT, value)
+        return editor.commit()
     }
 
     fun syncExpiryAlarm(appContext: Context, endTimeMs: Long) {

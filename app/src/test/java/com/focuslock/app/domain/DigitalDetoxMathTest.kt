@@ -316,4 +316,134 @@ class DigitalDetoxMathTest {
         assertFalse(corrupt.active)
         assertEquals(0, corrupt.mutedNotificationCount)
     }
+
+    @Test
+    fun selectOriginalHomeComponent_preservesCustomLauncherAndIgnoresFocusLockOrResolver() {
+        val customLauncher = HomeCandidate("com.focus.launcher", "com.focus.launcher.MainActivity")
+        val oneUiHome = HomeCandidate("com.sec.android.app.launcher", "com.sec.android.app.launcher.activities.LauncherActivity")
+        val focusLockAlias = HomeCandidate("com.focuslock.app", "com.focuslock.app.DigitalDetoxHomeAlias")
+        val resolver = HomeCandidate("android", "com.android.internal.app.ResolverActivity")
+        val settingsFallback = HomeCandidate("com.android.settings", "com.android.settings.FallbackHome")
+
+        // Preserves exact custom launcher when resolved as default
+        assertEquals(
+            "com.focus.launcher/com.focus.launcher.MainActivity",
+            DigitalDetoxLauncherMath.selectOriginalHomeComponent(
+                resolvedDefault = customLauncher,
+                queryCandidates = listOf(oneUiHome, customLauncher, focusLockAlias)
+            )
+        )
+
+        // Ignores ResolverActivity and prefers third-party minimalist launcher over One UI Home
+        assertEquals(
+            "com.focus.launcher/com.focus.launcher.MainActivity",
+            DigitalDetoxLauncherMath.selectOriginalHomeComponent(
+                resolvedDefault = resolver,
+                queryCandidates = listOf(focusLockAlias, oneUiHome, customLauncher)
+            )
+        )
+
+        // Ignores FocusLock alias and Settings FallbackHome, preserving previously saved custom launcher
+        assertEquals(
+            "com.focus.launcher/com.focus.launcher.MainActivity",
+            DigitalDetoxLauncherMath.selectOriginalHomeComponent(
+                resolvedDefault = focusLockAlias,
+                queryCandidates = listOf(focusLockAlias, settingsFallback, oneUiHome, customLauncher),
+                existingSaved = "com.focus.launcher/com.focus.launcher.MainActivity"
+            )
+        )
+
+        // Falls back safely when only One UI Home exists
+        assertEquals(
+            "com.sec.android.app.launcher/com.sec.android.app.launcher.activities.LauncherActivity",
+            DigitalDetoxLauncherMath.selectOriginalHomeComponent(
+                resolvedDefault = resolver,
+                queryCandidates = listOf(focusLockAlias, oneUiHome)
+            )
+        )
+    }
+
+    @Test
+    fun expiryRestorePlan_restoresOriginalLauncherDisablesAliasAndPreservesOtherLocks() {
+        val saved = "com.focus.launcher/com.focus.launcher.MainActivity"
+        val plan = DigitalDetoxLauncherMath.computeExpiryRestorePlan(
+            savedOriginalHomeComponent = saved,
+            isSavedComponentInstalledAndEnabled = true,
+            fallbackInstalledHomeComponent = "com.sec.android.app.launcher/com.sec.android.app.launcher.activities.LauncherActivity",
+            isOverlayCurrentlyVisible = true
+        )
+        assertTrue(plan.clearFocusLockPreferred)
+        assertTrue(plan.disableDetoxHomeAlias)
+        assertEquals(saved, plan.restoreComponentFlattened)
+        assertEquals(saved, plan.launchHomeComponentFlattened)
+        assertTrue(plan.finishOverlayActivity)
+        assertTrue(plan.clearDetoxSessionOnly)
+
+        // Verify expiry unblock math still leaves Manual Shields and QuickBlock untouched
+        val unblock = DigitalDetoxMath.computeDetoxAutoUnblockTargets(
+            appliedDetoxPackages = setOf("com.instagram.android", "com.zhiliaoapp.musically", "com.reddit.frontpage"),
+            manualSuspendedPackages = setOf("com.instagram.android"),
+            quickBlockActivePackages = setOf("com.zhiliaoapp.musically"),
+            scheduleActivePackages = emptySet()
+        )
+        assertEquals(setOf("com.reddit.frontpage"), unblock)
+
+        // When saved launcher was uninstalled, do not re-pin stale component; fall back cleanly for Home launch
+        val missingPlan = DigitalDetoxLauncherMath.computeExpiryRestorePlan(
+            savedOriginalHomeComponent = saved,
+            isSavedComponentInstalledAndEnabled = false,
+            fallbackInstalledHomeComponent = "com.sec.android.app.launcher/com.sec.android.app.launcher.activities.LauncherActivity",
+            isOverlayCurrentlyVisible = true
+        )
+        assertTrue(missingPlan.clearFocusLockPreferred)
+        assertTrue(missingPlan.disableDetoxHomeAlias)
+        assertEquals(null, missingPlan.restoreComponentFlattened)
+        assertEquals(
+            "com.sec.android.app.launcher/com.sec.android.app.launcher.activities.LauncherActivity",
+            missingPlan.launchHomeComponentFlattened
+        )
+    }
+
+    @Test
+    fun overlayResumeDecision_rebootAfterExpiryTriggersImmediateRestoreAndFinish() {
+        val now = 1_700_010_000_000L
+        val activeSession = DigitalDetoxSessionState(
+            active = true,
+            startTimeMs = now - 60_000L,
+            endTimeMs = now + 600_000L
+        )
+        val activeDecision = DigitalDetoxLauncherMath.computeOverlayResumeDecision(
+            session = activeSession,
+            nowMs = now,
+            detoxAliasEnabled = true
+        )
+        assertFalse(activeDecision.shouldReconcileAndRestore)
+        assertFalse(activeDecision.shouldLaunchRestoredHome)
+        assertFalse(activeDecision.shouldFinish)
+
+        // Rebooted after Detox expired (session still marked active=true in Direct-Boot, endTimeMs <= now)
+        val expiredAfterReboot = DigitalDetoxSessionState(
+            active = true,
+            startTimeMs = now - 3_600_000L,
+            endTimeMs = now - 1_000L
+        )
+        val expiredDecision = DigitalDetoxLauncherMath.computeOverlayResumeDecision(
+            session = expiredAfterReboot,
+            nowMs = now,
+            detoxAliasEnabled = true
+        )
+        assertTrue(expiredDecision.shouldReconcileAndRestore)
+        assertTrue(expiredDecision.shouldLaunchRestoredHome)
+        assertTrue(expiredDecision.shouldFinish)
+
+        // Inactive session with stale alias still enabled also triggers immediate reconcile + finish
+        val staleAliasDecision = DigitalDetoxLauncherMath.computeOverlayResumeDecision(
+            session = DigitalDetoxSessionState(active = false),
+            nowMs = now,
+            detoxAliasEnabled = true
+        )
+        assertTrue(staleAliasDecision.shouldReconcileAndRestore)
+        assertTrue(staleAliasDecision.shouldLaunchRestoredHome)
+        assertTrue(staleAliasDecision.shouldFinish)
+    }
 }

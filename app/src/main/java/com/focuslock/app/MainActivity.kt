@@ -4275,6 +4275,8 @@ private fun WatchdogTab(
                             Text(if (watchdogLocked) "Stop [Locked]" else "Stop")
                         }
                     }
+
+                    com.focuslock.app.ui.DetoxRestoredHomeDiagnosticsRow()
                 }
             }
 

@@ -312,8 +312,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     private val detoxCacheHelper by lazy {
         DetoxAccessibilityCacheHelper(
             mainHandler = mainHandler,
-            backgroundExecutor = quickBlockExecutor,
-            onActiveModeChanged = { applyDynamicServiceInfo(force = true) }
+            backgroundExecutor = quickBlockExecutor
         )
     }
     private var shieldOverlayView: View? = null
@@ -390,14 +389,9 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun applyDynamicServiceInfo(force: Boolean = false) {
-        val monitorAllForDetox = detoxCacheHelper.isDetoxActiveNow()
-        val desired: Set<String>? = if (monitorAllForDetox) {
-            null
-        } else {
-            LinkedHashSet<String>(GUARDED_SETTINGS_PACKAGES).apply {
-                if (historyAccountabilityLockArmed) {
-                    addAll(HISTORY_GUARDED_PACKAGES)
-                }
+        val desired: Set<String> = LinkedHashSet<String>(GUARDED_SETTINGS_PACKAGES).apply {
+            if (historyAccountabilityLockArmed) {
+                addAll(HISTORY_GUARDED_PACKAGES)
             }
         }
         if (!force && desired == lastAppliedPackageNames) return
@@ -413,9 +407,9 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 info.flags = info.flags or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
-                info.packageNames = desired?.toTypedArray()
+                info.packageNames = desired.toTypedArray()
                 serviceInfo = info
-                lastAppliedPackageNames = desired?.toSet()
+                lastAppliedPackageNames = desired.toSet()
             }
         }.onFailure { err ->
             Log.w(TAG, "SettingsGuardAccessibilityService: runtime serviceInfo update failed", err)
@@ -530,7 +524,6 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         qbPrefs: SharedPreferences,
         allowImmediateRecheck: Boolean = true
     ) {
-        detoxCacheHelper.refreshHigherLocksAsync(applicationContext)
         val expiryMs = runCatching {
             QuickBlockStorageAlarmHelper.readNextExpiryElapsedMs(qbPrefs, cachedBootCount)
         }.getOrDefault(0L)
@@ -662,25 +655,16 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         val overlayArmed = overlayGuardLockArmed
         val historyArmed = historyAccountabilityLockArmed
         val grayscaleLocked = isGrayscaleCoreLockedNow()
-        var guardBounced = false
-
         if (!watchArmed && !overlayArmed && !historyArmed && !grayscaleLocked) {
             if (shieldAttached) dismissShieldOverlayImmediate("locks_inactive_event")
         } else {
-            guardBounced = dispatchProtectedGuards(
+            dispatchProtectedGuards(
                 event, eventType, eventPkg, isClickEvent, isStateChanged, isWindowEvent,
                 watchArmed, overlayArmed, historyArmed, grayscaleLocked
             )
         }
 
-        if (isStateChanged) {
-            checkQuickBlockExpiryIfDue("window_event")
-            if (guardBounced) {
-                detoxCacheHelper.resetRedirectDebounce()
-            } else {
-                detoxCacheHelper.onForegroundWindowEvent(applicationContext, eventPkg)
-            }
-        } else if (eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+        if (isStateChanged || eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             checkQuickBlockExpiryIfDue("window_event")
             detoxCacheHelper.checkExpiryIfDue(applicationContext, "window_event")
         }
@@ -1462,7 +1446,6 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             performGlobalAction(GLOBAL_ACTION_BACK)
         }
         performGlobalAction(GLOBAL_ACTION_HOME)
-        detoxCacheHelper.resetRedirectDebounce()
         lastSettingsPackage = null
         lastSettingsActivityClass = ""
         lastSettingsClassUpdatedElapsedMs = 0L

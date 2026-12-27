@@ -1,5 +1,6 @@
 package com.focuslock.app.ui
 
+import android.widget.Toast
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -17,19 +18,30 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.focuslock.app.DigitalDetoxLauncherHelper
+import com.focuslock.app.DigitalDetoxManager
 import com.focuslock.app.ui.theme.TacticalTokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal val DetoxOverlayShape = RoundedCornerShape(TacticalTokens.CardRadius)
 internal val DetoxCrownGold = Color(0xFFD9AE52)
@@ -205,5 +217,43 @@ internal fun DetoxOverlayStatusPill(text: String, accent: Color) {
         contentAlignment = Alignment.Center
     ) {
         Text(text, color = accent, fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1)
+    }
+}
+
+@Composable
+internal fun DetoxRestoredHomeDiagnosticsRow() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val stateVersion = DigitalDetoxManager.stateVersion.collectAsState()
+    val isReleasing = remember { mutableStateOf(false) }
+    val pinnedComponent = remember(stateVersion.value) {
+        DigitalDetoxLauncherHelper.getRestoredHomePinnedComponent(context)
+    }
+    val detoxActive = remember(stateVersion.value) {
+        DigitalDetoxManager.isActive(context)
+    }
+    if (pinnedComponent.isNullOrBlank() || detoxActive) return
+
+    val pkgName = pinnedComponent.substringBefore('/')
+    OutlinedButton(
+        onClick = {
+            if (isReleasing.value) return@OutlinedButton
+            isReleasing.value = true
+            scope.launch {
+                val (_, message) = withContext(Dispatchers.IO) {
+                    DigitalDetoxLauncherHelper.releasePinnedOriginalLauncher(context)
+                }
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                isReleasing.value = false
+            }
+        },
+        enabled = !isReleasing.value,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(
+            text = "Release Home Default ($pkgName)",
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

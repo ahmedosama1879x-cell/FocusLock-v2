@@ -136,6 +136,7 @@ object DigitalDetoxManager {
             DigitalDetoxStore.writeConfig(appContext, prevCfg.copy(cleanWhitelist, cleanNotifs, muteEnabled))
             DigitalDetoxStore.writeSessionAndApplied(appContext, nextSession, appliedPackages)
             DigitalDetoxStore.syncExpiryAlarm(appContext, endMs)
+            DigitalDetoxLauncherHelper.activateTemporaryDetoxLauncher(appContext)
             DigitalDetoxStore.notifyStateChanged()
 
             Log.i(TAG, "startDetoxSession: durationMs=$clampedDurationMs, whitelist=${cleanWhitelist.size}, suspended=${batch.succeededPackages.size}, failed=${batch.failedPackages.size}, mute=$muteEnabled")
@@ -206,6 +207,10 @@ object DigitalDetoxManager {
             val state = DigitalDetoxStore.readSessionState(appContext)
             val applied = DigitalDetoxStore.readAppliedPackages(appContext)
             if (!state.active && applied.isEmpty()) {
+                if (DigitalDetoxLauncherHelper.isDetoxHomeAliasEnabled(appContext)) {
+                    DigitalDetoxLauncherHelper.restoreOriginalLauncher(appContext, launchHomeIfOverlayVisible = true)
+                    DigitalDetoxStore.notifyStateChanged()
+                }
                 return DigitalDetoxActionResult(false, state, message = "Digital Detox idle")
             }
 
@@ -221,6 +226,9 @@ object DigitalDetoxManager {
                 }
                 val nextApplied = LinkedHashSet<String>(applied).apply { addAll(batch.succeededPackages) }
                 if (nextApplied != applied) DigitalDetoxStore.writeSessionAndApplied(appContext, state, nextApplied)
+                if (isOwner && !DigitalDetoxLauncherHelper.isDetoxHomeAliasEnabled(appContext)) {
+                    DigitalDetoxLauncherHelper.reassertTemporaryDetoxLauncher(appContext)
+                }
                 DigitalDetoxStore.syncExpiryAlarm(appContext, state.endTimeMs)
                 DigitalDetoxStore.notifyStateChanged()
                 Log.i(TAG, "reconcile[active]: re-asserted=${batch.succeededPackages.size}, totalApplied=${nextApplied.size}")
@@ -241,6 +249,7 @@ object DigitalDetoxManager {
             val clearedSession = DigitalDetoxSessionState(muteNotificationsEnabled = state.muteNotificationsEnabled)
             DigitalDetoxStore.writeSessionAndApplied(appContext, clearedSession, batch.failedPackages)
             DigitalDetoxStore.cancelExpiryAlarm(appContext)
+            DigitalDetoxLauncherHelper.restoreOriginalLauncher(appContext, launchHomeIfOverlayVisible = true)
             DigitalDetoxStore.notifyStateChanged()
             Log.i(TAG, "reconcile[expired]: autoUnsuspended=${batch.succeededPackages.size}, preservedExternal=$preservedCount, failed=${batch.failedPackages.size}")
             return DigitalDetoxActionResult(

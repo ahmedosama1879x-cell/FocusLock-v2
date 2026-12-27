@@ -54,9 +54,24 @@
         <!-- Full-Screen Digital Detox Overlay & Whitelist Dock -->
         <activity
             android:name=".DigitalDetoxOverlayActivity"
+            android:directBootAware="true"
             android:exported="false"
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <!-- Temporary Native Home Launcher Alias for Active Digital Detox (disabled when idle) -->
+        <activity-alias
+            android:name=".DigitalDetoxHomeAlias"
+            android:directBootAware="true"
+            android:enabled="false"
+            android:exported="true"
+            android:targetActivity=".DigitalDetoxOverlayActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- Device Owner Receiver -->
         <receiver
