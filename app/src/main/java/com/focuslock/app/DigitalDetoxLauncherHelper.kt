@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.os.Build
 import android.util.Log
+import com.focuslock.app.domain.DetoxHomePinStatus
 import com.focuslock.app.domain.DigitalDetoxLauncherMath
 import com.focuslock.app.domain.HomeCandidate
 
@@ -20,7 +21,7 @@ import com.focuslock.app.domain.HomeCandidate
 object DigitalDetoxLauncherHelper {
 
     private const val TAG = DigitalDetoxManager.TAG
-    const val DETOX_HOME_ALIAS_CLASS = "com.focuslock.app.DigitalDetoxHomeAlias"
+    const val DETOX_HOME_ALIAS_CLASS = DigitalDetoxLauncherMath.DETOX_HOME_ALIAS_CLASS
     const val ACTION_DETOX_OVERLAY_CLOSE = "com.focuslock.app.action.DETOX_OVERLAY_CLOSE"
 
     @Volatile private var overlayVisible: Boolean = false
@@ -37,6 +38,18 @@ object DigitalDetoxLauncherHelper {
             PackageManager.COMPONENT_ENABLED_STATE_ENABLED
     }.getOrDefault(false)
 
+    fun getDetoxHomePinStatus(context: Context): DetoxHomePinStatus {
+        val appContext = context.applicationContext
+        val resolved = resolveHomeCandidate(appContext.packageManager, buildHomeIntent())
+        return DigitalDetoxLauncherMath.evaluateHomePinStatus(
+            resolvedDefault = resolved,
+            expectedPackage = appContext.packageName,
+            expectedClass = DETOX_HOME_ALIAS_CLASS
+        )
+    }
+
+    fun isDetoxHomePinActive(context: Context): Boolean = getDetoxHomePinStatus(context).isActive
+
     fun getRestoredHomePinnedComponent(context: Context): String? =
         DigitalDetoxStore.readRestoredHomePinnedComponent(context.applicationContext)
 
@@ -46,7 +59,7 @@ object DigitalDetoxLauncherHelper {
         val homeIntent = buildHomeIntent()
         val selected = DigitalDetoxLauncherMath.selectOriginalHomeComponent(
             resolvedDefault = resolveHomeCandidate(pm, homeIntent),
-            queryCandidates = queryHomeCandidates(pm, homeIntent),
+            queryCandidates = queryHomeCandidates(pm, homeIntent, includeDisabled = false),
             existingSaved = DigitalDetoxStore.readOriginalHomeComponent(appContext)
         ) ?: return null
         DigitalDetoxStore.writeOriginalHomeComponent(appContext, selected)
@@ -74,6 +87,9 @@ object DigitalDetoxLauncherHelper {
         val appContext = context.applicationContext
         val pm = appContext.packageManager
         val wasVisible = overlayVisible
+        val homeIntent = buildHomeIntent()
+        val beforeResolved = resolveHomeCandidate(pm, homeIntent)?.flatten() ?: "unset"
+
         val savedFlattened = DigitalDetoxStore.readOriginalHomeComponent(appContext)
         val savedValid = isFlattenedHomeInstalledAndEnabled(pm, savedFlattened)
         val fallbackFlattened = if (savedValid) null else findFallbackHomeFlattened(pm)
@@ -87,10 +103,10 @@ object DigitalDetoxLauncherHelper {
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
         val admin = ComponentName(appContext, DeviceOwnerReceiver::class.java)
         val isOwner = dpm != null && runCatching { dpm.isDeviceOwnerApp(appContext.packageName) }.getOrDefault(false)
+        val launcherLockArmed = WatchdogPreferences.isLauncherLockEnabledDirectBoot(appContext)
 
         if (plan.clearFocusLockPreferred && isOwner && dpm != null) {
-            runCatching { dpm.clearPackagePersistentPreferredActivities(admin, appContext.packageName) }
-                .onFailure { Log.w(TAG, "restoreOriginalLauncher: clearPackagePersistentPreferredActivities failed", it) }
+            clearCompetingHomePins(appContext, dpm, admin, savedFlattened)
         }
         if (plan.disableDetoxHomeAlias) {
             runCatching {
@@ -104,14 +120,23 @@ object DigitalDetoxLauncherHelper {
 
         var restoredPinned = false
         val restoreComp = plan.restoreComponentFlattened?.let { ComponentName.unflattenFromString(it) }
-        if (restoreComp != null && isOwner && dpm != null) {
-            restoredPinned = runCatching {
-                dpm.addPersistentPreferredActivity(admin, buildHomeIntentFilter(), restoreComp)
-                true
-            }.onFailure { Log.w(TAG, "restoreOriginalLauncher: re-pinning $restoreComp failed", it) }
-                .getOrDefault(false)
-            if (restoredPinned) {
-                DigitalDetoxStore.writeRestoredHomePinnedComponent(appContext, restoreComp.flattenToString())
+        if (isOwner && dpm != null) {
+            if (launcherLockArmed &&
+                (restoreComp == null || restoreComp.packageName != SystemPolicyManager.FOCUS_LAUNCHER_PACKAGE)
+            ) {
+                restoredPinned = runCatching { SystemPolicyManager.setLauncherLock(appContext, true).success }.getOrDefault(false)
+                DigitalDetoxStore.writeRestoredHomePinnedComponent(appContext, null)
+            } else if (restoreComp != null) {
+                restoredPinned = runCatching {
+                    dpm.addPersistentPreferredActivity(admin, buildHomeIntentFilter(), restoreComp)
+                    true
+                }.onFailure { Log.w(TAG, "restoreOriginalLauncher: re-pinning $restoreComp failed", it) }
+                    .getOrDefault(false)
+                val ownedByLauncherLock = launcherLockArmed && restoreComp.packageName == SystemPolicyManager.FOCUS_LAUNCHER_PACKAGE
+                DigitalDetoxStore.writeRestoredHomePinnedComponent(
+                    appContext,
+                    if (restoredPinned && !ownedByLauncherLock) restoreComp.flattenToString() else null
+                )
             }
         }
 
@@ -121,7 +146,8 @@ object DigitalDetoxLauncherHelper {
         if (plan.launchHomeComponentFlattened != null || (wasVisible && launchHomeIfOverlayVisible)) {
             launchRestoredHome(appContext, plan.launchHomeComponentFlattened)
         }
-        Log.i(TAG, "restoreOriginalLauncher: aliasDisabled=true, restoredPinned=$restoredPinned, target=${plan.restoreComponentFlattened ?: "none"}, wasVisible=$wasVisible")
+        val afterResolved = resolveHomeCandidate(pm, homeIntent)?.flatten() ?: "unset"
+        Log.i(TAG, "restoreOriginalLauncher: before=$beforeResolved, after=$afterResolved, restoredPinned=$restoredPinned, launcherLock=$launcherLockArmed, wasVisible=$wasVisible")
         return restoredPinned
     }
 
@@ -180,17 +206,47 @@ object DigitalDetoxLauncherHelper {
     private fun enableAndPinDetoxAlias(appContext: Context): Boolean {
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return false
         if (!runCatching { dpm.isDeviceOwnerApp(appContext.packageName) }.getOrDefault(false)) return false
+        val pm = appContext.packageManager
         val alias = getDetoxHomeAliasComponent(appContext)
         val admin = ComponentName(appContext, DeviceOwnerReceiver::class.java)
+        val homeIntent = buildHomeIntent()
+        val beforeResolved = resolveHomeCandidate(pm, homeIntent)?.flatten() ?: "unset"
         return runCatching {
-            appContext.packageManager.setComponentEnabledSetting(
+            val savedOriginal = DigitalDetoxStore.readOriginalHomeComponent(appContext)
+            val cleared = clearCompetingHomePins(appContext, dpm, admin, savedOriginal)
+            pm.setComponentEnabledSetting(
                 alias, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP
             )
             dpm.addPersistentPreferredActivity(admin, buildHomeIntentFilter(), alias)
             DigitalDetoxStore.writeRestoredHomePinnedComponent(appContext, null)
-            Log.i(TAG, "activateTemporaryDetoxLauncher: enabled and pinned ${alias.flattenToShortString()}")
-            true
-        }.onFailure { Log.w(TAG, "activateTemporaryDetoxLauncher failed", it) }.getOrDefault(false)
+            val status = getDetoxHomePinStatus(appContext)
+            Log.i(
+                TAG,
+                "activateTemporaryDetoxLauncher: before=$beforeResolved, cleared=${cleared.size}$cleared, after=${status.resolvedComponent}, pinActive=${status.isActive}"
+            )
+            status.isActive
+        }.onFailure { Log.w(TAG, "activateTemporaryDetoxLauncher failed (before=$beforeResolved)", it) }
+            .getOrDefault(false)
+    }
+
+    private fun clearCompetingHomePins(
+        appContext: Context,
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        originalHomeFlattened: String?
+    ): Set<String> {
+        val candidates = queryHomeCandidates(appContext.packageManager, buildHomeIntent(), includeDisabled = true)
+        val pkgsToClear = DigitalDetoxLauncherMath.computeCompetingHomePackagesToClear(
+            focusLockPackage = appContext.packageName,
+            originalHomeFlattened = originalHomeFlattened,
+            installedHomeCandidates = candidates,
+            extraPinnedComponents = listOf(DigitalDetoxStore.readRestoredHomePinnedComponent(appContext))
+        )
+        for (pkg in pkgsToClear) {
+            runCatching { dpm.clearPackagePersistentPreferredActivities(admin, pkg) }
+                .onFailure { Log.w(TAG, "clearCompetingHomePins: failed for $pkg", it) }
+        }
+        return pkgsToClear
     }
 
     private fun buildHomeIntent(): Intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
@@ -213,15 +269,21 @@ object DigitalDetoxLauncherHelper {
         return HomeCandidate(ai.packageName, ai.name)
     }
 
-    private fun queryHomeCandidates(pm: PackageManager, homeIntent: Intent): List<HomeCandidate> = runCatching {
-        val infos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(homeIntent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentActivities(homeIntent, PackageManager.MATCH_ALL)
-        }
-        infos.mapNotNull { ri -> ri.activityInfo?.let { HomeCandidate(it.packageName, it.name) } }
-    }.getOrDefault(emptyList())
+    private fun queryHomeCandidates(pm: PackageManager, homeIntent: Intent, includeDisabled: Boolean): List<HomeCandidate> =
+        runCatching {
+            val flags = if (includeDisabled) {
+                PackageManager.MATCH_ALL or PackageManager.MATCH_DISABLED_COMPONENTS
+            } else {
+                PackageManager.MATCH_ALL
+            }
+            val infos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(homeIntent, PackageManager.ResolveInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(homeIntent, flags)
+            }
+            infos.mapNotNull { ri -> ri.activityInfo?.let { HomeCandidate(it.packageName, it.name) } }
+        }.getOrDefault(emptyList())
 
     private fun isFlattenedHomeInstalledAndEnabled(pm: PackageManager, flattened: String?): Boolean {
         if (flattened.isNullOrBlank() || DigitalDetoxLauncherMath.isIgnoredFlattenedComponent(flattened)) return false
@@ -241,5 +303,5 @@ object DigitalDetoxLauncherHelper {
     }
 
     private fun findFallbackHomeFlattened(pm: PackageManager): String? =
-        DigitalDetoxLauncherMath.selectOriginalHomeComponent(null, queryHomeCandidates(pm, buildHomeIntent()))
+        DigitalDetoxLauncherMath.selectOriginalHomeComponent(null, queryHomeCandidates(pm, buildHomeIntent(), includeDisabled = false))
 }

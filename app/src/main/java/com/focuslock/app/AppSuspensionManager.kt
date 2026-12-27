@@ -15,6 +15,7 @@ import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import androidx.compose.runtime.Immutable
+import com.focuslock.app.domain.DigitalDetoxMath
 import com.focuslock.app.domain.QuickBlockReconcileMath
 
 @Immutable
@@ -357,6 +358,15 @@ object AppSuspensionManager {
         return packageName.startsWith("com.sec.android.") || protectedSet.contains(packageName)
     }
 
+    private fun isProtectedFromDpmSuspension(
+        packageName: String,
+        protectedSet: Set<String>
+    ): Boolean {
+        if (protectedSet.contains(packageName)) return true
+        return packageName.startsWith("com.sec.android.") &&
+            !DigitalDetoxMath.isSuspendableSamsungMediaOrBrowser(packageName)
+    }
+
     private fun isSystemPackage(pm: PackageManager, packageName: String): Boolean {
         return try {
             val flags = PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.MATCH_DISABLED_COMPONENTS
@@ -557,7 +567,7 @@ object AppSuspensionManager {
         val safePackages = LinkedHashSet<String>(normalized.size)
         val skippedProtected = LinkedHashSet<String>()
         for (pkg in normalized) {
-            if (isProtectedFromFreeze(appContext, pkg, protectedSet)) {
+            if (isProtectedFromDpmSuspension(pkg, protectedSet)) {
                 skippedProtected.add(pkg)
             } else {
                 safePackages.add(pkg)

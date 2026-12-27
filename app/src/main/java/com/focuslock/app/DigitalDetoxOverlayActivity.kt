@@ -202,6 +202,7 @@ private fun DigitalDetoxOverlayScreen(
     val detoxVersion = DigitalDetoxManager.stateVersion.collectAsState()
     val qbVersion = QuickBlockManager.stateVersion.collectAsState()
     val sessionState = remember { mutableStateOf(DigitalDetoxManager.getSessionState(appContext)) }
+    val homePinStatusState = remember { mutableStateOf(DigitalDetoxLauncherHelper.getDetoxHomePinStatus(appContext)) }
     val dockTilesState = remember { mutableStateOf<List<DetoxDockTile>>(emptyList()) }
     val nowWallMsState = remember { mutableLongStateOf(System.currentTimeMillis()) }
     val nowElapsedMsState = remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
@@ -209,7 +210,7 @@ private fun DigitalDetoxOverlayScreen(
     val isExtendingState = remember { mutableStateOf(false) }
 
     LaunchedEffect(detoxVersion.value, qbVersion.value) {
-        val (session, tiles) = withContext(Dispatchers.IO) {
+        val (session, tiles, pinStatus) = withContext(Dispatchers.IO) {
             val st = DigitalDetoxManager.getSessionState(appContext)
             val locks = DigitalDetoxManager.getLockSourcesSnapshot(appContext)
             val qbEndTimes = runCatching { QuickBlockManager.getActivePackageEndTimes(appContext) }.getOrDefault(emptyMap())
@@ -226,10 +227,11 @@ private fun DigitalDetoxOverlayScreen(
                 if (pkg in effectiveDock) built.add(DetoxDockTile(pkg, label))
                 else if (qbEnd != null) built.add(DetoxDockTile(pkg, label, quickBlockEndsAtElapsedMs = qbEnd))
             }
-            st to built
+            Triple(st, built, DigitalDetoxLauncherHelper.getDetoxHomePinStatus(appContext))
         }
         sessionState.value = session
         dockTilesState.value = tiles
+        homePinStatusState.value = pinStatus
         if (!DigitalDetoxMath.isActiveAt(session, System.currentTimeMillis())) {
             withContext(Dispatchers.IO) { DigitalDetoxManager.reconcile(appContext) }
             onSessionExpired()
@@ -259,6 +261,7 @@ private fun DigitalDetoxOverlayScreen(
     }
 
     val session = sessionState.value
+    val homePinStatus = homePinStatusState.value
     val remainingMs = DigitalDetoxMath.remainingMs(session, nowWallMsState.longValue)
     val atMaxCap = remainingMs >= DigitalDetoxMath.MAX_DURATION_MS - 1_000L
 
@@ -304,6 +307,10 @@ private fun DigitalDetoxOverlayScreen(
                     DetoxOverlayStatusPill("MUTED: ${session.mutedNotificationCount}", DetoxCrownGold)
                 }
             }
+            DetoxOverlayStatusPill(
+                text = homePinStatus.label,
+                accent = if (homePinStatus.isActive) TacticalTokens.AccentReady else TacticalTokens.AccentLocked
+            )
         }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

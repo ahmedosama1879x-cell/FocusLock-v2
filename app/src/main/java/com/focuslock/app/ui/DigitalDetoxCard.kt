@@ -37,6 +37,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.focuslock.app.DetoxLockSources
 import com.focuslock.app.DetoxNotificationListenerService
+import com.focuslock.app.DigitalDetoxLauncherHelper
 import com.focuslock.app.DigitalDetoxManager
 import com.focuslock.app.DigitalDetoxStore
 import com.focuslock.app.InstalledAppItem
@@ -86,6 +87,7 @@ fun DigitalDetoxCard(
     val lockSourcesState = remember { mutableStateOf(DetoxLockSources()) }
     val selectableAppsState = remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
     val notifAccessState = remember { mutableStateOf(DetoxNotificationListenerService.isNotificationListenerEnabled(appContext)) }
+    val homePinStatusState = remember { mutableStateOf(DigitalDetoxLauncherHelper.getDetoxHomePinStatus(appContext)) }
 
     val selectedDurationMsState = remember { mutableLongStateOf(DigitalDetoxMath.DEFAULT_DURATION_MS) }
     val nowWallMsState = remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -107,14 +109,15 @@ fun DigitalDetoxCard(
             Triple(
                 DigitalDetoxManager.getSessionState(appContext) to DigitalDetoxManager.getSavedConfig(appContext),
                 DigitalDetoxManager.getLockSourcesSnapshot(appContext) to DigitalDetoxStore.loadSelectableLaunchableApps(appContext),
-                DetoxNotificationListenerService.isNotificationListenerEnabled(appContext)
+                DetoxNotificationListenerService.isNotificationListenerEnabled(appContext) to DigitalDetoxLauncherHelper.getDetoxHomePinStatus(appContext)
             )
         }
         sessionState.value = loaded.first.first
         configState.value = loaded.first.second
         lockSourcesState.value = loaded.second.first
         selectableAppsState.value = loaded.second.second
-        notifAccessState.value = loaded.third
+        notifAccessState.value = loaded.third.first
+        homePinStatusState.value = loaded.third.second
         nowWallMsState.longValue = System.currentTimeMillis()
     }
 
@@ -217,6 +220,7 @@ fun DigitalDetoxCard(
                 ActiveDetoxBody(
                     appContext = appContext, remainingMs = remainingMs,
                     mutedEnabled = session.muteNotificationsEnabled, mutedCount = session.mutedNotificationCount,
+                    homePinStatus = homePinStatusState.value,
                     notifAccessGranted = notifAccessState.value,
                     activeWhitelist = session.whitelistPackages, atMaxCap = atMaxCap,
                     isApplying = isApplyingState.value, accent = accent,

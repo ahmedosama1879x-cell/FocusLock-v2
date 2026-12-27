@@ -235,7 +235,10 @@ internal object DigitalDetoxStore {
         val protected = collectDynamicProtectedPackages(appContext)
         return runCatching {
             AppSuspensionManager.loadLaunchableApps(appContext)
-                .filter { !it.isProtectedFromFreeze && !DigitalDetoxMath.isProtectedPackage(it.packageName, protected) }
+                .filter {
+                    (!it.isProtectedFromFreeze || DigitalDetoxMath.isSuspendableSamsungMediaOrBrowser(it.packageName)) &&
+                        !DigitalDetoxMath.isProtectedPackage(it.packageName, protected)
+                }
                 .sortedBy { it.label.lowercase(Locale.ROOT) }
         }.getOrDefault(emptyList())
     }

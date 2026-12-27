@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.focuslock.app.UsageBehaviorMonitor
+import com.focuslock.app.domain.DetoxHomePinStatus
 import com.focuslock.app.domain.DigitalDetoxMath
 import com.focuslock.app.ui.theme.TacticalTokens
 
@@ -52,6 +53,7 @@ internal fun ActiveDetoxBody(
     remainingMs: Long,
     mutedEnabled: Boolean,
     mutedCount: Int,
+    homePinStatus: DetoxHomePinStatus,
     notifAccessGranted: Boolean,
     activeWhitelist: Set<String>,
     atMaxCap: Boolean,
@@ -86,6 +88,15 @@ internal fun ActiveDetoxBody(
                     color = TacticalTokens.TextSecondary,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = homePinStatus.label,
+                    color = if (homePinStatus.isActive) TacticalTokens.AccentReady else TacticalTokens.AccentLocked,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Box(

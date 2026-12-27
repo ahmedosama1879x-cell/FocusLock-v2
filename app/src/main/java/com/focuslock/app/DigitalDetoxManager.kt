@@ -226,7 +226,7 @@ object DigitalDetoxManager {
                 }
                 val nextApplied = LinkedHashSet<String>(applied).apply { addAll(batch.succeededPackages) }
                 if (nextApplied != applied) DigitalDetoxStore.writeSessionAndApplied(appContext, state, nextApplied)
-                if (isOwner && !DigitalDetoxLauncherHelper.isDetoxHomeAliasEnabled(appContext)) {
+                if (isOwner && !DigitalDetoxLauncherHelper.isDetoxHomePinActive(appContext)) {
                     DigitalDetoxLauncherHelper.reassertTemporaryDetoxLauncher(appContext)
                 }
                 DigitalDetoxStore.syncExpiryAlarm(appContext, state.endTimeMs)

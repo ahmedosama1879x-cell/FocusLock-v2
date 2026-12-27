@@ -79,9 +79,26 @@ object DigitalDetoxMath {
         "com.samsung.android.permissioncontroller", "com.samsung.android.honeyboard"
     ) + CALL_AND_EMERGENCY_PACKAGES + CLOCK_AND_ALARM_PACKAGES
 
+    /**
+     * Explicit allow-to-suspend carve-out of user-facing Samsung media/browser apps that share
+     * the `com.sec.android.*` prefix (plus Samsung Video). Core `com.sec.android.*` system
+     * packages (One UI Home, Clock, Camera, Emergency Launcher, daemons) stay strictly protected.
+     */
+    val SUSPENDABLE_SAMSUNG_MEDIA_BROWSER_PACKAGES: Set<String> = setOf(
+        "com.sec.android.gallery3d",
+        "com.sec.android.app.music",
+        "com.sec.android.app.sbrowser",
+        "com.sec.android.app.videoplayer",
+        "com.samsung.android.video"
+    )
+
+    fun isSuspendableSamsungMediaOrBrowser(pkg: String): Boolean =
+        SUSPENDABLE_SAMSUNG_MEDIA_BROWSER_PACKAGES.contains(pkg.trim())
+
     fun isProtectedPackage(pkg: String, extraProtectedPackages: Set<String> = emptySet()): Boolean {
         val trimmed = pkg.trim()
-        if (trimmed.isEmpty() || trimmed.startsWith("com.sec.android.")) return true
+        if (trimmed.isEmpty()) return true
+        if (trimmed.startsWith("com.sec.android.") && !isSuspendableSamsungMediaOrBrowser(trimmed)) return true
         if (STATIC_PROTECTED_PACKAGES.contains(trimmed)) return true
         return extraProtectedPackages.any { it.trim() == trimmed }
     }

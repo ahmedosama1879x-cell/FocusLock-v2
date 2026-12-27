@@ -446,4 +446,97 @@ class DigitalDetoxMathTest {
         assertTrue(staleAliasDecision.shouldLaunchRestoredHome)
         assertTrue(staleAliasDecision.shouldFinish)
     }
+
+    @Test
+    fun competingHomePins_clearsAllLaunchersAndEvaluatesHomePinDiagnostics() {
+        val customLauncher = HomeCandidate("com.minimalist.phone", "com.minimalist.phone.HomeActivity")
+        val focusLauncher = HomeCandidate("com.focus.launcher", "com.focus.launcher.MainActivity")
+        val oneUiHome = HomeCandidate("com.sec.android.app.launcher", "com.sec.android.app.launcher.activities.LauncherActivity")
+        val resolver = HomeCandidate("android", "com.android.internal.app.ResolverActivity")
+        val settingsFallback = HomeCandidate("com.android.settings", "com.android.settings.FallbackHome")
+
+        val toClear = DigitalDetoxLauncherMath.computeCompetingHomePackagesToClear(
+            focusLockPackage = "com.focuslock.app",
+            originalHomeFlattened = "com.minimalist.phone/com.minimalist.phone.HomeActivity",
+            installedHomeCandidates = listOf(customLauncher, focusLauncher, oneUiHome, resolver, settingsFallback),
+            extraPinnedComponents = listOf("com.niagara.launcher/com.niagara.launcher.MainActivity")
+        )
+        assertTrue(toClear.contains("com.focuslock.app"))
+        assertTrue(toClear.contains("com.minimalist.phone"))
+        assertTrue(toClear.contains("com.focus.launcher"))
+        assertTrue(toClear.contains("com.sec.android.app.launcher"))
+        assertTrue(toClear.contains("com.niagara.launcher"))
+        assertFalse(toClear.contains("android"))
+        assertFalse(toClear.contains("com.android.settings"))
+
+        val activePin = DigitalDetoxLauncherMath.evaluateHomePinStatus(
+            HomeCandidate("com.focuslock.app", "com.focuslock.app.DigitalDetoxHomeAlias")
+        )
+        assertTrue(activePin.isActive)
+        assertEquals("HOME PIN: ACTIVE", activePin.label)
+
+        val failedPin = DigitalDetoxLauncherMath.evaluateHomePinStatus(customLauncher)
+        assertFalse(failedPin.isActive)
+        assertEquals("HOME PIN: FAILED (com.minimalist.phone/com.minimalist.phone.HomeActivity)", failedPin.label)
+
+        val unsetPin = DigitalDetoxLauncherMath.evaluateHomePinStatus(null)
+        assertFalse(unsetPin.isActive)
+        assertEquals("HOME PIN: FAILED (unset)", unsetPin.label)
+    }
+
+    @Test
+    fun samsungMediaBrowserCarveOut_suspendsNonWhitelistedAndKeepsCoreSystemProtected() {
+        val installed = setOf(
+            "com.sec.android.gallery3d",
+            "com.sec.android.app.music",
+            "com.sec.android.app.sbrowser",
+            "com.sec.android.app.videoplayer",
+            "com.samsung.android.video",
+            "com.sec.android.app.launcher",
+            "com.sec.android.app.clockpackage",
+            "com.sec.android.app.camera",
+            "com.sec.android.emergencylauncher",
+            "com.sec.android.daemonapp"
+        )
+
+        // Whitelist Samsung Music explicitly; the other 4 Samsung media/browser apps must be suspended
+        val targets = DigitalDetoxMath.computeDetoxTargetsToSuspend(
+            installedUserPackages = installed,
+            protectedPackages = emptySet(),
+            whitelistPackages = setOf("com.sec.android.app.music")
+        )
+        assertEquals(
+            setOf(
+                "com.sec.android.gallery3d",
+                "com.sec.android.app.sbrowser",
+                "com.sec.android.app.videoplayer",
+                "com.samsung.android.video"
+            ),
+            targets
+        )
+
+        // Core com.sec.android.* system packages remain strictly protected
+        assertTrue(DigitalDetoxMath.isProtectedPackage("com.sec.android.app.launcher"))
+        assertTrue(DigitalDetoxMath.isProtectedPackage("com.sec.android.app.clockpackage"))
+        assertTrue(DigitalDetoxMath.isProtectedPackage("com.sec.android.app.camera"))
+        assertTrue(DigitalDetoxMath.isProtectedPackage("com.sec.android.emergencylauncher"))
+        assertTrue(DigitalDetoxMath.isProtectedPackage("com.sec.android.daemonapp"))
+
+        // Auto-unblock at 00:00 releases suspended Samsung media/browser apps cleanly (respecting external locks)
+        val autoUnblock = DigitalDetoxMath.computeDetoxAutoUnblockTargets(
+            appliedDetoxPackages = targets,
+            manualSuspendedPackages = emptySet(),
+            quickBlockActivePackages = emptySet(),
+            scheduleActivePackages = emptySet(),
+            extraExternalLockedPackages = setOf("com.sec.android.app.sbrowser")
+        )
+        assertEquals(
+            setOf(
+                "com.sec.android.gallery3d",
+                "com.sec.android.app.videoplayer",
+                "com.samsung.android.video"
+            ),
+            autoUnblock
+        )
+    }
 }
