@@ -778,6 +778,9 @@ object EmergencyRecoveryManager {
             QuickBlockManager.emergencyClearAll(appContext)
         }
         runCatching {
+            DigitalDetoxManager.emergencyClearAll(appContext)
+        }
+        runCatching {
             UsageBehaviorMonitor.setBingeVelocityArmed(appContext, enabled = false, forceEmergencyClear = true)
         }
         runCatching {

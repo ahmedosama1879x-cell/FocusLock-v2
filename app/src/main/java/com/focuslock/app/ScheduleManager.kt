@@ -55,6 +55,8 @@ object ScheduleManager {
                 .onFailure { Log.w(TAG, "reconcile[$reason]: legacy dark-room suspension cleanup failed", it) }
             runCatching { QuickBlockManager.reconcileActiveQuickBlocks(appContext) }
                 .onFailure { Log.w(TAG, "reconcile[$reason]: quick-block reconcile failed", it) }
+            runCatching { DigitalDetoxManager.reconcile(appContext) }
+                .onFailure { Log.w(TAG, "reconcile[$reason]: digital-detox reconcile failed", it) }
             runCatching { DarkRoomGuardManager.syncLifecycle(appContext) }
                 .onFailure { Log.w(TAG, "reconcile[$reason]: dark-room lifecycle sync failed", it) }
 
@@ -98,7 +100,9 @@ object ScheduleManager {
                         emptySet()
                     }
                     val quickBlockHeldPackages = QuickBlockManager.getActivePackages(appContext)
-                    val protectedFromUnsuspend = manualSuspendedPackages + browserLockHeldPackages + quickBlockHeldPackages
+                    val detoxHeldPackages = DigitalDetoxManager.getActiveOwnedPackages(appContext)
+                    val protectedFromUnsuspend =
+                        manualSuspendedPackages + browserLockHeldPackages + quickBlockHeldPackages + detoxHeldPackages
                     val toUnsuspend = targetPackages - protectedFromUnsuspend
 
                     var unsuspendedCount = 0

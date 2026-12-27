@@ -292,7 +292,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     @Volatile
     private var cachedBootCount: Int = WatchdogPreferences.BOOT_COUNT_UNSET
 
-    private var lastAppliedPackageNames: Set<String> = emptySet()
+    private var lastAppliedPackageNames: Set<String>? = emptySet()
 
     @Volatile
     private var nextQuickBlockExpiryMs: Long = 0L
@@ -308,6 +308,13 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     private var screenStateReceiverRegistered: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val detoxCacheHelper by lazy {
+        DetoxAccessibilityCacheHelper(
+            mainHandler = mainHandler,
+            backgroundExecutor = quickBlockExecutor,
+            onActiveModeChanged = { applyDynamicServiceInfo(force = true) }
+        )
+    }
     private var shieldOverlayView: View? = null
     private var shieldAttached: Boolean = false
     private var nonSettingsDismissScheduled: Boolean = false
@@ -329,8 +336,11 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT ->
-                    checkQuickBlockExpiryIfDue(intent.action ?: "screen_on")
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    val trigger = intent.action ?: "screen_on"
+                    checkQuickBlockExpiryIfDue(trigger)
+                    detoxCacheHelper.checkExpiryIfDue(applicationContext, trigger)
+                }
             }
         }
     }
@@ -359,6 +369,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         cachedBootCount = WatchdogPreferences.getCurrentBootCount(applicationContext)
         val dePrefs = WatchdogPreferences.getDirectBootSharedPreferences(applicationContext)
+        detoxCacheHelper.attach(applicationContext)
         refreshCachedPolicyState(dePrefs, forceUpdateServiceInfo = true)
         registerPrefsListener(dePrefs)
         val qbPrefs = QuickBlockStorageAlarmHelper.getDirectBootSharedPreferences(applicationContext)
@@ -366,19 +377,26 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         registerQuickBlockPrefsListener(qbPrefs)
         registerScreenStateReceiver()
         checkQuickBlockExpiryIfDue("service_connected")
+        detoxCacheHelper.checkExpiryIfDue(applicationContext, "service_connected")
         runCatching { SystemPolicyManager.reconcileInstallLockRestriction(applicationContext) }
         runCatching { AppStoreLockManager.restoreLegacyHeldPackagesIfAny(applicationContext) }
         runCatching { DarkRoomGuardManager.syncLifecycle(applicationContext) }
         Log.i(
             TAG,
-            "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, historyGuard=$historyAccountabilityLockArmed, grayscaleDesired=$grayscaleDesiredEnabled, blockEntire=$overlayBlockEntireScreen, pkgs=${lastAppliedPackageNames.size})"
+            "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, historyGuard=$historyAccountabilityLockArmed, grayscaleDesired=$grayscaleDesiredEnabled, detoxActive=${detoxCacheHelper.isDetoxActiveNow()}, blockEntire=$overlayBlockEntireScreen, pkgs=${lastAppliedPackageNames?.size ?: -1})"
         )
     }
 
     private fun applyDynamicServiceInfo(force: Boolean = false) {
-        val desired = LinkedHashSet<String>(GUARDED_SETTINGS_PACKAGES)
-        if (historyAccountabilityLockArmed) {
-            desired.addAll(HISTORY_GUARDED_PACKAGES)
+        val monitorAllForDetox = detoxCacheHelper.isDetoxActiveNow()
+        val desired: Set<String>? = if (monitorAllForDetox) {
+            null
+        } else {
+            LinkedHashSet<String>(GUARDED_SETTINGS_PACKAGES).apply {
+                if (historyAccountabilityLockArmed) {
+                    addAll(HISTORY_GUARDED_PACKAGES)
+                }
+            }
         }
         if (!force && desired == lastAppliedPackageNames) return
         runCatching {
@@ -393,9 +411,9 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 info.flags = info.flags or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
-                info.packageNames = desired.toTypedArray()
+                info.packageNames = desired?.toTypedArray()
                 serviceInfo = info
-                lastAppliedPackageNames = desired.toSet()
+                lastAppliedPackageNames = desired?.toSet()
             }
         }.onFailure { err ->
             Log.w(TAG, "SettingsGuardAccessibilityService: runtime serviceInfo update failed", err)
@@ -510,6 +528,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         qbPrefs: SharedPreferences,
         allowImmediateRecheck: Boolean = true
     ) {
+        detoxCacheHelper.refreshHigherLocksAsync(applicationContext)
         val expiryMs = runCatching {
             QuickBlockStorageAlarmHelper.readNextExpiryElapsedMs(qbPrefs, cachedBootCount)
         }.getOrDefault(0L)
@@ -623,10 +642,13 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         if (event == null) return
         val topEventType = event.eventType
         if (topEventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            topEventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
-            topEventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            topEventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         ) {
             checkQuickBlockExpiryIfDue("window_event")
+            detoxCacheHelper.onForegroundWindowEvent(applicationContext, event.packageName?.toString())
+        } else if (topEventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            checkQuickBlockExpiryIfDue("window_event")
+            detoxCacheHelper.checkExpiryIfDue(applicationContext, "window_event")
         }
         val watchArmed = watchdogLockArmed
         val overlayArmed = overlayGuardLockArmed
@@ -1628,6 +1650,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         unregisterPrefsListener()
         unregisterQuickBlockPrefsListener()
+        detoxCacheHelper.detach()
         unregisterScreenStateReceiver()
         dismissShieldOverlayImmediate("onUnbind")
         return super.onUnbind(intent)
@@ -1636,6 +1659,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         unregisterPrefsListener()
         unregisterQuickBlockPrefsListener()
+        detoxCacheHelper.detach()
         unregisterScreenStateReceiver()
         runCatching { quickBlockExecutor.shutdownNow() }
         dismissShieldOverlayImmediate("onDestroy")

@@ -140,6 +140,8 @@ internal fun SuspendAppsTab(
     val nightTargetPackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
     val qbStateVersion = QuickBlockManager.stateVersion.collectAsState()
     val quickBlockActivePackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
+    val detoxStateVersion = DigitalDetoxManager.stateVersion.collectAsState()
+    val detoxActivePackagesState = remember { mutableStateOf<Set<String>>(emptySet()) }
 
     LaunchedEffect(appContext, scheduleRefreshTickState.intValue, expandOvernightRequestNonce) {
         nightTargetPackagesState.value = withContext(Dispatchers.IO) {
@@ -153,7 +155,14 @@ internal fun SuspendAppsTab(
         }
     }
 
+    LaunchedEffect(appContext, detoxStateVersion.value, scheduleRefreshTickState.intValue) {
+        detoxActivePackagesState.value = withContext(Dispatchers.IO) {
+            DigitalDetoxManager.getActiveOwnedPackages(appContext)
+        }
+    }
+
     val quickBlockActivePackages = quickBlockActivePackagesState.value
+    val detoxActivePackages = detoxActivePackagesState.value
     fun isQuickBlockOnly(pkg: String): Boolean {
         val suspendKey = CooldownManager.appSuspendLockKey(pkg)
         return quickBlockActivePackages.contains(pkg) &&
@@ -161,14 +170,24 @@ internal fun SuspendAppsTab(
             !pendingCooldowns.containsKey(suspendKey)
     }
 
-    val suspendedCount = remember(apps, quickBlockActivePackages, armedDurations, pendingCooldowns) {
-        apps.count { it.isSuspended && !isQuickBlockOnly(it.packageName) }
+    fun isDetoxOnly(pkg: String): Boolean {
+        val suspendKey = CooldownManager.appSuspendLockKey(pkg)
+        return detoxActivePackages.contains(pkg) &&
+            !quickBlockActivePackages.contains(pkg) &&
+            !armedDurations.containsKey(suspendKey) &&
+            !pendingCooldowns.containsKey(suspendKey)
     }
 
-    val filteredApps = remember(apps, searchQuery, showSuspendedOnly, quickBlockActivePackages, armedDurations, pendingCooldowns) {
+    fun isNonManualAutoOwned(pkg: String): Boolean = isQuickBlockOnly(pkg) || isDetoxOnly(pkg)
+
+    val suspendedCount = remember(apps, quickBlockActivePackages, detoxActivePackages, armedDurations, pendingCooldowns) {
+        apps.count { it.isSuspended && !isNonManualAutoOwned(it.packageName) }
+    }
+
+    val filteredApps = remember(apps, searchQuery, showSuspendedOnly, quickBlockActivePackages, detoxActivePackages, armedDurations, pendingCooldowns) {
         val q = searchQuery.trim().lowercase()
         apps.filter { app ->
-            val matchesFilter = !showSuspendedOnly || (app.isSuspended && !isQuickBlockOnly(app.packageName)) || app.isHidden
+            val matchesFilter = !showSuspendedOnly || (app.isSuspended && !isNonManualAutoOwned(app.packageName)) || app.isHidden
             val matchesQuery = q.isEmpty() ||
                 app.label.lowercase().contains(q) ||
                 app.packageName.lowercase().contains(q)
@@ -188,6 +207,7 @@ internal fun SuspendAppsTab(
         isBrowserLockArmed,
         managedSecondaryBrowserPackages,
         quickBlockActivePackages,
+        detoxActivePackages,
         armedDurations,
         pendingCooldowns
     ) {
@@ -198,7 +218,7 @@ internal fun SuspendAppsTab(
             val browserManaged = isBrowserLockArmed &&
                 managedSecondaryBrowserPackages.contains(app.packageName)
             val hasUserSuspend = app.isSuspended &&
-                !isQuickBlockOnly(app.packageName) &&
+                !isNonManualAutoOwned(app.packageName) &&
                 (!browserManaged || armedDurations.containsKey(suspendKey))
             if (hasUserSuspend && !pendingCooldowns.containsKey(suspendKey)) {
                 count++
@@ -215,6 +235,7 @@ internal fun SuspendAppsTab(
         isBrowserLockArmed,
         managedSecondaryBrowserPackages,
         quickBlockActivePackages,
+        detoxActivePackages,
         armedDurations,
         pendingCooldowns
     ) {
@@ -223,7 +244,7 @@ internal fun SuspendAppsTab(
             val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
             val browserManaged = isBrowserLockArmed &&
                 managedSecondaryBrowserPackages.contains(app.packageName)
-            if ((app.isSuspended && !isQuickBlockOnly(app.packageName) && (!browserManaged || armedDurations.containsKey(suspendKey))) ||
+            if ((app.isSuspended && !isNonManualAutoOwned(app.packageName) && (!browserManaged || armedDurations.containsKey(suspendKey))) ||
                 app.isHidden
             ) {
                 count++
@@ -292,7 +313,7 @@ internal fun SuspendAppsTab(
                 onSelectAllSuspended = {
                     batchSelectModeState.value = true
                     selectedPackagesState.value = apps
-                        .filter { it.isSuspended && !isQuickBlockOnly(it.packageName) }
+                        .filter { it.isSuspended && !isNonManualAutoOwned(it.packageName) }
                         .map { it.packageName }
                         .toSet()
                 },
@@ -445,6 +466,7 @@ internal fun SuspendAppsTab(
                     showSystemBadge = showSystemApps && app.isSystemApp,
                     isNightScheduled = nightTargetPackagesState.value.contains(app.packageName),
                     isQuickBlockManaged = quickBlockActivePackages.contains(app.packageName),
+                    isDetoxManaged = detoxActivePackages.contains(app.packageName),
                     enabled = isDeviceOwner && !isRowBusy,
                     batchSelectMode = batchSelectModeState.value,
                     isBatchSelected = effectiveSelectedPackages.contains(app.packageName),
@@ -794,6 +816,7 @@ private fun VaultAppControlRow(
     showSystemBadge: Boolean,
     isNightScheduled: Boolean,
     isQuickBlockManaged: Boolean,
+    isDetoxManaged: Boolean,
     enabled: Boolean,
     batchSelectMode: Boolean,
     isBatchSelected: Boolean,
@@ -824,9 +847,11 @@ private fun VaultAppControlRow(
     val palette = LocalTacticalPalette.current
     val hasIndependentSuspendSnapshot = armedSuspendMs != null
     val isQuickBlockOnly = isQuickBlockManaged && !hasIndependentSuspendSnapshot && suspendPending == null
+    val isDetoxOnly = isDetoxManaged && !isQuickBlockManaged && !hasIndependentSuspendSnapshot && suspendPending == null
+    val isExternalAutoOnly = isQuickBlockOnly || isDetoxOnly
     val isSuspendLocked = (
         item.isSuspended &&
-            !isQuickBlockOnly &&
+            !isExternalAutoOnly &&
             (!isBrowserLockManaged || hasIndependentSuspendSnapshot)
         ) || suspendPending != null
     val isFreezeLocked = item.isHidden || freezePending != null
@@ -836,7 +861,7 @@ private fun VaultAppControlRow(
     val isManualLock = (
         hasIndependentSuspendSnapshot ||
             isFreezeLocked ||
-            (item.isSuspended && !isBrowserLockManaged && !isNightScheduled && !isQuickBlockManaged)
+            (item.isSuspended && !isBrowserLockManaged && !isNightScheduled && !isQuickBlockManaged && !isDetoxManaged)
         )
 
     val effectiveSuspendMs = CooldownManager.resolveLockDurationMs(
@@ -863,11 +888,11 @@ private fun VaultAppControlRow(
 
     val suspendSwitchEnabled = enabled &&
         suspendPending == null &&
-        !isQuickBlockOnly &&
+        !isExternalAutoOnly &&
         !(item.isSuspended && isBrowserLockManaged) &&
         !(!item.isSuspended && isChromeBlockedByBrowserLock)
 
-    val isHighlighted = item.isHidden || (item.isSuspended && !isQuickBlockOnly) || suspendPending != null || freezePending != null
+    val isHighlighted = item.isHidden || (item.isSuspended && !isExternalAutoOnly) || suspendPending != null || freezePending != null
     val rowMood: HudMood? = when {
         isHighlighted -> HudMood.LOCKED
         isNightScheduled || isChromeBlockedByBrowserLock -> HudMood.FOCUS
@@ -986,7 +1011,15 @@ private fun VaultAppControlRow(
                                 bgColor = TacticalTokens.AccentShield.copy(alpha = 0.14f)
                             )
                         }
-                        if (item.isSuspended && !item.isHidden && !isQuickBlockOnly) {
+                        if (isDetoxOnly && !item.isHidden) {
+                            SuspendStatusPill(
+                                text = "DETOX",
+                                textColor = TacticalTokens.AccentReset,
+                                borderColor = TacticalTokens.AccentReset.copy(alpha = 0.55f),
+                                bgColor = TacticalTokens.AccentReset.copy(alpha = 0.14f)
+                            )
+                        }
+                        if (item.isSuspended && !item.isHidden && !isExternalAutoOnly) {
                             SuspendStatusPill(
                                 text = "SUSPENDED",
                                 textColor = TacticalTokens.AccentLocked,
@@ -1058,7 +1091,7 @@ private fun VaultAppControlRow(
                         }
 
                         Switch(
-                            checked = item.isSuspended && !isQuickBlockOnly,
+                            checked = item.isSuspended && !isExternalAutoOnly,
                             onCheckedChange = onToggleSuspend,
                             enabled = suspendSwitchEnabled
                         )
@@ -1070,6 +1103,14 @@ private fun VaultAppControlRow(
                 Text(
                     text = "Managed by Quick Block — auto-unblocks on expiry",
                     color = TacticalTokens.AccentShield,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+            } else if (isDetoxOnly) {
+                Text(
+                    text = "Managed by Digital Detox — auto-unblocks on expiry",
+                    color = TacticalTokens.AccentReset,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace

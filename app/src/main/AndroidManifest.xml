@@ -51,6 +51,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Full-Screen Digital Detox Overlay & Whitelist Dock -->
+        <activity
+            android:name=".DigitalDetoxOverlayActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
         <!-- Device Owner Receiver -->
         <receiver
             android:name=".DeviceOwnerReceiver"
@@ -109,6 +116,18 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/settings_guard_accessibility_config" />
+        </service>
+
+        <!-- Custom Notification Mute Listener for Digital Detox Mode -->
+        <service
+            android:name=".DetoxNotificationListenerService"
+            android:directBootAware="true"
+            android:exported="true"
+            android:label="@string/detox_notification_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
         </service>
 
     </application>

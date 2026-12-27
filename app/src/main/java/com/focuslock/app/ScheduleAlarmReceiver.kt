@@ -30,6 +30,10 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                             Log.i(QuickBlockManager.TAG, "ScheduleAlarmReceiver: ACTION_QUICK_BLOCK_EXPIRE fired")
                             QuickBlockManager.reconcileActiveQuickBlocks(appContext)
                         }
+                        DigitalDetoxManager.ACTION_DIGITAL_DETOX_EXPIRE -> {
+                            Log.i(DigitalDetoxManager.TAG, "ScheduleAlarmReceiver: ACTION_DIGITAL_DETOX_EXPIRE fired")
+                            DigitalDetoxManager.reconcile(appContext)
+                        }
                         DarkRoomEnforcementHelper.ACTION_DARK_ROOM_SUSPEND_EXPIRE ->
                             DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "legacy_alarm_expire")
                         else ->

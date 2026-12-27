@@ -83,6 +83,7 @@ import androidx.lifecycle.lifecycleScope
 import com.focuslock.app.domain.PrivateDnsMode
 import com.focuslock.app.ui.BehaviorGuardSection
 import com.focuslock.app.ui.CockpitOverviewSection
+import com.focuslock.app.ui.DigitalDetoxCard
 import com.focuslock.app.ui.QuickBlockSection
 import com.focuslock.app.ui.SelfUpdatePanel
 import com.focuslock.app.ui.ShieldsControlSection
@@ -260,6 +261,7 @@ class MainActivity : ComponentActivity() {
         runCatching { DarkRoomGuardManager.syncLifecycle(applicationContext) }
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { QuickBlockManager.reconcileActiveQuickBlocks(applicationContext) }
+            runCatching { DigitalDetoxManager.reconcile(applicationContext) }
         }
     }
 
@@ -914,6 +916,7 @@ private fun reconcileSuspendLocksOnIo(
     val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
     val quickBlockOwned = QuickBlockManager.getActivePackages(appContext) +
         QuickBlockManager.getAppliedPackages(appContext)
+    val detoxOwned = DigitalDetoxManager.getActiveOwnedPackages(appContext)
     val scheduleOwned = if (WatchdogPreferences.isScheduleAppliedActiveDirectBoot(appContext)) {
         WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext)
     } else {
@@ -925,7 +928,7 @@ private fun reconcileSuspendLocksOnIo(
 
     // Upgrade backfill (zero lockout surprise): pre-Patch-2 suspended/hidden apps default to 30s.
     // Never backfill packages owned exclusively by Browser Lock, QuickBlock (incl. Dark-Room 15m),
-    // or Overnight Schedule into Shields manual userSuspendedPackages / CooldownManager keys.
+    // Digital Detox, or Overnight Schedule into Shields manual userSuspendedPackages / CooldownManager keys.
     for (app in loadedApps) {
         if (app.isSuspended) {
             val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
@@ -935,8 +938,9 @@ private fun reconcileSuspendLocksOnIo(
                 (browserManagedPkgs.contains(app.packageName) || browserOwnedSuspended.contains(app.packageName)) &&
                 !hasManualRecord
             val exclusivelyQuickBlockOwned = quickBlockOwned.contains(app.packageName) && !hasManualRecord
+            val exclusivelyDetoxOwned = detoxOwned.contains(app.packageName) && !hasManualRecord
             val exclusivelyScheduleOwned = scheduleOwned.contains(app.packageName) && !hasManualRecord
-            if (!exclusivelyBrowserOwned && !exclusivelyQuickBlockOwned && !exclusivelyScheduleOwned) {
+            if (!exclusivelyBrowserOwned && !exclusivelyQuickBlockOwned && !exclusivelyDetoxOwned && !exclusivelyScheduleOwned) {
                 if (!CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)) {
                     CooldownManager.recordArmedDuration(
                         appContext,
@@ -1641,6 +1645,7 @@ private fun FocusLockApp(
         jobHolder.appsRefreshJob = scope.launch {
             val (apps, browserStatus, timerSnapshot) = withContext(Dispatchers.IO) {
                 runCatching { QuickBlockManager.reconcileActiveQuickBlocks(appContext) }
+                runCatching { DigitalDetoxManager.reconcile(appContext) }
                 val loaded = AppSuspensionManager.loadApps(appContext, includeSystem = includeSystem)
                 val browserDns = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
                 reconcileSuspendLocksOnIo(appContext, loaded, browserDns)
@@ -4145,6 +4150,15 @@ private fun WatchdogTab(
                 installedApps = installedApps,
                 isBrowserLockArmed = isBrowserLockArmed,
                 onQuickBlockReconciled = onQuickBlockReconciled
+            )
+        }
+
+        item(key = "digital_detox_section") {
+            DigitalDetoxCard(
+                context = LocalContext.current,
+                isDeviceOwner = isDeviceOwner,
+                installedApps = installedApps,
+                onDetoxReconciled = onQuickBlockReconciled
             )
         }
 

@@ -175,6 +175,10 @@ internal object QuickBlockStorageAlarmHelper {
             addReason(WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext), "oem_escape_lock")
             addReason(WatchdogPreferences.getOemEscapeSelectedPackagesDirectBoot(appContext), "oem_escape_lock")
         }
+        val detoxOwned = runCatching { DigitalDetoxManager.getActiveOwnedPackages(appContext) }.getOrDefault(emptySet())
+        if (detoxOwned.isNotEmpty()) {
+            addReason(detoxOwned, "digital_detox")
+        }
         return reasons
     }
 

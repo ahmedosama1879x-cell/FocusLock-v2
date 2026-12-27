@@ -86,6 +86,8 @@ object DarkRoomGuardManager {
 
     private val tickRunnable = Runnable { appContextRef?.let { scheduleBackgroundEval(it) } }
 
+    fun isWarningActive(): Boolean = guardState.phase == DarkRoomGuardPhase.WARNING
+
     fun getStatus(context: Context): DarkRoomGuardStatus {
         val appContext = context.applicationContext
         val armed = WatchdogPreferences.isDarkRoomGuardEnabledDirectBoot(appContext)

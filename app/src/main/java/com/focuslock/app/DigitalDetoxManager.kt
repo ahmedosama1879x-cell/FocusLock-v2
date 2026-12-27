@@ -1,0 +1,285 @@
+package com.focuslock.app
+
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import com.focuslock.app.domain.DigitalDetoxMath
+import com.focuslock.app.domain.DigitalDetoxSessionState
+import kotlinx.coroutines.flow.StateFlow
+
+data class DigitalDetoxActionResult(
+    val applied: Boolean,
+    val session: DigitalDetoxSessionState,
+    val suspendedCount: Int = 0,
+    val unsuspendedCount: Int = 0,
+    val preservedExternalCount: Int = 0,
+    val failedCount: Int = 0,
+    val message: String
+)
+
+/**
+ * Direct-Boot-safe Digital Detox Mode runtime manager.
+ *
+ * - Enforces strict Union-of-Locks (`ManualShield || QuickBlock || Schedule || DetoxNonWhitelisted`).
+ * - Routes all DPM suspension/unsuspension strictly through [AppSuspensionManager.applyDpmSuspensionOnly].
+ * - Zero-Mercy once active: no on-device early cancel; additive extend capped at 24h; tightening-only edits.
+ * - Survives reboots via Direct-Boot wall-clock persistence and auto-unblocks cleanly on `00:00`.
+ */
+object DigitalDetoxManager {
+
+    const val TAG = "FocusLockDetox"
+    const val ACTION_DIGITAL_DETOX_EXPIRE = "com.focuslock.app.action.DIGITAL_DETOX_EXPIRE"
+
+    val stateVersion: StateFlow<Long>
+        get() = DigitalDetoxStore.stateVersion
+
+    private val managerLock = Any()
+
+    fun getSessionState(context: Context): DigitalDetoxSessionState =
+        DigitalDetoxStore.readSessionState(context.applicationContext)
+
+    fun getSavedConfig(context: Context): DigitalDetoxConfig =
+        DigitalDetoxStore.readConfig(context.applicationContext)
+
+    fun isActive(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean =
+        DigitalDetoxMath.isActiveAt(getSessionState(context), nowMs)
+
+    fun getAppliedPackages(context: Context): Set<String> =
+        DigitalDetoxStore.readAppliedPackages(context.applicationContext)
+
+    fun getActiveOwnedPackages(context: Context, nowMs: Long = System.currentTimeMillis()): Set<String> {
+        val appContext = context.applicationContext
+        val state = DigitalDetoxStore.readSessionState(appContext)
+        return if (DigitalDetoxMath.isActiveAt(state, nowMs)) DigitalDetoxStore.readAppliedPackages(appContext) else emptySet()
+    }
+
+    fun getLockSourcesSnapshot(context: Context): DetoxLockSources =
+        DigitalDetoxStore.collectLockSources(context.applicationContext)
+
+    fun getEffectiveWhitelistPackages(context: Context, nowMs: Long = System.currentTimeMillis()): Set<String> {
+        val appContext = context.applicationContext
+        val state = DigitalDetoxStore.readSessionState(appContext)
+        if (!DigitalDetoxMath.isActiveAt(state, nowMs)) return emptySet()
+        val locks = DigitalDetoxStore.collectLockSources(appContext)
+        return DigitalDetoxMath.computeEffectiveWhitelistDockPackages(
+            state.whitelistPackages, locks.manualSuspendedPackages,
+            locks.quickBlockActivePackages, locks.scheduleActivePackages
+        )
+    }
+
+    fun saveConfig(
+        context: Context,
+        whitelistPackages: Set<String>,
+        allowedNotificationPackages: Set<String>,
+        muteNotificationsEnabled: Boolean,
+        allowedNotificationsCustomized: Boolean
+    ): DigitalDetoxConfig {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            val session = DigitalDetoxStore.readSessionState(appContext)
+            val active = DigitalDetoxMath.isActiveAt(session, System.currentTimeMillis())
+            val safeWhitelist = DigitalDetoxMath.applyMidSessionWhitelistEdit(
+                if (active) session.whitelistPackages else whitelistPackages, whitelistPackages, active
+            )
+            val effectiveNotifs = if (allowedNotificationsCustomized) {
+                allowedNotificationPackages.mapNotNullTo(LinkedHashSet()) { it.trim().takeIf { s -> s.isNotEmpty() } }
+            } else {
+                safeWhitelist
+            }
+            val cfg = DigitalDetoxConfig(safeWhitelist, effectiveNotifs, muteNotificationsEnabled, allowedNotificationsCustomized)
+            DigitalDetoxStore.writeConfig(appContext, cfg)
+            DigitalDetoxStore.notifyStateChanged()
+            return cfg
+        }
+    }
+
+    fun startDetoxSession(
+        context: Context,
+        durationMs: Long,
+        whitelist: Set<String>,
+        allowedNotifPackages: Set<String>,
+        muteEnabled: Boolean
+    ): DigitalDetoxActionResult {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            val nowMs = System.currentTimeMillis()
+            val existing = DigitalDetoxStore.readSessionState(appContext)
+            if (DigitalDetoxMath.isActiveAt(existing, nowMs)) {
+                return DigitalDetoxActionResult(false, existing, message = "Digital Detox is already active — use +Extend to add time.")
+            }
+            if (!AppSuspensionManager.isDeviceOwner(appContext)) {
+                return DigitalDetoxActionResult(false, existing, message = "FocusLock is not set as Device Owner.")
+            }
+
+            val locks = DigitalDetoxStore.collectLockSources(appContext)
+            val cleanWhitelist = DigitalDetoxMath.computeEffectiveWhitelistDockPackages(
+                whitelist, locks.manualSuspendedPackages, locks.quickBlockActivePackages, locks.scheduleActivePackages
+            )
+            val cleanNotifs = allowedNotifPackages.mapNotNullTo(LinkedHashSet()) { it.trim().takeIf { s -> s.isNotEmpty() } }
+            val clampedDurationMs = DigitalDetoxMath.clampInitialDurationMs(durationMs)
+            val endMs = nowMs + clampedDurationMs
+            val nextSession = DigitalDetoxSessionState(
+                active = true, startTimeMs = nowMs, endTimeMs = endMs,
+                whitelistPackages = cleanWhitelist, allowedNotificationPackages = cleanNotifs,
+                muteNotificationsEnabled = muteEnabled, mutedNotificationCount = 0
+            )
+
+            val installedUser = DigitalDetoxStore.collectLaunchableUserPackages(appContext)
+            val protected = DigitalDetoxStore.collectDynamicProtectedPackages(appContext)
+            val targets = DigitalDetoxMath.computeDetoxTargetsToSuspend(installedUser, protected, cleanWhitelist)
+            val batch = AppSuspensionManager.applyDpmSuspensionOnly(appContext, targets, suspended = true)
+            val appliedPackages = LinkedHashSet<String>(DigitalDetoxStore.readAppliedPackages(appContext)).apply {
+                addAll(batch.succeededPackages)
+            }
+
+            val prevCfg = DigitalDetoxStore.readConfig(appContext)
+            DigitalDetoxStore.writeConfig(appContext, prevCfg.copy(cleanWhitelist, cleanNotifs, muteEnabled))
+            DigitalDetoxStore.writeSessionAndApplied(appContext, nextSession, appliedPackages)
+            DigitalDetoxStore.syncExpiryAlarm(appContext, endMs)
+            DigitalDetoxStore.notifyStateChanged()
+
+            Log.i(TAG, "startDetoxSession: durationMs=$clampedDurationMs, whitelist=${cleanWhitelist.size}, suspended=${batch.succeededPackages.size}, failed=${batch.failedPackages.size}, mute=$muteEnabled")
+            return DigitalDetoxActionResult(
+                applied = true, session = nextSession,
+                suspendedCount = batch.succeededPackages.size, failedCount = batch.failedPackages.size,
+                message = "Digital Detox active (${batch.succeededPackages.size} apps locked, ${cleanWhitelist.size} whitelisted)."
+            )
+        }
+    }
+
+    fun extendDetoxSession(context: Context, deltaMs: Long): DigitalDetoxActionResult {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            val nowMs = System.currentTimeMillis()
+            val current = DigitalDetoxStore.readSessionState(appContext)
+            if (!DigitalDetoxMath.isActiveAt(current, nowMs)) {
+                return DigitalDetoxActionResult(false, current, message = "No active Digital Detox session to extend.")
+            }
+            val nextEndMs = DigitalDetoxMath.extendDetoxEndMs(current.endTimeMs, nowMs, deltaMs)
+            val updated = current.copy(endTimeMs = nextEndMs)
+            DigitalDetoxStore.writeSessionState(appContext, updated)
+            DigitalDetoxStore.syncExpiryAlarm(appContext, nextEndMs)
+            DigitalDetoxStore.notifyStateChanged()
+            Log.i(TAG, "extendDetoxSession: +${deltaMs}ms -> endTimeMs=$nextEndMs")
+            return DigitalDetoxActionResult(true, updated, message = "Extended Detox (+${CooldownManager.formatDurationShort(deltaMs)}).")
+        }
+    }
+
+    fun removeWhitelistPackageMidSession(context: Context, packageName: String): DigitalDetoxActionResult {
+        val appContext = context.applicationContext
+        val pkg = packageName.trim()
+        synchronized(managerLock) {
+            val current = DigitalDetoxStore.readSessionState(appContext)
+            if (!DigitalDetoxMath.isActiveAt(current, System.currentTimeMillis())) {
+                return DigitalDetoxActionResult(false, current, message = "Digital Detox is not active.")
+            }
+            if (pkg.isEmpty() || pkg !in current.whitelistPackages) {
+                return DigitalDetoxActionResult(false, current, message = "Package is not on the active whitelist.")
+            }
+            val tightened = DigitalDetoxMath.applyMidSessionWhitelistEdit(current.whitelistPackages, current.whitelistPackages - pkg, true)
+            val updated = current.copy(whitelistPackages = tightened)
+            val toSuspend = DigitalDetoxMath.computeDetoxTargetsToSuspend(
+                setOf(pkg), DigitalDetoxStore.collectDynamicProtectedPackages(appContext), tightened
+            )
+            val batch = if (AppSuspensionManager.isDeviceOwner(appContext)) {
+                AppSuspensionManager.applyDpmSuspensionOnly(appContext, toSuspend, suspended = true)
+            } else {
+                DpmSuspensionBatchResult(isDeviceOwner = false)
+            }
+            val nextApplied = LinkedHashSet<String>(DigitalDetoxStore.readAppliedPackages(appContext)).apply {
+                addAll(batch.succeededPackages)
+            }
+            DigitalDetoxStore.writeSessionAndApplied(appContext, updated, nextApplied)
+            DigitalDetoxStore.notifyStateChanged()
+            Log.i(TAG, "removeWhitelistPackageMidSession: removed $pkg (suspended=${batch.succeededPackages.size})")
+            return DigitalDetoxActionResult(
+                applied = true, session = updated,
+                suspendedCount = batch.succeededPackages.size, failedCount = batch.failedPackages.size,
+                message = "Removed from whitelist and locked until Detox ends."
+            )
+        }
+    }
+
+    fun reconcile(context: Context, nowMs: Long = System.currentTimeMillis()): DigitalDetoxActionResult {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            val state = DigitalDetoxStore.readSessionState(appContext)
+            val applied = DigitalDetoxStore.readAppliedPackages(appContext)
+            if (!state.active && applied.isEmpty()) {
+                return DigitalDetoxActionResult(false, state, message = "Digital Detox idle")
+            }
+
+            val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
+            val protected = DigitalDetoxStore.collectDynamicProtectedPackages(appContext)
+            if (DigitalDetoxMath.isActiveAt(state, nowMs)) {
+                val installedUser = DigitalDetoxStore.collectLaunchableUserPackages(appContext)
+                val targets = DigitalDetoxMath.computeDetoxTargetsToSuspend(installedUser, protected, state.whitelistPackages)
+                val batch = if (isOwner) {
+                    AppSuspensionManager.applyDpmSuspensionOnly(appContext, targets, suspended = true)
+                } else {
+                    DpmSuspensionBatchResult(isDeviceOwner = false)
+                }
+                val nextApplied = LinkedHashSet<String>(applied).apply { addAll(batch.succeededPackages) }
+                if (nextApplied != applied) DigitalDetoxStore.writeSessionAndApplied(appContext, state, nextApplied)
+                DigitalDetoxStore.syncExpiryAlarm(appContext, state.endTimeMs)
+                DigitalDetoxStore.notifyStateChanged()
+                Log.i(TAG, "reconcile[active]: re-asserted=${batch.succeededPackages.size}, totalApplied=${nextApplied.size}")
+                return DigitalDetoxActionResult(true, state, suspendedCount = batch.succeededPackages.size, failedCount = batch.failedPackages.size, message = "Digital Detox active")
+            }
+
+            val locks = DigitalDetoxStore.collectLockSources(appContext)
+            val toUnsuspend = DigitalDetoxMath.computeDetoxAutoUnblockTargets(
+                applied, locks.manualSuspendedPackages, locks.quickBlockActivePackages,
+                locks.scheduleActivePackages, locks.extraExternalLockedPackages, protected
+            )
+            val preservedCount = (applied - toUnsuspend).size
+            val batch = if (isOwner) {
+                AppSuspensionManager.applyDpmSuspensionOnly(appContext, toUnsuspend, suspended = false)
+            } else {
+                DpmSuspensionBatchResult(isDeviceOwner = false)
+            }
+            val clearedSession = DigitalDetoxSessionState(muteNotificationsEnabled = state.muteNotificationsEnabled)
+            DigitalDetoxStore.writeSessionAndApplied(appContext, clearedSession, batch.failedPackages)
+            DigitalDetoxStore.cancelExpiryAlarm(appContext)
+            DigitalDetoxStore.notifyStateChanged()
+            Log.i(TAG, "reconcile[expired]: autoUnsuspended=${batch.succeededPackages.size}, preservedExternal=$preservedCount, failed=${batch.failedPackages.size}")
+            return DigitalDetoxActionResult(
+                applied = true, session = clearedSession,
+                unsuspendedCount = batch.succeededPackages.size, preservedExternalCount = preservedCount,
+                failedCount = batch.failedPackages.size,
+                message = "Digital Detox ended — auto-unblocked ${batch.succeededPackages.size} app(s)."
+            )
+        }
+    }
+
+    fun recordMutedNotification(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            val state = DigitalDetoxStore.readSessionState(appContext)
+            if (!DigitalDetoxMath.isActiveAt(state, nowMs) || !state.muteNotificationsEnabled) return
+            DigitalDetoxStore.writeSessionState(appContext, state.copy(mutedNotificationCount = (state.mutedNotificationCount + 1).coerceAtLeast(1)))
+            DigitalDetoxStore.notifyStateChanged()
+        }
+    }
+
+    fun emergencyClearAll(context: Context): DigitalDetoxActionResult {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            val state = DigitalDetoxStore.readSessionState(appContext)
+            DigitalDetoxStore.writeSessionState(appContext, state.copy(active = true, endTimeMs = 1L))
+            val result = reconcile(appContext, nowMs = System.currentTimeMillis())
+            Log.i(TAG, "emergencyClearAll: unsuspended=${result.unsuspendedCount}, preserved=${result.preservedExternalCount}")
+            return result
+        }
+    }
+
+    fun launchOverlayActivity(context: Context) {
+        val appContext = context.applicationContext
+        runCatching {
+            val intent = Intent(appContext, DigitalDetoxOverlayActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+            appContext.startActivity(intent)
+        }.onFailure { Log.w(TAG, "Failed launching DigitalDetoxOverlayActivity", it) }
+    }
+}
