@@ -651,6 +651,17 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         if (!isWindowEvent && !isClickEvent) return
 
+        if (isStateChanged) {
+            detoxCacheHelper.checkExpiryIfDue(applicationContext, "window_event")
+            if (DetoxGuardFastPathMath.shouldBlockSettingsDuringDetox(eventPkg, detoxCacheHelper.isDetoxActiveNow())) {
+                triggerGuardBounce(
+                    MatchDecision("detox_settings_lock:${eventPkg.orEmpty()}", false, "detox_active_settings_locked"),
+                    bypassThrottle = true, pressBackFirst = false
+                )
+                return
+            }
+        }
+
         val watchArmed = watchdogLockArmed
         val overlayArmed = overlayGuardLockArmed
         val historyArmed = historyAccountabilityLockArmed

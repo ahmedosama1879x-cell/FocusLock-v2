@@ -539,4 +539,43 @@ class DigitalDetoxMathTest {
             autoUnblock
         )
     }
+
+    @Test
+    fun samsungMyFilesAndGalaxyStore_suspendableUnlessWhitelistedAndSettingsRemainsProtected() {
+        val installed = setOf(
+            "com.sec.android.app.myfiles",
+            "com.sec.android.app.samsungapps",
+            "com.android.settings",
+            "com.sec.android.app.launcher"
+        )
+        val targetsWithoutWhitelist = DigitalDetoxMath.computeDetoxTargetsToSuspend(
+            installedUserPackages = installed,
+            protectedPackages = emptySet(),
+            whitelistPackages = emptySet()
+        )
+        assertEquals(
+            setOf("com.sec.android.app.myfiles", "com.sec.android.app.samsungapps"),
+            targetsWithoutWhitelist
+        )
+        assertTrue(DigitalDetoxMath.isProtectedPackage("com.android.settings"))
+        assertTrue(DigitalDetoxMath.isProtectedPackage("com.sec.android.app.launcher"))
+
+        val targetsWithMyFilesWhitelisted = DigitalDetoxMath.computeDetoxTargetsToSuspend(
+            installedUserPackages = installed,
+            protectedPackages = emptySet(),
+            whitelistPackages = setOf("com.sec.android.app.myfiles")
+        )
+        assertEquals(setOf("com.sec.android.app.samsungapps"), targetsWithMyFilesWhitelisted)
+
+        val autoUnblock = DigitalDetoxMath.computeDetoxAutoUnblockTargets(
+            appliedDetoxPackages = targetsWithoutWhitelist,
+            manualSuspendedPackages = emptySet(),
+            quickBlockActivePackages = emptySet(),
+            scheduleActivePackages = emptySet()
+        )
+        assertEquals(
+            setOf("com.sec.android.app.myfiles", "com.sec.android.app.samsungapps"),
+            autoUnblock
+        )
+    }
 }

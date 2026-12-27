@@ -29,6 +29,11 @@ object DetoxGuardFastPathMath {
         "com.samsung.accessibility"
     )
 
+    val DETOX_BLOCKED_SETTINGS_PACKAGES: Set<String> = setOf(
+        "com.android.settings",
+        "com.samsung.accessibility"
+    )
+
     val GUARDED_CONTENT_PACKAGES: Set<String> = ACCESSIBILITY_SETTINGS_PACKAGES + setOf(
         "com.samsung.android.lool",
         "com.android.packageinstaller",
@@ -87,6 +92,19 @@ object DetoxGuardFastPathMath {
         "apps with usage access",
         "allow usage tracking"
     )
+
+    /**
+     * Priority-0 Detox Settings block: while Digital Detox is active, immediately bounce
+     * `com.android.settings` and `com.samsung.accessibility` back to Home (`.DigitalDetoxHomeAlias`)
+     * without touching `com.android.systemui` (Quick Settings toggles remain usable).
+     */
+    fun shouldBlockSettingsDuringDetox(
+        packageName: String?,
+        detoxActive: Boolean
+    ): Boolean {
+        if (!detoxActive || packageName.isNullOrBlank()) return false
+        return DETOX_BLOCKED_SETTINGS_PACKAGES.contains(packageName.trim())
+    }
 
     /**
      * Fast-path filter for `TYPE_WINDOW_CONTENT_CHANGED`: returns `false` immediately for any

@@ -50,7 +50,8 @@ internal class DetoxAccessibilityCacheHelper(
         }
     }
 
-    fun isDetoxActiveNow(): Boolean = detoxActive && detoxEndTimeMs > System.currentTimeMillis()
+    fun isDetoxActiveNow(nowMs: Long = System.currentTimeMillis()): Boolean =
+        detoxActive && detoxEndTimeMs > nowMs
 
     fun attach(context: Context) {
         val appContext = context.applicationContext

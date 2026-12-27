@@ -89,7 +89,9 @@ object DigitalDetoxMath {
         "com.sec.android.app.music",
         "com.sec.android.app.sbrowser",
         "com.sec.android.app.videoplayer",
-        "com.samsung.android.video"
+        "com.samsung.android.video",
+        "com.sec.android.app.myfiles",
+        "com.sec.android.app.samsungapps"
     )
 
     fun isSuspendableSamsungMediaOrBrowser(pkg: String): Boolean =

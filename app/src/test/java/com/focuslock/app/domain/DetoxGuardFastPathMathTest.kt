@@ -184,4 +184,20 @@ class DetoxGuardFastPathMathTest {
         assertTrue(DetoxGuardFastPathMath.shouldThrottleSettingsContentScan(10_100L, 10_000L))
         assertFalse(DetoxGuardFastPathMath.shouldThrottleSettingsContentScan(10_250L, 10_000L))
     }
+
+    @Test
+    fun detoxActiveSettingsBlock_bouncesSettingsAndAccessibilityButNeverSystemUi() {
+        // Active Detox immediately blocks com.android.settings and com.samsung.accessibility
+        assertTrue(DetoxGuardFastPathMath.shouldBlockSettingsDuringDetox("com.android.settings", detoxActive = true))
+        assertTrue(DetoxGuardFastPathMath.shouldBlockSettingsDuringDetox("com.samsung.accessibility", detoxActive = true))
+
+        // Quick Settings (SystemUI) is NEVER bounced during Detox
+        assertFalse(DetoxGuardFastPathMath.shouldBlockSettingsDuringDetox("com.android.systemui", detoxActive = true))
+        assertFalse(DetoxGuardFastPathMath.shouldBlockSettingsDuringDetox("com.focuslock.app", detoxActive = true))
+        assertFalse(DetoxGuardFastPathMath.shouldBlockSettingsDuringDetox(null, detoxActive = true))
+
+        // Once Detox expires (detoxActive = false), Settings is allowed normally (subject to standard Protected Settings rules)
+        assertFalse(DetoxGuardFastPathMath.shouldBlockSettingsDuringDetox("com.android.settings", detoxActive = false))
+        assertFalse(DetoxGuardFastPathMath.shouldBlockSettingsDuringDetox("com.samsung.accessibility", detoxActive = false))
+    }
 }
