@@ -85,7 +85,7 @@ object DigitalDetoxLauncherHelper {
         )
 
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
-        val admin = DeviceOwnerReceiver.getComponentName(appContext)
+        val admin = ComponentName(appContext, DeviceOwnerReceiver::class.java)
         val isOwner = dpm != null && runCatching { dpm.isDeviceOwnerApp(appContext.packageName) }.getOrDefault(false)
 
         if (plan.clearFocusLockPreferred && isOwner && dpm != null) {
@@ -145,7 +145,7 @@ object DigitalDetoxLauncherHelper {
             return false to "Launcher Lock owns Focus Launcher — unlock Launcher Lock first."
         }
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
-        val admin = DeviceOwnerReceiver.getComponentName(appContext)
+        val admin = ComponentName(appContext, DeviceOwnerReceiver::class.java)
         if (dpm == null || !runCatching { dpm.isDeviceOwnerApp(appContext.packageName) }.getOrDefault(false)) {
             return false to "FocusLock is not set as Device Owner."
         }
@@ -181,7 +181,7 @@ object DigitalDetoxLauncherHelper {
         val dpm = appContext.getSystemService(DevicePolicyManager::class.java) ?: return false
         if (!runCatching { dpm.isDeviceOwnerApp(appContext.packageName) }.getOrDefault(false)) return false
         val alias = getDetoxHomeAliasComponent(appContext)
-        val admin = DeviceOwnerReceiver.getComponentName(appContext)
+        val admin = ComponentName(appContext, DeviceOwnerReceiver::class.java)
         return runCatching {
             appContext.packageManager.setComponentEnabledSetting(
                 alias, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP
