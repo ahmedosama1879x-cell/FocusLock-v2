@@ -27,6 +27,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.focuslock.app.domain.DetoxGuardFastPathMath
 import com.focuslock.app.domain.FastPathAction
 import com.focuslock.app.domain.GoogleAppGuardAction
 import com.focuslock.app.domain.GoogleAppGuardMath
@@ -359,6 +360,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
     private var lastSettingsActivityClass: String = ""
     private var lastSettingsClassUpdatedElapsedMs: Long = 0L
     private var lastBounceElapsedMs: Long = 0L
+    private var lastSettingsContentScanElapsedMs: Long = 0L
     private val lastHistoryAppClass = HashMap<String, String>(4)
     private val lastHistoryAppClassUpdatedMs = HashMap<String, Long>(4)
     private var lastHistoryAppBounceElapsedMs: Long = 0L
@@ -640,143 +642,129 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        val topEventType = event.eventType
-        if (topEventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            topEventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        ) {
-            checkQuickBlockExpiryIfDue("window_event")
-            detoxCacheHelper.onForegroundWindowEvent(applicationContext, event.packageName?.toString())
-        } else if (topEventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            checkQuickBlockExpiryIfDue("window_event")
-            detoxCacheHelper.checkExpiryIfDue(applicationContext, "window_event")
-        }
-        val watchArmed = watchdogLockArmed
-        val overlayArmed = overlayGuardLockArmed
-        val historyArmed = historyAccountabilityLockArmed
-        val grayscaleLocked = isGrayscaleCoreLockedNow()
-        if (!watchArmed && !overlayArmed && !historyArmed && !grayscaleLocked) {
-            if (shieldAttached) {
-                dismissShieldOverlayImmediate("locks_inactive_event")
-            }
-            return
-        }
-
-        val selfPkg = packageName
-        val eventPkg = event.packageName?.toString()
-        if (eventPkg == selfPkg) {
-            if (shieldAttached) {
-                scheduleShieldDismissAfterNonSettings()
-            }
-            return
-        }
-
         val eventType = event.eventType
+        val eventPkg = event.packageName?.toString()
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            !DetoxGuardFastPathMath.shouldProcessContentChangedEvent(
+                eventPkg, historyAccountabilityLockArmed, HISTORY_GUARDED_PACKAGES
+            )
+        ) {
+            return
+        }
         val isClickEvent = eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
-        val isWindowEvent = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+        val isStateChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val isWindowEvent = isStateChanged ||
             eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
             eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         if (!isWindowEvent && !isClickEvent) return
 
-        if (eventPkg != null && HISTORY_GUARDED_PACKAGES.contains(eventPkg)) {
-            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                lastSettingsPackage = null
-                lastSettingsActivityClass = ""
-                lastSettingsClassUpdatedElapsedMs = 0L
-                if (shieldAttached) {
-                    scheduleShieldDismissAfterNonSettings()
-                }
-            }
-            if (historyArmed && isWindowEvent) {
-                handleHistoryGuardedAppEvent(event, eventPkg, eventType)
-            }
-            return
-        }
-
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPkg != null) {
-            lastHistoryAppClass.clear()
-            lastHistoryAppClassUpdatedMs.clear()
-        }
+        val watchArmed = watchdogLockArmed
+        val overlayArmed = overlayGuardLockArmed
+        val historyArmed = historyAccountabilityLockArmed
+        val grayscaleLocked = isGrayscaleCoreLockedNow()
+        var guardBounced = false
 
         if (!watchArmed && !overlayArmed && !historyArmed && !grayscaleLocked) {
-            if (shieldAttached) {
-                dismissShieldOverlayImmediate("settings_locks_inactive_event")
-            }
-            return
+            if (shieldAttached) dismissShieldOverlayImmediate("locks_inactive_event")
+        } else {
+            guardBounced = dispatchProtectedGuards(
+                event, eventType, eventPkg, isClickEvent, isStateChanged, isWindowEvent,
+                watchArmed, overlayArmed, historyArmed, grayscaleLocked
+            )
         }
 
+        if (isStateChanged) {
+            checkQuickBlockExpiryIfDue("window_event")
+            if (guardBounced) {
+                detoxCacheHelper.resetRedirectDebounce()
+            } else {
+                detoxCacheHelper.onForegroundWindowEvent(applicationContext, eventPkg)
+            }
+        } else if (eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            checkQuickBlockExpiryIfDue("window_event")
+            detoxCacheHelper.checkExpiryIfDue(applicationContext, "window_event")
+        }
+    }
+
+    private fun dispatchProtectedGuards(
+        event: AccessibilityEvent, eventType: Int, eventPkg: String?, isClickEvent: Boolean,
+        isStateChanged: Boolean, isWindowEvent: Boolean, watchArmed: Boolean,
+        overlayArmed: Boolean, historyArmed: Boolean, grayscaleLocked: Boolean
+    ): Boolean {
+        val selfPkg = packageName
+        if (eventPkg == selfPkg) {
+            if (shieldAttached) scheduleShieldDismissAfterNonSettings()
+            return false
+        }
+        if (eventPkg != null && HISTORY_GUARDED_PACKAGES.contains(eventPkg)) {
+            if (isStateChanged) {
+                lastSettingsPackage = null; lastSettingsActivityClass = ""; lastSettingsClassUpdatedElapsedMs = 0L
+                if (shieldAttached) scheduleShieldDismissAfterNonSettings()
+            }
+            if (historyArmed && isWindowEvent) handleHistoryGuardedAppEvent(event, eventPkg, eventType)
+            return false
+        }
+        if (isStateChanged && eventPkg != null) {
+            lastHistoryAppClass.clear(); lastHistoryAppClassUpdatedMs.clear()
+        }
         if (eventPkg != null && !GUARDED_SETTINGS_PACKAGES.contains(eventPkg)) {
-            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                lastSettingsPackage = null
-                lastSettingsActivityClass = ""
-                lastSettingsClassUpdatedElapsedMs = 0L
-                if (shieldAttached) {
-                    scheduleShieldDismissAfterNonSettings()
-                }
+            if (isStateChanged) {
+                lastSettingsPackage = null; lastSettingsActivityClass = ""; lastSettingsClassUpdatedElapsedMs = 0L
+                if (shieldAttached) scheduleShieldDismissAfterNonSettings()
             }
-            return
+            return false
         }
-
         if (isClickEvent) {
             val clickDecision = evaluateClickedEvent(
-                event = event,
-                eventPkg = eventPkg ?: return,
-                selfPkg = selfPkg,
-                watchArmed = watchArmed,
-                overlayArmed = overlayArmed,
-                grayscaleLocked = grayscaleLocked,
-                blockEntireOverlay = overlayBlockEntireScreen,
-                protectedTokens = protectedOverlayTokens
-            )
-            if (clickDecision != null) {
-                triggerGuardBounce(clickDecision)
-            }
-            return
+                event, eventPkg ?: return false, selfPkg, watchArmed, overlayArmed,
+                grayscaleLocked, overlayBlockEntireScreen, protectedOverlayTokens
+            ) ?: return false
+            triggerGuardBounce(clickDecision, bypassThrottle = true, pressBackFirst = true)
+            return true
         }
-
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPkg != null) {
+        if (isStateChanged && eventPkg != null) {
             val rawClass = event.className?.toString()?.trim().orEmpty()
-            if (rawClass.isNotEmpty() &&
-                !rawClass.startsWith("android.widget.") &&
-                !rawClass.startsWith("android.view.")
-            ) {
+            if (rawClass.isNotEmpty() && !rawClass.startsWith("android.widget.") && !rawClass.startsWith("android.view.")) {
                 lastSettingsPackage = eventPkg
                 lastSettingsActivityClass = rawClass.lowercase(Locale.US)
                 lastSettingsClassUpdatedElapsedMs = SystemClock.elapsedRealtime()
             }
+            val p0Reason = DetoxGuardFastPathMath.matchesPriorityZeroProtectedSettings(
+                eventPkg, rawClass, event.text ?: emptyList(), watchArmed, overlayArmed,
+                overlayBlockEntireScreen, usageAccessExemptUntilElapsedMs > SystemClock.elapsedRealtime()
+            )
+            if (p0Reason != null) {
+                triggerGuardBounce(
+                    MatchDecision("p0_protected:$eventPkg", p0Reason == "p0_overlay_class", p0Reason),
+                    bypassThrottle = true, pressBackFirst = true
+                )
+                return true
+            }
         }
-
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            DetoxGuardFastPathMath.shouldThrottleSettingsContentScan(nowElapsed, lastSettingsContentScanElapsedMs)
+        ) {
+            return false
+        }
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            lastSettingsContentScanElapsedMs = nowElapsed
+        }
         val candidateWindows = collectCandidateRoots(selfPkg)
         if (candidateWindows.isEmpty()) {
-            if (shieldAttached && eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-                scheduleShieldDismissAfterNonSettings()
-            }
-            return
+            if (shieldAttached && eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) scheduleShieldDismissAfterNonSettings()
+            return false
         }
-
         var matched: MatchDecision? = null
-        val nowElapsed = SystemClock.elapsedRealtime()
         try {
             for ((winPkg, root) in candidateWindows) {
                 val activityClassLower = if (
-                    lastSettingsPackage == winPkg &&
-                    lastSettingsClassUpdatedElapsedMs > 0L &&
+                    lastSettingsPackage == winPkg && lastSettingsClassUpdatedElapsedMs > 0L &&
                     (nowElapsed - lastSettingsClassUpdatedElapsedMs) <= CLASS_FRESHNESS_MS
-                ) {
-                    lastSettingsActivityClass
-                } else {
-                    ""
-                }
-                val scan = scanWindowBounded(root)
+                ) lastSettingsActivityClass else ""
                 val decision = evaluateWindow(
-                    windowPkg = winPkg,
-                    activityClassLower = activityClassLower,
-                    scan = scan,
-                    watchArmed = watchArmed,
-                    overlayArmed = overlayArmed,
-                    historyArmed = historyArmed,
-                    grayscaleLocked = grayscaleLocked,
-                    blockEntireOverlay = overlayBlockEntireScreen,
-                    protectedTokens = protectedOverlayTokens
+                    winPkg, activityClassLower, scanWindowBounded(root), watchArmed, overlayArmed,
+                    historyArmed, grayscaleLocked, overlayBlockEntireScreen, protectedOverlayTokens
                 )
                 if (decision != null) {
                     matched = decision
@@ -784,16 +772,11 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 }
             }
         } finally {
-            for ((_, root) in candidateWindows) {
-                recycleQuietly(root)
-            }
+            for ((_, root) in candidateWindows) recycleQuietly(root)
         }
-
-        if (matched == null) {
-            return
-        }
-
-        triggerGuardBounce(matched)
+        val hit = matched ?: return false
+        triggerGuardBounce(hit, bypassThrottle = isStateChanged, pressBackFirst = isStateChanged)
+        return true
     }
 
     private fun evaluateClickedEvent(
@@ -872,7 +855,9 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         // Pre-emptive Watchdog self-defense click intercept inside Accessibility Settings / Device Care
         if (watchArmed && ACCESSIBILITY_SETTINGS_PACKAGES.contains(eventPkg)) {
             val clickedGuardExplicit = clickedTexts.any { txt ->
-                FOCUSLOCK_GUARD_EXPLICIT_MARKERS.any { marker -> txt.contains(marker) }
+                FOCUSLOCK_GUARD_EXPLICIT_MARKERS.any { marker -> txt.contains(marker) } ||
+                    INSTALLED_APPS_LIST_MARKERS.any { marker -> txt.contains(marker) } ||
+                    txt.contains("device admin")
             }
             val clickedFocusLock = clickedGuardExplicit || clickedTexts.any { txt ->
                 FOCUSLOCK_IDENTITY_MARKERS.any { marker -> txt.contains(marker) }
@@ -1455,8 +1440,12 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun triggerGuardBounce(decision: MatchDecision) {
-        // Attach the opaque touch-eating shield immediately — even during the 120ms action throttle
+    private fun triggerGuardBounce(
+        decision: MatchDecision,
+        bypassThrottle: Boolean = false,
+        pressBackFirst: Boolean = false
+    ) {
+        // Attach the opaque touch-eating shield immediately — zero cooldown gap
         showShieldOverlayImmediate(decision.surfaceKey)
 
         if (decision.surfaceKey.startsWith("grayscale_color_correction")) {
@@ -1465,11 +1454,15 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
 
         val now = SystemClock.elapsedRealtime()
         val elapsedSinceLast = now - lastBounceElapsedMs
-        if (lastBounceElapsedMs > 0L && elapsedSinceLast < BOUNCE_THROTTLE_MS) {
+        if (!bypassThrottle && lastBounceElapsedMs > 0L && elapsedSinceLast < BOUNCE_THROTTLE_MS) {
             return
         }
 
+        if (pressBackFirst) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }
         performGlobalAction(GLOBAL_ACTION_HOME)
+        detoxCacheHelper.resetRedirectDebounce()
         lastSettingsPackage = null
         lastSettingsActivityClass = ""
         lastSettingsClassUpdatedElapsedMs = 0L
