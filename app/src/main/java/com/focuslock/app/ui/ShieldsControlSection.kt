@@ -15,7 +15,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
+import com.focuslock.app.ContentShieldManager
+import com.focuslock.app.CooldownManager
+import com.focuslock.app.WatchdogPreferences
+import kotlinx.coroutines.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +55,31 @@ fun ShieldsControlSection(
         HistoryAccountabilityCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         CustomUrlBlocklistCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         ZenGrayscaleCard(appContext = appContext)
+        ContentShieldCard(appContext, isDeviceOwner)
+    }
+}
+
+@Composable
+private fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
+    val scope = rememberCoroutineScope()
+    val tick = remember { mutableIntStateOf(0) }
+    val note = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    val key = CooldownManager.LOCK_KEY_CONTENT_SHIELD // M20 Timer Lock (upward-only)
+    val armed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, key)
+    fun io(block: () -> String) = scope.launch(Dispatchers.IO) { val m = block(); withContext(Dispatchers.Main) { note.value = m to false; tick.intValue++ } }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        ShieldCardHeader("M20 CONTENT SHIELD", if (armed) "LOCKED" else "OFF", TacticalTokens.AccentLocked, lockedIcon = armed)
+        ShieldActionButton("ARM SHIELD", TacticalTokens.AccentLocked, isDeviceOwner && !armed, Modifier.fillMaxWidth()) {
+            io { armShieldCardLockOnIo(appContext, key); ContentShieldManager.applyContentShield(appContext) }
+        }
+        for ((lbl, captive) in listOf("CAPTIVE WI-FI PASS 10m" to true, "PLAY UPDATE WINDOW 15m" to false)) {
+            ShieldActionButton(lbl, TacticalTokens.AccentLocked, isDeviceOwner && armed, Modifier.fillMaxWidth()) {
+                io { ContentShieldManager.startM20Pass(appContext, captive); "$lbl started; auto-reverts to strict." }
+            }
+        }
+        ShieldCardTimerBar(appContext, key, "CONTENT SHIELD", armed, isDeviceOwner, tick.intValue,
+            onConfirmUnlock = { ContentShieldManager.applyContentShield(appContext) to false }, onStateChanged = { tick.intValue++ })
+        ShieldFeedbackLine(note.value)
     }
 }
 

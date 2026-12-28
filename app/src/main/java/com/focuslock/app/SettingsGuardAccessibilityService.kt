@@ -98,7 +98,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             WatchdogPreferences.DE_KEY_GRAYSCALE_ENABLED,
             WatchdogPreferences.DE_KEY_RESET_TIMER_STATE_JSON,
             WatchdogPreferences.DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED,
-            WatchdogPreferences.DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS
+            WatchdogPreferences.DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS,
+            WatchdogPreferences.DE_KEY_CONTENT_SHIELD_LOCK_ARMED
         )
 
         private val USAGE_ACCESS_SETTINGS_CLASS_MARKERS: List<String> = listOf(
@@ -393,6 +394,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             if (historyAccountabilityLockArmed) {
                 addAll(HISTORY_GUARDED_PACKAGES)
             }
+            if (ContentShieldManager.isArmed(applicationContext)) addAll(ContentShieldManager.A11Y_PACKAGES) // M20
         }
         if (!force && desired == lastAppliedPackageNames) return
         runCatching {
@@ -403,7 +405,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                     AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                     AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
                     AccessibilityEvent.TYPE_WINDOWS_CHANGED or
-                    AccessibilityEvent.TYPE_VIEW_CLICKED
+                    AccessibilityEvent.TYPE_VIEW_CLICKED or
+                    AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
                 info.flags = info.flags or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
@@ -637,6 +640,10 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         if (event == null) return
         val eventType = event.eventType
         val eventPkg = event.packageName?.toString()
+        // M20 Content Shield: delegate to pure-JVM guards, bounce with BACK (no recycle()).
+        if (eventPkg in ContentShieldManager.A11Y_PACKAGES &&
+            ContentShieldManager.shouldBack(applicationContext, event) { rootInActiveWindow ?: event.source }
+        ) { performGlobalAction(GLOBAL_ACTION_BACK); return }
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             !DetoxGuardFastPathMath.shouldProcessContentChangedEvent(
                 eventPkg, historyAccountabilityLockArmed, HISTORY_GUARDED_PACKAGES

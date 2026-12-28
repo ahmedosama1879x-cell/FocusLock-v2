@@ -82,6 +82,7 @@ object CooldownManager {
     const val LOCK_KEY_PRIVATE_DNS_CARD = "private_dns_card_lock"
     const val LOCK_KEY_DARK_ROOM_GUARD = "dark_room_guard_lock"
     const val LOCK_KEY_BINGE_VELOCITY = "binge_velocity_lock"
+    const val LOCK_KEY_CONTENT_SHIELD = "content_shield_lock"
 
     val SHIELD_CARD_LOCK_KEYS: Set<String> = setOf(
         LOCK_KEY_HISTORY_ACCOUNTABILITY,
@@ -89,7 +90,8 @@ object CooldownManager {
         LOCK_KEY_ZEN_GRAYSCALE,
         LOCK_KEY_PRIVATE_DNS_CARD,
         LOCK_KEY_DARK_ROOM_GUARD,
-        LOCK_KEY_BINGE_VELOCITY
+        LOCK_KEY_BINGE_VELOCITY,
+        LOCK_KEY_CONTENT_SHIELD
     )
 
     fun isShieldCardLockKey(lockKey: String): Boolean = SHIELD_CARD_LOCK_KEYS.contains(lockKey)
