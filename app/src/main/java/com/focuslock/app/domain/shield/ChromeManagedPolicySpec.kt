@@ -60,10 +60,12 @@ object ChromeManagedPolicySpec {
         merged.addAll(PRESERVED_ENTRIES)
         val required = (URL_BLOCKLIST + PRESERVED_ENTRIES).toSet()
         // Cap guard: order is kept; surplus user-supplied entries are dropped from the end, required ones never.
-        var excess = merged.size - MAX_BLOCKLIST_ENTRIES
-        val capped = ArrayList<String>(merged.size)
-        for (e in merged.reversed()) { if (excess > 0 && e !in required) excess-- else capped.add(e) }
-        capped.reverse()
+        var optionalBudget = (MAX_BLOCKLIST_ENTRIES - required.size).coerceAtLeast(0)
+        val capped = ArrayList<String>(minOf(merged.size, MAX_BLOCKLIST_ENTRIES))
+        for (e in merged) {
+            if (e in required) capped.add(e)
+            else if (optionalBudget > 0) { capped.add(e); optionalBudget-- }
+        }
         return capped.joinToString(prefix = "[", postfix = "]", separator = ",") { "\"$it\"" }
     }
 }

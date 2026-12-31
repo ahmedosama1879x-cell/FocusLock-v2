@@ -2,48 +2,86 @@ package com.focuslock.app
 
 import android.app.admin.DevicePolicyManager
 import android.content.Context
-import android.os.UserManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.UserManager
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import com.focuslock.app.domain.shield.WhatsAppSurfaceGuard
 import com.focuslock.app.domain.shield.ChromeManagedPolicySpec
 import com.focuslock.app.domain.shield.GoogleSearchAndPlayGuard
 import com.focuslock.app.domain.shield.PrivateDnsGuardPolicy
 import com.focuslock.app.domain.shield.ShieldUnionGuard
+import com.focuslock.app.domain.shield.WhatsAppSurfaceGuard
 
 /** M20 Content Shield DPM enforcement (Device Owner). Never hides/suspends any package. */
 object ContentShieldManager {
     private const val TAG = "FocusLockContentShield"
+    const val ACTION_CONTENT_SHIELD_PASS_EXPIRE = "com.focuslock.app.action.CONTENT_SHIELD_PASS_EXPIRE"
 
-    // --- M20 Content Shield: Chrome managed policy + strict DNS + Play Store freeze (Timer Lock gated) ---
     private fun m20Prefs(c: Context) = c.applicationContext.createDeviceProtectedStorageContext()
         .getSharedPreferences("focuslock_m20_shield", Context.MODE_PRIVATE)
 
-    // In-memory caches: zero disk/DPM work on the accessibility hot path.
+    // In-memory @Volatile snapshot: zero disk/DPM work on the accessibility hot path.
     @Volatile private var cachedArmed: Boolean? = null
     @Volatile private var captiveWifiPassEndMs = -1L // -1 = not loaded
     @Volatile private var playUpdateWindowEndMs = -1L
 
     private fun loadPasses(c: Context) {
         if (captiveWifiPassEndMs >= 0L && playUpdateWindowEndMs >= 0L) return
-        val p = m20Prefs(c)
-        captiveWifiPassEndMs = CaptiveLeaseStore.read(c); playUpdateWindowEndMs = p.getLong("play_until", 0L)
+        captiveWifiPassEndMs = CaptiveLeaseStore.read(c)
+        val atomicPlay = CaptiveLeaseStore.readPlayWindow(c)
+        playUpdateWindowEndMs = if (atomicPlay > 0L) atomicPlay else m20Prefs(c).getLong("play_until", 0L)
+    }
+
+    /** Pre-warms @Volatile snapshot off the accessibility hot path (called from onServiceConnected). */
+    fun warmCache(c: Context) {
+        isArmed(c)
+        loadPasses(c)
+    }
+
+    /** Active Play Store 15m Update Window expiry epoch ms, or 0L if inactive/expired. */
+    fun playUpdateWindowEndMs(c: Context): Long {
+        loadPasses(c)
+        val now = System.currentTimeMillis()
+        return if (GoogleSearchAndPlayGuard.isUpdateWindowActive(now, playUpdateWindowEndMs)) playUpdateWindowEndMs else 0L
+    }
+
+    private fun syncPassAlarm(c: Context) {
+        val now = System.currentTimeMillis()
+        val next = listOf(captiveWifiPassEndMs, playUpdateWindowEndMs).filter { it > now }.minOrNull() ?: 0L
+        CaptiveLeaseStore.syncRelockAlarm(c, next)
     }
 
     fun startM20Pass(context: Context, captive: Boolean): Long {
+        val c = context.applicationContext
         val now = System.currentTimeMillis()
         val until = if (captive) PrivateDnsGuardPolicy.passExpiry(now) else GoogleSearchAndPlayGuard.updateWindowExpiry(now)
-        loadPasses(context)
-        if (captive) captiveWifiPassEndMs = until else playUpdateWindowEndMs = until
-        if (captive) CaptiveLeaseStore.write(context, until) else m20Prefs(context).edit().putLong("play_until", until).commit()
-        applyContentShield(context)
-        val app = context.applicationContext // in-process expiry revert; boot/replace/a11y events cover process death
-        Handler(Looper.getMainLooper()).postDelayed({ reconcileExpiredPasses(app) }, until - now + 500L)
+        loadPasses(c)
+        if (captive) {
+            captiveWifiPassEndMs = until
+            CaptiveLeaseStore.write(c, until)
+        } else {
+            playUpdateWindowEndMs = until
+            CaptiveLeaseStore.writePlayWindow(c, until)
+        }
+        applyContentShield(c)
+        syncPassAlarm(c)
+        Handler(Looper.getMainLooper()).postDelayed({ reconcileExpiredPasses(c) }, until - now + 500L)
         return until
+    }
+
+    /** Early re-lock for Play Store 15m Update Window: clears AtomicFile + @Volatile snapshot + re-enforces DPM. */
+    fun relockPlayUpdateWindow(context: Context): String {
+        val c = context.applicationContext
+        loadPasses(c)
+        playUpdateWindowEndMs = GoogleSearchAndPlayGuard.relockWindowDeadline()
+        runCatching { CaptiveLeaseStore.writePlayWindow(c, 0L) }
+        m20Prefs(c).edit().putLong("play_until", 0L).apply()
+        syncPassAlarm(c)
+        applyContentShield(c)
+        return "Play Store Update Window re-locked."
     }
 
     /** Idempotent reconcile; also reverts expired passes. Returns a short status string. */
@@ -97,22 +135,45 @@ object ContentShieldManager {
     /** Reverts expired passes exactly once, on the active -> expired transition only (memory compare per event). */
     private fun reconcileExpiredPasses(c: Context) {
         loadPasses(c); val now = System.currentTimeMillis()
-        val cap = captiveWifiPassEndMs != 0L && captiveWifiPassEndMs <= now
-        val play = playUpdateWindowEndMs != 0L && playUpdateWindowEndMs <= now
+        val cap = captiveWifiPassEndMs != 0L && !PrivateDnsGuardPolicy.isPassActive(now, captiveWifiPassEndMs)
+        val play = playUpdateWindowEndMs != 0L && !GoogleSearchAndPlayGuard.isUpdateWindowActive(now, playUpdateWindowEndMs)
         if (!cap && !play) return
         if (cap) { captiveWifiPassEndMs = 0L; runCatching { CaptiveLeaseStore.write(c, 0L) } }
-        if (play) { playUpdateWindowEndMs = 0L; m20Prefs(c).edit().putLong("play_until", 0L).commit() }
+        if (play) {
+            playUpdateWindowEndMs = 0L
+            runCatching { CaptiveLeaseStore.writePlayWindow(c, 0L) }
+            m20Prefs(c).edit().putLong("play_until", 0L).apply()
+        }
+        syncPassAlarm(c)
         applyContentShield(c)
     }
 
-    /** BOOT_COMPLETED / MY_PACKAGE_REPLACED: always end any captive lease and restore the strict DNS host. */
-    fun revertCaptiveLease(context: Context) {
+    /** AlarmManager expiry entry point. */
+    fun onPassExpireAlarm(context: Context) {
+        val c = context.applicationContext
+        reconcileExpiredPasses(c)
+        syncPassAlarm(c)
+    }
+
+    /** BOOT_COMPLETED / MY_PACKAGE_REPLACED: revert captive lease, reconcile Play pass, and reschedule alarm if active. */
+    fun reconcileOnBootOrReplace(context: Context) {
         val c = context.applicationContext
         loadPasses(c)
-        if (CaptiveLeaseStore.read(c) == 0L && captiveWifiPassEndMs == 0L) return
-        captiveWifiPassEndMs = 0L
-        runCatching { CaptiveLeaseStore.write(c, 0L) }
-        applyContentShield(c)
+        var changed = false
+        if (CaptiveLeaseStore.read(c) != 0L || captiveWifiPassEndMs != 0L) {
+            captiveWifiPassEndMs = 0L
+            runCatching { CaptiveLeaseStore.write(c, 0L) }
+            changed = true
+        }
+        val now = System.currentTimeMillis()
+        if (playUpdateWindowEndMs != 0L && !GoogleSearchAndPlayGuard.isUpdateWindowActive(now, playUpdateWindowEndMs)) {
+            playUpdateWindowEndMs = 0L
+            runCatching { CaptiveLeaseStore.writePlayWindow(c, 0L) }
+            m20Prefs(c).edit().putLong("play_until", 0L).apply()
+            changed = true
+        }
+        syncPassAlarm(c)
+        if (changed) applyContentShield(c)
     }
 
     /** AOSP defaults DISALLOW_APPS_CONTROL on for DO users (blocks Clear Cache/Force Stop); keep only when apps_control_lock owns it. */

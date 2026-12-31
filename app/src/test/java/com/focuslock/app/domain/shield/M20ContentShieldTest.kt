@@ -204,4 +204,45 @@ class M20ContentShieldTest {
     @Test fun appsControlClearedOnlyWhenNoAppsControlLock() {
         assertTrue(ShieldUnionGuard.canClearAppsControl(false)); assertFalse(ShieldUnionGuard.canClearAppsControl(true))
     }
+
+    @Test fun playPassAllowsAssetBrowserWhileActiveAndBouncesAfterExpiry() {
+        val now = 1_000_000L
+        val until = GoogleSearchAndPlayGuard.updateWindowExpiry(now)
+        val p = GoogleSearchAndPlayGuard.PLAY_PACKAGE
+        val cls = "com.google.android.finsky.activities.AssetBrowserActivity"
+        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, cls, true, now, until))
+        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, cls, true, until - 1L, until))
+        assertEquals("15:00", GoogleSearchAndPlayGuard.formatCountdown(GoogleSearchAndPlayGuard.remainingUpdateWindowMs(now, until)))
+        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, cls, true, until, until))
+        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, cls, true, until + 1L, until))
+        assertEquals(0L, GoogleSearchAndPlayGuard.remainingUpdateWindowMs(until, until))
+    }
+
+    @Test fun playPassEarlyRelockClearsDeadlineImmediately() {
+        val now = 2_000_000L
+        val cleared = GoogleSearchAndPlayGuard.relockWindowDeadline()
+        val p = GoogleSearchAndPlayGuard.PLAY_PACKAGE
+        val cls = "com.google.android.finsky.activities.AssetBrowserActivity"
+        assertEquals(0L, cleared)
+        assertFalse(GoogleSearchAndPlayGuard.isUpdateWindowActive(now, cleared))
+        assertEquals(0L, GoogleSearchAndPlayGuard.remainingUpdateWindowMs(now, cleared))
+        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, cls, true, now, cleared))
+    }
+
+    @Test fun chromeGoogleSearchAndWhatsAppStayEnforcedDuringPlayPass() {
+        val now = 3_000_000L
+        val until = GoogleSearchAndPlayGuard.updateWindowExpiry(now)
+        assertTrue(GoogleSearchAndPlayGuard.isUpdateWindowActive(now, until))
+        assertEquals(
+            GoogleSearchAndPlayGuard.Action.BACK,
+            GoogleSearchAndPlayGuard.classify(GoogleSearchAndPlayGuard.GSA_PACKAGE, "x.SearchActivity", true, now, until)
+        )
+        assertEquals(
+            WhatsAppSurfaceGuard.Action.BACK,
+            WhatsAppSurfaceGuard.classifyTiered("com.whatsapp", "com.whatsapp.HomeActivity", false, true, false)
+        )
+        assertTrue(ArabicRasmMatcher.matches("شعر فاحش"))
+        val chromeJson = ChromeManagedPolicySpec.toMap(null)["URLBlocklist"] as String
+        assertTrue(chromeJson.contains("\"script.google.com\"") && chromeJson.contains("\"view-source:*\""))
+    }
 }

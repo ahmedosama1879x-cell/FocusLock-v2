@@ -383,6 +383,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         runCatching { SystemPolicyManager.reconcileInstallLockRestriction(applicationContext) }
         runCatching { AppStoreLockManager.restoreLegacyHeldPackagesIfAny(applicationContext) }
         runCatching { DarkRoomGuardManager.syncLifecycle(applicationContext) }
+        runCatching { ContentShieldManager.warmCache(applicationContext) }
         Log.i(
             TAG,
             "SettingsGuardAccessibilityService connected (timeout=0ms, clickIntercept=ON, watchdogLock=$watchdogLockArmed, overlayGuard=$overlayGuardLockArmed, historyGuard=$historyAccountabilityLockArmed, grayscaleDesired=$grayscaleDesiredEnabled, detoxActive=${detoxCacheHelper.isDetoxActiveNow()}, blockEntire=$overlayBlockEntireScreen, pkgs=${lastAppliedPackageNames?.size ?: -1})"

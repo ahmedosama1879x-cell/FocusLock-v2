@@ -32,6 +32,17 @@ object GoogleSearchAndPlayGuard {
     fun isUpdateWindowActive(nowMs: Long, untilMs: Long): Boolean =
         untilMs > nowMs && untilMs - nowMs <= UPDATE_WINDOW_MS
 
+    fun remainingUpdateWindowMs(nowMs: Long, untilMs: Long): Long =
+        if (isUpdateWindowActive(nowMs, untilMs)) untilMs - nowMs else 0L
+
+    fun formatCountdown(remainingMs: Long): String {
+        val totalSec = (remainingMs.coerceAtLeast(0L) + 999L) / 1_000L
+        return "%02d:%02d".format(totalSec / 60L, totalSec % 60L)
+    }
+
+    /** Early re-lock sentinel (clears the timed pass immediately). */
+    fun relockWindowDeadline(): Long = 0L
+
     /** DISALLOW_INSTALL_APPS / DISALLOW_INSTALL_UNKNOWN_SOURCES apply while frozen and outside the window. */
     fun playRestrictionsActive(freezeActive: Boolean, nowMs: Long, updateUntilMs: Long): Boolean =
         freezeActive && !isUpdateWindowActive(nowMs, updateUntilMs)

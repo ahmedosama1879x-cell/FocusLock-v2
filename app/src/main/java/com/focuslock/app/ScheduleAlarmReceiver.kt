@@ -36,6 +36,8 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                         }
                         DarkRoomEnforcementHelper.ACTION_DARK_ROOM_SUSPEND_EXPIRE ->
                             DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "legacy_alarm_expire")
+                        ContentShieldManager.ACTION_CONTENT_SHIELD_PASS_EXPIRE ->
+                            ContentShieldManager.onPassExpireAlarm(appContext)
                         else ->
                             ScheduleManager.reconcileAndScheduleNext(appContext, "alarm")
                     }
