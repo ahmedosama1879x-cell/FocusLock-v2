@@ -11,6 +11,7 @@ import com.focuslock.app.domain.shield.WhatsAppSurfaceGuard
 import com.focuslock.app.domain.shield.ChromeManagedPolicySpec
 import com.focuslock.app.domain.shield.GoogleSearchAndPlayGuard
 import com.focuslock.app.domain.shield.PrivateDnsGuardPolicy
+import com.focuslock.app.domain.shield.ShieldUnionGuard
 
 /** M20 Content Shield DPM enforcement (Device Owner). Never hides/suspends any package. */
 object ContentShieldManager {
@@ -20,9 +21,24 @@ object ContentShieldManager {
     private fun m20Prefs(c: Context) = c.applicationContext.createDeviceProtectedStorageContext()
         .getSharedPreferences("focuslock_m20_shield", Context.MODE_PRIVATE)
 
+    // In-memory caches: zero disk/DPM work on the accessibility hot path.
+    @Volatile private var cachedArmed: Boolean? = null
+    @Volatile private var captiveWifiPassEndMs = -1L // -1 = not loaded
+    @Volatile private var playUpdateWindowEndMs = -1L
+    private val lastTextEventMs = HashMap<String, Long>()
+    private const val TEXT_DEBOUNCE_MS = 250L
+
+    private fun loadPasses(c: Context) {
+        if (captiveWifiPassEndMs >= 0L && playUpdateWindowEndMs >= 0L) return
+        val p = m20Prefs(c)
+        captiveWifiPassEndMs = p.getLong("captive_until", 0L); playUpdateWindowEndMs = p.getLong("play_until", 0L)
+    }
+
     fun startM20Pass(context: Context, captive: Boolean): Long {
         val now = System.currentTimeMillis()
         val until = if (captive) PrivateDnsGuardPolicy.passExpiry(now) else GoogleSearchAndPlayGuard.updateWindowExpiry(now)
+        loadPasses(context)
+        if (captive) captiveWifiPassEndMs = until else playUpdateWindowEndMs = until
         m20Prefs(context).edit().putLong(if (captive) "captive_until" else "play_until", until).commit()
         applyContentShield(context)
         return until
@@ -36,8 +52,15 @@ object ContentShieldManager {
         val admin = AppSuspensionManager.getAdminComponent(c)
         val p = m20Prefs(c); val now = System.currentTimeMillis()
         val armed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_CONTENT_SHIELD)
-        val dns = PrivateDnsGuardPolicy.plan(now, p.getLong("captive_until", 0L))
-        val play = GoogleSearchAndPlayGuard.playRestrictionsActive(armed, now, p.getLong("play_until", 0L))
+        cachedArmed = armed; loadPasses(c)
+        val dns = PrivateDnsGuardPolicy.plan(now, captiveWifiPassEndMs)
+        val play = GoogleSearchAndPlayGuard.playRestrictionsActive(armed, now, playUpdateWindowEndMs)
+        val dnsLock = WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_DNS)
+        val installLock = WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_INSTALL)
+        val unkLock = WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_UNKNOWN_SOURCES)
+        fun clearIfSafe(r: String) {
+            if (ShieldUnionGuard.canClear(r, dnsLock, installLock, unkLock)) dpm.clearUserRestriction(admin, r)
+        }
         runCatching { // never touches com.android.vending visibility or gms
             val b = dpm.getApplicationRestrictions(admin, ChromeManagedPolicySpec.CHROME_PACKAGE)
             if (armed) {
@@ -46,11 +69,11 @@ object ContentShieldManager {
                 }
                 dpm.setApplicationRestrictions(admin, ChromeManagedPolicySpec.CHROME_PACKAGE, b)
             }
-            dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
-            if (armed) runCatching { dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, dns.host) }
+            clearIfSafe(UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
+            if (armed && !dnsLock) runCatching { dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, dns.host) }
             if (armed && dns.disallowConfigPrivateDns) dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
             for (r in listOf(UserManager.DISALLOW_INSTALL_APPS, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)) {
-                if (play) dpm.addUserRestriction(admin, r) else if (m20Prefs(c).getBoolean("play_set", false)) dpm.clearUserRestriction(admin, r)
+                if (play) dpm.addUserRestriction(admin, r) else if (p.getBoolean("play_set", false)) clearIfSafe(r)
             }
             p.edit().putBoolean("play_set", play).apply()
         }.onFailure { Log.w(TAG, "M20 applyContentShield failed", it) }
@@ -62,16 +85,28 @@ object ContentShieldManager {
         GoogleSearchAndPlayGuard.PLAY_PACKAGE, ChromeManagedPolicySpec.CHROME_PACKAGE
     )
 
-    fun isArmed(c: Context): Boolean =
-        WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_CONTENT_SHIELD)
+    fun isArmed(c: Context): Boolean = cachedArmed
+        ?: WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_CONTENT_SHIELD).also { cachedArmed = it }
 
-    /** Reverts expired Captive Wi-Fi / Play Update passes exactly once. */
+    /** Reverts expired passes exactly once, on the active -> expired transition only (memory compare per event). */
     private fun reconcileExpiredPasses(c: Context) {
-        val p = m20Prefs(c); val now = System.currentTimeMillis()
-        val expired = listOf("captive_until", "play_until").filter { p.getLong(it, 0L).let { u -> u != 0L && u <= now } }
-        if (expired.isEmpty()) return
-        p.edit().apply { expired.forEach { putLong(it, 0L) } }.commit()
+        loadPasses(c); val now = System.currentTimeMillis()
+        val cap = captiveWifiPassEndMs != 0L && captiveWifiPassEndMs <= now
+        val play = playUpdateWindowEndMs != 0L && playUpdateWindowEndMs <= now
+        if (!cap && !play) return
+        if (cap) captiveWifiPassEndMs = 0L
+        if (play) playUpdateWindowEndMs = 0L
+        m20Prefs(c).edit().apply { if (cap) putLong("captive_until", 0L); if (play) putLong("play_until", 0L) }.commit()
         applyContentShield(c)
+    }
+
+    private fun textEventDebounced(pkg: String): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(lastTextEventMs) {
+            if (now - (lastTextEventMs[pkg] ?: 0L) < TEXT_DEBOUNCE_MS) return true
+            lastTextEventMs[pkg] = now
+        }
+        return false
     }
 
     /** True when the event/window must be bounced with GLOBAL_ACTION_BACK. No node recycle() calls. */
@@ -80,11 +115,13 @@ object ContentShieldManager {
         if (pkg !in A11Y_PACKAGES || !isArmed(c)) return false
         reconcileExpiredPasses(c)
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            if (pkg != ChromeManagedPolicySpec.CHROME_PACKAGE && pkg != GoogleSearchAndPlayGuard.GSA_PACKAGE) return false
+            if (textEventDebounced(pkg)) return false
             return !event.isPassword && ArabicRasmMatcher.matches(event.text?.joinToString(" "))
         }
         val cls = event.className?.toString()
         val now = System.currentTimeMillis()
-        val playUntil = m20Prefs(c).getLong("play_until", 0L)
+        val playUntil = playUpdateWindowEndMs
         if (pkg != WhatsAppSurfaceGuard.PACKAGE) {
             return GoogleSearchAndPlayGuard.classify(pkg, cls, true, now, playUntil) != GoogleSearchAndPlayGuard.Action.NONE
         }

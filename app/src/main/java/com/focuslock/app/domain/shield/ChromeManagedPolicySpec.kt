@@ -21,7 +21,10 @@ object ChromeManagedPolicySpec {
         "candy.ai", "aidungeon.com", "f95zone.to", "nutaku.net"
     )
 
-    val URL_BLOCKLIST: List<String> = GOOGLE_SEARCH_TOKENS + NSFW_AI_SEED_DOMAINS
+    /** Apps Script editor/portal (Chrome only; FocusLock's background HTTPS portal sync is unaffected). */
+    val APPS_SCRIPT_DOMAINS: List<String> = listOf("script.google.com", "script.googleusercontent.com")
+
+    val URL_BLOCKLIST: List<String> = GOOGLE_SEARCH_TOKENS + NSFW_AI_SEED_DOMAINS + APPS_SCRIPT_DOMAINS
 
     /** Chrome restart is required for IncognitoModeAvailability to apply. */
     fun toMap(existingBlocklistJson: String? = null): Map<String, Any> = mapOf(

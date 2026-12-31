@@ -337,6 +337,16 @@ internal fun SuspendAppsTab(
             )
         }
 
+        item(key = "content_shield_m20", contentType = "content_shield_m20") {
+            // M20 Content Shield: directly under UNIVERSAL APP DIALER, above the APP SHIELDS list.
+            Column(
+                Modifier.fillMaxWidth()
+                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+                    .background(TacticalTokens.BgSurface)
+                    .padding(12.dp)
+            ) { com.focuslock.app.ui.ContentShieldCard(appContext, isDeviceOwner) }
+        }
+
         item(key = "app_search", contentType = "search") {
             OutlinedTextField(
                 value = searchQuery,

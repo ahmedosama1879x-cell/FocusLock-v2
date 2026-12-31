@@ -78,4 +78,21 @@ class M20ContentShieldTest {
         assertEquals(GoogleSearchAndPlayGuard.Action.NONE, c("com.google.android.apps.bard", "SearchActivity"))
         assertEquals(GoogleSearchAndPlayGuard.Action.NONE, c("com.google.android.apps.notebooklm", "SearchActivity"))
     }
+
+    @Test fun appsScriptDomainsBlockedInChrome() {
+        val list = ChromeManagedPolicySpec.URL_BLOCKLIST
+        assertTrue("script.google.com" in list && "script.googleusercontent.com" in list)
+        val json = ChromeManagedPolicySpec.toMap(null)["URLBlocklist"] as String
+        assertTrue(json.contains("\"script.google.com\"") && json.contains("\"script.googleusercontent.com\""))
+    }
+
+    @Test fun unionOfLocksNeverWeakensDnsOrInstallLocks() {
+        assertFalse(ShieldUnionGuard.canClear(ShieldUnionGuard.DNS, true, false, false))
+        assertTrue(ShieldUnionGuard.canClear(ShieldUnionGuard.DNS, false, true, true))
+        assertFalse(ShieldUnionGuard.canClear(ShieldUnionGuard.INSTALL_APPS, false, true, false))
+        assertTrue(ShieldUnionGuard.canClear(ShieldUnionGuard.INSTALL_APPS, true, false, true))
+        assertFalse(ShieldUnionGuard.canClear(ShieldUnionGuard.UNKNOWN_SOURCES, false, true, false))
+        assertFalse(ShieldUnionGuard.canClear(ShieldUnionGuard.UNKNOWN_SOURCES, false, false, true))
+        assertTrue(ShieldUnionGuard.canClear(ShieldUnionGuard.UNKNOWN_SOURCES, true, false, false))
+    }
 }

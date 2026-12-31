@@ -55,12 +55,11 @@ fun ShieldsControlSection(
         HistoryAccountabilityCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         CustomUrlBlocklistCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         ZenGrayscaleCard(appContext = appContext)
-        ContentShieldCard(appContext, isDeviceOwner)
     }
 }
 
 @Composable
-private fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
+internal fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
     val scope = rememberCoroutineScope()
     val tick = remember { mutableIntStateOf(0) }
     val note = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
