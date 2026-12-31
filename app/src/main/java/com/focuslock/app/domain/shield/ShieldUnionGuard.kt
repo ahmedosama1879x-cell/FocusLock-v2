@@ -13,4 +13,7 @@ object ShieldUnionGuard {
             UNKNOWN_SOURCES -> !installLock && !unknownSourcesLock
             else -> true
         }
+
+    /** DISALLOW_APPS_CONTROL may be cleared only when no armed `apps_control_lock` owns it. */
+    fun canClearAppsControl(appsControlLock: Boolean): Boolean = !appsControlLock
 }

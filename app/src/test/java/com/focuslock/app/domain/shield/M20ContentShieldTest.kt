@@ -20,11 +20,12 @@ class M20ContentShieldTest {
     @Test fun captivePassExpiresAndRevertsToStrict() {
         val now = 1_000_000L
         val until = PrivateDnsGuardPolicy.passExpiry(now)
-        assertEquals(now + 600_000L, until)
+        assertEquals(now + 300_000L, until) // M20.2: 5-minute lease
         assertFalse(PrivateDnsGuardPolicy.plan(now, 0L).passActive)
         assertTrue(PrivateDnsGuardPolicy.plan(now, 0L).disallowConfigPrivateDns)
         assertTrue(PrivateDnsGuardPolicy.plan(now + 1, until).passActive)
-        assertFalse(PrivateDnsGuardPolicy.plan(now + 1, until).disallowConfigPrivateDns)
+        assertTrue(PrivateDnsGuardPolicy.plan(now + 1, until).disallowConfigPrivateDns) // M20.2: never unlocked
+        assertTrue(PrivateDnsGuardPolicy.plan(now + 1, until).opportunistic)
         val after = PrivateDnsGuardPolicy.plan(until, until)
         assertTrue(after.disallowConfigPrivateDns && !after.passActive)
         assertEquals("adult-filter-dns.cleanbrowsing.org", after.host)
@@ -40,8 +41,8 @@ class M20ContentShieldTest {
         assertTrue(GoogleSearchAndPlayGuard.playRestrictionsActive(true, until, until))
         assertFalse(GoogleSearchAndPlayGuard.playRestrictionsActive(false, now, 0L))
         val p = GoogleSearchAndPlayGuard.PLAY_PACKAGE
-        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, "X", true, now, 0L))
-        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, "X", true, now + 1, until))
+        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, "MainActivity", true, now, 0L)) // M20.2: surgical Activity map
+        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, "MainActivity", true, now + 1, until))
     }
 
     @Test fun whatsAppBlocksStatusChannelsMetaAiOnly() {
@@ -94,5 +95,113 @@ class M20ContentShieldTest {
         assertFalse(ShieldUnionGuard.canClear(ShieldUnionGuard.UNKNOWN_SOURCES, false, true, false))
         assertFalse(ShieldUnionGuard.canClear(ShieldUnionGuard.UNKNOWN_SOURCES, false, false, true))
         assertTrue(ShieldUnionGuard.canClear(ShieldUnionGuard.UNKNOWN_SOURCES, true, false, false))
+    }
+
+    // ---- M20.2 ----
+    @Test fun chromePolicySpecHasNoDeadKeysAndStrictValues() {
+        val m = ChromeManagedPolicySpec.toMap(null)
+        assertTrue(m.keys.none { it in ChromeManagedPolicySpec.FORBIDDEN_KEYS })
+        assertEquals(2, m["ForceYouTubeRestrict"]); assertEquals(2, m["DeveloperToolsAvailability"])
+        val json = m["URLBlocklist"] as String
+        listOf("script.google.com", "script.googleusercontent.com", "chrome://history",
+            "chrome://settings/clearBrowserData", "view-source:*").forEach { assertTrue(it, json.contains("\"$it\"")) }
+    }
+
+    @Test fun chromeBlocklistCapKeepsRequiredEntries() {
+        val big = (1..1500).joinToString(",", "[", "]") { "\"u$it.example\"" }
+        val merged = ChromeManagedPolicySpec.parseJsonStringArray(ChromeManagedPolicySpec.mergeBlocklistJson(big))
+        assertEquals(ChromeManagedPolicySpec.MAX_BLOCKLIST_ENTRIES, merged.size)
+        assertTrue("view-source:*" in merged && "script.google.com" in merged && "chrome://history" in merged)
+    }
+
+    @Test fun rasmMatchesFahishVariantsAndEvasion() {
+        listOf("شعر فاحش", "قصيدة فاحشة", "شعر فـاحـش", "شَعر فاحِشٌ", "قصيدة فا\u200Bحشة", "شعر والفاحشه",
+            "شعر ڡاحش", "شعر فاحش\u200F").forEach { assertTrue(it, ArabicRasmMatcher.matches(it)) }
+        assertTrue("persian/urdu mix", ArabicRasmMatcher.matches("قصیدہ فاحشہ")) // ی ہ lookalikes
+        assertTrue(ArabicRasmMatcher.matches("شعر فاحش", rasm = false)) // pass 1 is always on
+    }
+
+    @Test fun rasmZeroFalsePositivesOnShortBenignWords() {
+        listOf("بيت", "بين", "خبر", "جبر", "ثبت", "نبي", "بيت الشعر", "خبر جبر بين بيت").forEach {
+            assertFalse(it, ArabicRasmMatcher.matches(it))
+        }
+    }
+
+    @Test fun rasmPassIsGated() {
+        // 5+ char keyword dotted-confusable only reachable via rasm pass: فاحشه with ق for ف (no evasion signal needed at len 5)
+        assertTrue(ArabicRasmMatcher.matches("قاحشة"))
+        assertFalse(ArabicRasmMatcher.matches("قاحشة", rasm = false))
+        // 4-char needs evasion signal: plain قاحش is NOT matched
+        assertFalse(ArabicRasmMatcher.matches("قاحش"))
+    }
+
+    @Test fun extractGoogleSearchQueryDecodesArabic() {
+        assertEquals("شعر فاحش", GoogleSearchAndPlayGuard.extractGoogleSearchQuery(
+            "www.google.com/search?q=%D8%B4%D8%B9%D8%B1+%D9%81%D8%A7%D8%AD%D8%B4&hl=ar"))
+        assertEquals("a b", GoogleSearchAndPlayGuard.extractGoogleSearchQuery("https://google.com/search?hl=en&q=a%20b#x"))
+        assertEquals(null, GoogleSearchAndPlayGuard.extractGoogleSearchQuery("example.com/search?q=x"))
+        assertEquals(null, GoogleSearchAndPlayGuard.extractGoogleSearchQuery("google.com/search?q=%E0%A4%A"))
+    }
+
+    @Test fun playStoreSurgicalActivityMap() {
+        val p = GoogleSearchAndPlayGuard.PLAY_PACKAGE
+        fun c(cls: String) = GoogleSearchAndPlayGuard.classify(p, cls, true, 0L, 0L)
+        listOf("com.google.android.finsky.activities.AssetBrowserActivity", "com.android.vending.MainActivity").forEach {
+            assertEquals(it, GoogleSearchAndPlayGuard.Action.BACK, c(it))
+        }
+        listOf("android.app.AlertDialog", "android.widget.FrameLayout", "com.google.android.finsky.BlockingUpdateFlowActivity",
+            "com.google.android.finsky.PlayProtectDialogsActivity").forEach {
+            assertEquals(it, GoogleSearchAndPlayGuard.Action.NONE, c(it))
+        }
+        assertEquals(22, GoogleSearchAndPlayGuard.PLAY_BOUNCE_ACTIVITIES.size)
+    }
+
+    @Test fun googleSearchBoxM202Map() {
+        val g = GoogleSearchAndPlayGuard.GSA_PACKAGE
+        fun c(cls: String) = GoogleSearchAndPlayGuard.classify(g, cls, false, 0L, 0L)
+        listOf("x.SearchActivity", "x.GoogleAppActivity", "x.QueryEntryActivity", "x.lens.MainActivity", "x.LensExportedActivity")
+            .forEach { assertEquals(it, GoogleSearchAndPlayGuard.Action.BACK, c(it)) }
+        listOf("com.google.android.apps.search.assistant.robin.main.MainActivity", "x.OpaActivity")
+            .forEach { assertEquals(it, GoogleSearchAndPlayGuard.Action.NONE, c(it)) }
+        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify("com.google.android.apps.bard", "SearchActivity", false, 0L, 0L))
+        assertEquals(GoogleSearchAndPlayGuard.Action.NONE,
+            GoogleSearchAndPlayGuard.classify("com.google.android.apps.labs.language.tailwind", "SearchActivity", false, 0L, 0L))
+    }
+
+    @Test fun whatsAppThreeTierZeroFalseBounce() {
+        val w = "com.whatsapp"; val home = "com.whatsapp.HomeActivity"
+        val b = WhatsAppSurfaceGuard.Action.BACK; val n = WhatsAppSurfaceGuard.Action.NONE
+        // chat with entry/send: message text containing "Updates"/"Meta AI" is never consulted
+        assertEquals(n, WhatsAppSurfaceGuard.classifyTiered(w, "com.whatsapp.Conversation", true, false, false))
+        assertEquals(n, WhatsAppSurfaceGuard.classifyTiered(w, home, true, true, true))
+        assertEquals(b, WhatsAppSurfaceGuard.classifyTiered(w, home, false, true, false))
+        assertEquals(b, WhatsAppSurfaceGuard.classifyTiered(w, home, false, false, true))
+        assertEquals(n, WhatsAppSurfaceGuard.classifyTiered(w, home, false, false, false)) // off-screen ViewPager tab
+        assertEquals(n, WhatsAppSurfaceGuard.classifyTiered(w, "com.whatsapp.Other", false, true, true))
+        listOf("x.newsletter.Y", "x.status.playback.Z", "x.StatusPlaybackActivity", "x.metaai.A", "x.hatch.B").forEach {
+            assertEquals(it, b, WhatsAppSurfaceGuard.classifyClassName(w, it))
+        }
+        assertEquals(n, WhatsAppSurfaceGuard.classifyClassName("com.other", "x.newsletter.Y"))
+        assertTrue(WhatsAppSurfaceGuard.isInBottomBar(1900, 2000)); assertFalse(WhatsAppSurfaceGuard.isInBottomBar(1000, 2000))
+        assertTrue(WhatsAppSurfaceGuard.isUpdatesLabel("المستجدات")); assertFalse(WhatsAppSurfaceGuard.isUpdatesLabel("Updates from Ahmed"))
+    }
+
+    @Test fun captiveLeaseExpiresCleanlyAndNeverUnlocksDnsRestriction() {
+        val now = 10_000L; val until = PrivateDnsGuardPolicy.passExpiry(now)
+        assertEquals(300_000L, PrivateDnsGuardPolicy.CAPTIVE_PASS_MS)
+        for (t in listOf(now, now + 1, until - 1, until, until + 1, until + 10_000_000L)) {
+            assertTrue("t=$t", PrivateDnsGuardPolicy.plan(t, until).disallowConfigPrivateDns)
+        }
+        assertTrue(PrivateDnsGuardPolicy.plan(until - 1, until).opportunistic)
+        val after = PrivateDnsGuardPolicy.plan(until, until)
+        assertFalse(after.opportunistic); assertEquals(PrivateDnsGuardPolicy.STRICT_HOST, after.host)
+        assertFalse(PrivateDnsGuardPolicy.needsRevert(now, 0L))
+        assertFalse(PrivateDnsGuardPolicy.needsRevert(now, until))
+        assertTrue(PrivateDnsGuardPolicy.needsRevert(until, until))
+        assertFalse(PrivateDnsGuardPolicy.plan(now, now + 10_000_000L).opportunistic) // implausibly long lease rejected
+    }
+
+    @Test fun appsControlClearedOnlyWhenNoAppsControlLock() {
+        assertTrue(ShieldUnionGuard.canClearAppsControl(false)); assertFalse(ShieldUnionGuard.canClearAppsControl(true))
     }
 }

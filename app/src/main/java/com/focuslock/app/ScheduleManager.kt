@@ -29,6 +29,9 @@ object ScheduleManager {
 
     fun reconcileAndScheduleNext(context: Context, reason: String) {
         val appContext = context.applicationContext
+        if (reason == Intent.ACTION_BOOT_COMPLETED || reason == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            runCatching { ContentShieldManager.revertCaptiveLease(appContext) } // M20.2 captive lease auto-revert
+        }
         synchronized(reconcileLock) {
             val now = ZonedDateTime.now()
             val rules = WatchdogPreferences.getScheduleRulesDirectBoot(appContext)

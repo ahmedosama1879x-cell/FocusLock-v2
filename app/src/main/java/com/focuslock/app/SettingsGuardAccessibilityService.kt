@@ -400,7 +400,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         runCatching {
             val info = serviceInfo
             if (info != null) {
-                info.notificationTimeout = 0L
+                // M20.2: 150ms only while Content Shield is armed (Exynos 850 load); 0ms keeps the M8A Settings anti-race otherwise.
+                info.notificationTimeout = if (ContentShieldManager.isArmed(applicationContext)) 150L else 0L
                 info.eventTypes = info.eventTypes or
                     AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                     AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
@@ -410,6 +411,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
                 info.flags = info.flags or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                info.flags = info.flags and AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()
                 info.packageNames = desired.toTypedArray()
                 serviceInfo = info
                 lastAppliedPackageNames = desired.toSet()
@@ -642,7 +644,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         val eventPkg = event.packageName?.toString()
         // M20 Content Shield: delegate to pure-JVM guards, bounce with BACK (no recycle()).
         if (eventPkg in ContentShieldManager.A11Y_PACKAGES &&
-            ContentShieldManager.shouldBack(applicationContext, event) { rootInActiveWindow ?: event.source }
+            ContentShieldManager.shouldBack(applicationContext, event, { performGlobalAction(GLOBAL_ACTION_BACK) }) { rootInActiveWindow ?: event.source }
         ) { performGlobalAction(GLOBAL_ACTION_BACK); return }
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             !DetoxGuardFastPathMath.shouldProcessContentChangedEvent(

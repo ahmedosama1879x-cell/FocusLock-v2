@@ -3,10 +3,12 @@ package com.focuslock.app
 import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.os.UserManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import com.focuslock.app.domain.shield.ArabicRasmMatcher
 import com.focuslock.app.domain.shield.WhatsAppSurfaceGuard
 import com.focuslock.app.domain.shield.ChromeManagedPolicySpec
 import com.focuslock.app.domain.shield.GoogleSearchAndPlayGuard
@@ -25,13 +27,11 @@ object ContentShieldManager {
     @Volatile private var cachedArmed: Boolean? = null
     @Volatile private var captiveWifiPassEndMs = -1L // -1 = not loaded
     @Volatile private var playUpdateWindowEndMs = -1L
-    private val lastTextEventMs = HashMap<String, Long>()
-    private const val TEXT_DEBOUNCE_MS = 250L
 
     private fun loadPasses(c: Context) {
         if (captiveWifiPassEndMs >= 0L && playUpdateWindowEndMs >= 0L) return
         val p = m20Prefs(c)
-        captiveWifiPassEndMs = p.getLong("captive_until", 0L); playUpdateWindowEndMs = p.getLong("play_until", 0L)
+        captiveWifiPassEndMs = CaptiveLeaseStore.read(c); playUpdateWindowEndMs = p.getLong("play_until", 0L)
     }
 
     fun startM20Pass(context: Context, captive: Boolean): Long {
@@ -39,8 +39,10 @@ object ContentShieldManager {
         val until = if (captive) PrivateDnsGuardPolicy.passExpiry(now) else GoogleSearchAndPlayGuard.updateWindowExpiry(now)
         loadPasses(context)
         if (captive) captiveWifiPassEndMs = until else playUpdateWindowEndMs = until
-        m20Prefs(context).edit().putLong(if (captive) "captive_until" else "play_until", until).commit()
+        if (captive) CaptiveLeaseStore.write(context, until) else m20Prefs(context).edit().putLong("play_until", until).commit()
         applyContentShield(context)
+        val app = context.applicationContext // in-process expiry revert; boot/replace/a11y events cover process death
+        Handler(Looper.getMainLooper()).postDelayed({ reconcileExpiredPasses(app) }, until - now + 500L)
         return until
     }
 
@@ -53,6 +55,7 @@ object ContentShieldManager {
         val p = m20Prefs(c); val now = System.currentTimeMillis()
         val armed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_CONTENT_SHIELD)
         cachedArmed = armed; loadPasses(c)
+        clearAppsControlIfSafe(c, dpm, admin)
         val dns = PrivateDnsGuardPolicy.plan(now, captiveWifiPassEndMs)
         val play = GoogleSearchAndPlayGuard.playRestrictionsActive(armed, now, playUpdateWindowEndMs)
         val dnsLock = WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_DNS)
@@ -69,8 +72,11 @@ object ContentShieldManager {
                 }
                 dpm.setApplicationRestrictions(admin, ChromeManagedPolicySpec.CHROME_PACKAGE, b)
             }
-            clearIfSafe(UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
-            if (armed && !dnsLock) runCatching { dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, dns.host) }
+            if (!armed) clearIfSafe(UserManager.DISALLOW_CONFIG_PRIVATE_DNS) // a lease never lifts the restriction
+            if (armed && !dnsLock) runCatching {
+                if (dns.opportunistic) dpm.setGlobalPrivateDnsModeOpportunistic(admin)
+                else dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, dns.host)
+            }
             if (armed && dns.disallowConfigPrivateDns) dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
             for (r in listOf(UserManager.DISALLOW_INSTALL_APPS, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)) {
                 if (play) dpm.addUserRestriction(admin, r) else if (p.getBoolean("play_set", false)) clearIfSafe(r)
@@ -94,43 +100,42 @@ object ContentShieldManager {
         val cap = captiveWifiPassEndMs != 0L && captiveWifiPassEndMs <= now
         val play = playUpdateWindowEndMs != 0L && playUpdateWindowEndMs <= now
         if (!cap && !play) return
-        if (cap) captiveWifiPassEndMs = 0L
-        if (play) playUpdateWindowEndMs = 0L
-        m20Prefs(c).edit().apply { if (cap) putLong("captive_until", 0L); if (play) putLong("play_until", 0L) }.commit()
+        if (cap) { captiveWifiPassEndMs = 0L; runCatching { CaptiveLeaseStore.write(c, 0L) } }
+        if (play) { playUpdateWindowEndMs = 0L; m20Prefs(c).edit().putLong("play_until", 0L).commit() }
         applyContentShield(c)
     }
 
-    private fun textEventDebounced(pkg: String): Boolean {
-        val now = android.os.SystemClock.elapsedRealtime()
-        synchronized(lastTextEventMs) {
-            if (now - (lastTextEventMs[pkg] ?: 0L) < TEXT_DEBOUNCE_MS) return true
-            lastTextEventMs[pkg] = now
-        }
-        return false
+    /** BOOT_COMPLETED / MY_PACKAGE_REPLACED: always end any captive lease and restore the strict DNS host. */
+    fun revertCaptiveLease(context: Context) {
+        val c = context.applicationContext
+        loadPasses(c)
+        if (CaptiveLeaseStore.read(c) == 0L && captiveWifiPassEndMs == 0L) return
+        captiveWifiPassEndMs = 0L
+        runCatching { CaptiveLeaseStore.write(c, 0L) }
+        applyContentShield(c)
     }
 
-    /** True when the event/window must be bounced with GLOBAL_ACTION_BACK. No node recycle() calls. */
-    fun shouldBack(c: Context, event: AccessibilityEvent, root: () -> AccessibilityNodeInfo?): Boolean {
+    /** AOSP defaults DISALLOW_APPS_CONTROL on for DO users (blocks Clear Cache/Force Stop); keep only when apps_control_lock owns it. */
+    private fun clearAppsControlIfSafe(c: Context, dpm: DevicePolicyManager, admin: android.content.ComponentName) {
+        val appsLock = WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_APPS_CONTROL)
+        if (!ShieldUnionGuard.canClearAppsControl(appsLock)) return
+        runCatching {
+            dpm.clearUserRestriction(admin, UserManager.DISALLOW_APPS_CONTROL)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) { // union, never clobber other locks' packages
+                val cur = dpm.getUserControlDisabledPackages(admin).orEmpty()
+                if (c.packageName !in cur) dpm.setUserControlDisabledPackages(admin, cur + c.packageName)
+            }
+            dpm.setUninstallBlocked(admin, c.packageName, true)
+        }.onFailure { Log.w(TAG, "M20 apps-control reconcile failed", it) }
+    }
+
+    /** True when the event/window must be bounced with GLOBAL_ACTION_BACK (also fired via [onDeferredBack] on trailing-edge text). */
+    fun shouldBack(
+        c: Context, event: AccessibilityEvent, onDeferredBack: () -> Unit, root: () -> AccessibilityNodeInfo?
+    ): Boolean {
         val pkg = event.packageName?.toString() ?: return false
         if (pkg !in A11Y_PACKAGES || !isArmed(c)) return false
         reconcileExpiredPasses(c)
-        if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
-            if (pkg != ChromeManagedPolicySpec.CHROME_PACKAGE && pkg != GoogleSearchAndPlayGuard.GSA_PACKAGE) return false
-            if (textEventDebounced(pkg)) return false
-            return !event.isPassword && ArabicRasmMatcher.matches(event.text?.joinToString(" "))
-        }
-        val cls = event.className?.toString()
-        val now = System.currentTimeMillis()
-        val playUntil = playUpdateWindowEndMs
-        if (pkg != WhatsAppSurfaceGuard.PACKAGE) {
-            return GoogleSearchAndPlayGuard.classify(pkg, cls, true, now, playUntil) != GoogleSearchAndPlayGuard.Action.NONE
-        }
-        val r = root() ?: return false
-        val ids = listOf("updates_list", "status_list").filter {
-            r.findAccessibilityNodeInfosByViewId("com.whatsapp:id/$it").isNotEmpty()
-        }
-        val name = r.findAccessibilityNodeInfosByViewId("com.whatsapp:id/conversation_contact_name")
-            .firstOrNull()?.text?.toString()
-        return WhatsAppSurfaceGuard.classify(pkg, ids, name) != WhatsAppSurfaceGuard.Action.NONE
+        return ContentShieldA11y.evaluate(c, pkg, event, playUpdateWindowEndMs, onDeferredBack, root)
     }
 }

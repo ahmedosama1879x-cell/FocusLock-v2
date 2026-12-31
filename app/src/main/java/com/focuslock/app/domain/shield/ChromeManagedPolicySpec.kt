@@ -8,6 +8,18 @@ object ChromeManagedPolicySpec {
     const val KEY_YOUTUBE_RESTRICT = "ForceYouTubeRestrict"
     const val KEY_INCOGNITO = "IncognitoModeAvailability"
     const val KEY_DOH_MODE = "DnsOverHttpsMode"
+    const val KEY_DEV_TOOLS = "DeveloperToolsAvailability"
+    const val MAX_BLOCKLIST_ENTRIES = 1_000
+
+    /** Chrome 159 keys that are unknown/Android-ignored and must never be emitted (M20.2 cleanup). */
+    val FORBIDDEN_KEYS: Set<String> = setOf(
+        "BrowserGuestModeEnabled", "DefaultSearchProviderKeyword",
+        "ExemptDomainFileTypePairsFromFileTypeDownloadWarnings", "TranslatorAPIAllowed",
+        "AllowDeletingBrowserHistory", "SyncDisabled"
+    )
+
+    /** Always preserved in the merged JSON blocklist (kept out of [URL_BLOCKLIST], which is wildcard-free). */
+    val PRESERVED_ENTRIES: List<String> = listOf("chrome://history", "chrome://settings/clearBrowserData", "view-source:*")
 
     /** Order-independent Chromium query tokens (no path wildcards) for Google media-search tabs. */
     val GOOGLE_SEARCH_TOKENS: List<String> = listOf(
@@ -31,6 +43,7 @@ object ChromeManagedPolicySpec {
         KEY_URL_BLOCKLIST to mergeBlocklistJson(existingBlocklistJson),
         KEY_SAFE_SEARCH to true,
         KEY_YOUTUBE_RESTRICT to 2,
+        KEY_DEV_TOOLS to 2,
         KEY_INCOGNITO to 1,
         KEY_DOH_MODE to "off"
     )
@@ -44,6 +57,13 @@ object ChromeManagedPolicySpec {
     fun mergeBlocklistJson(existingJson: String?): String {
         val merged = LinkedHashSet<String>(parseJsonStringArray(existingJson))
         merged.addAll(URL_BLOCKLIST)
-        return merged.joinToString(prefix = "[", postfix = "]", separator = ",") { "\"$it\"" }
+        merged.addAll(PRESERVED_ENTRIES)
+        val required = (URL_BLOCKLIST + PRESERVED_ENTRIES).toSet()
+        // Cap guard: order is kept; surplus user-supplied entries are dropped from the end, required ones never.
+        var excess = merged.size - MAX_BLOCKLIST_ENTRIES
+        val capped = ArrayList<String>(merged.size)
+        for (e in merged.reversed()) { if (excess > 0 && e !in required) excess-- else capped.add(e) }
+        capped.reverse()
+        return capped.joinToString(prefix = "[", postfix = "]", separator = ",") { "\"$it\"" }
     }
 }
