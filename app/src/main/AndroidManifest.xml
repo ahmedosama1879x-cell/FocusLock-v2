@@ -13,6 +13,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission
+        android:name="android.permission.SCHEDULE_EXACT_ALARM"
+        android:maxSdkVersion="32" />
 
     <queries>
         <intent>
@@ -44,6 +51,28 @@
             </intent-filter>
         </activity>
 
+        <!-- Full-Screen Digital Detox Overlay & Whitelist Dock -->
+        <activity
+            android:name=".DigitalDetoxOverlayActivity"
+            android:directBootAware="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <!-- Temporary Native Home Launcher Alias for Active Digital Detox (disabled when idle) -->
+        <activity-alias
+            android:name=".DigitalDetoxHomeAlias"
+            android:directBootAware="true"
+            android:enabled="false"
+            android:exported="true"
+            android:targetActivity=".DigitalDetoxOverlayActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
+
         <!-- Device Owner Receiver -->
         <receiver
             android:name=".DeviceOwnerReceiver"
@@ -58,7 +87,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- Restarts Watchdog on Direct Boot, Post-Unlock Boot, and APK Updates -->
+        <!-- Restarts Watchdog on Direct Boot, Post-Unlock Boot, APK Updates, and Time/Timezone Changes -->
         <receiver
             android:name=".BootReceiver"
             android:directBootAware="true"
@@ -67,8 +96,16 @@
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- Direct-Boot-Aware Schedule Transition Alarm Receiver -->
+        <receiver
+            android:name=".ScheduleAlarmReceiver"
+            android:directBootAware="true"
+            android:exported="false" />
 
         <!-- Direct-Boot-Aware Accessibility Watchdog Service -->
         <service
@@ -94,6 +131,18 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/settings_guard_accessibility_config" />
+        </service>
+
+        <!-- Custom Notification Mute Listener for Digital Detox Mode -->
+        <service
+            android:name=".DetoxNotificationListenerService"
+            android:directBootAware="true"
+            android:exported="true"
+            android:label="@string/detox_notification_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
         </service>
 
     </application>

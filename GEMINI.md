@@ -1,85 +1,127 @@
-# FocusLock Engineering & Safety Rules
+# FocusLock-v2 Agent Harness (`GEMINI.md`)
 
-## Target Environment
-- Device: Samsung Galaxy A14 (SM-A145F), Android 15 (One UI 7.0), Device Owner mode.
-- Language/UI: Kotlin + Jetpack Compose.
+## 1. Project & Pinned Stack
+- **App ID / Namespace:** `com.focuslock.app` (Device Owner mode, Kotlin + Jetpack Compose)
+- **Target Hardware:** Samsung Galaxy A14 (`SM-A145F/DS`, 4 GB RAM, Android 15 / API 35, One UI 7.0)
+- **SDK & Build (`build.gradle.kts`, `app/build.gradle.kts`):**
+  - `compileSdk = 35`
+  - `targetSdk = 34`
+  - `minSdk = 26`
+  - Java / `jvmTarget = 17`
+  - Release build: `isMinifyEnabled = true`, `isShrinkResources = true`
+- **Pinned Plugin & Library Versions:**
+  - Android Gradle Plugin (`com.android.application`): `8.5.2`
+  - Kotlin (`org.jetbrains.kotlin.android` & `org.jetbrains.kotlin.plugin.compose`): `2.0.21`
+  - Jetpack Compose BOM (`androidx.compose:compose-bom`): `2024.10.01`
+  - Unit Testing (`junit:junit`): `4.13.2`
+  - AndroidX & Coroutines: `core-ktx:1.13.1`, `lifecycle-runtime-{ktx,compose}:2.8.6`, `activity-compose:1.9.3`, `datastore-preferences:1.1.1`, `kotlinx-coroutines-android:1.8.1`
 
-## Scope & Anti-Hallucination Rules
-1. Make minimal, surgical edits only. Never refactor unrelated files, rename packages, or alter existing UI fonts/styling unless explicitly requested.
-2. Never edit `.github/workflows/`, Gradle signing configs, or `AndroidManifest.xml` components/permissions unless explicitly instructed.
-3. Never add new third-party dependencies to `build.gradle` / `build.gradle.kts` without explicit approval.
-4. Use only standard Android API <= 35 methods verified in this codebase; never invent Samsung-private APIs.
-5. Never commit or push directly to `main`. Always work on a new branch named `ai/<short-task-name>`.
+## 2. Module & File Map
+All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests under `app/src/test/java/com/focuslock/app/`:
+- **UI (Jetpack Compose):**
+  - `MainActivity.kt` — Top-level shell, tab navigation, state orchestration.
+  - `LockControlsUi.kt` — System lock cards, 3x3/2x3 duration/ratchet grids, recovery vault UI.
+  - `SuspendControlsUi.kt` — Universal per-app `SUSPEND` dialer, inline timers, batch cooldowns.
+  - `M8HardeningUi.kt` — WebView shield, assist/keyguard, OEM escape, One UI persistence checklist.
+  - `ResetTimerUi.kt` — COCKPIT Monotonic Core Timer & box-breathing UI.
+  - `ui/CockpitOverviewSection.kt` — Cockpit status overview & Quick Block launcher.
+  - `ui/QuickBlockSection.kt`, `ui/QuickBlockActiveAppsListUi.kt`, `ui/ShieldsControlSection.kt`, `ui/BehaviorGuardSection.kt`, & `ui/CircadianUsageListUi.kt` — Modular Tactical Pixel HUD sections (`ui/theme/TacticalTokens.kt`, `ui/components/TacticalChrome.kt`, `ui/components/PixelHudSprites.kt`).
+  - `ui/ShieldCardTimerBar.kt` — Unified per-card `CooldownManager` timer bar (`30s`–`7d`, upward-only, preset grid + custom `HH:MM` input) shared across Vault, Shields, Detox Schedules, & Behavior Guard cards.
+  - `ui/CustomTimeInputRow.kt` & `ui/CustomDurationInputRow.kt` — M19B.1/M19B.2 reusable numeric `HH:MM` wall-clock schedule input and `HH:MM` timer duration input rows.
+  - `ui/AppGroupsSection.kt` — M19B.1 reusable named App Groups manager & 1-tap preset chips for QuickBlock and Digital Detox pickers.
+  - `ui/DigitalDetoxCard.kt`, `ui/DigitalDetoxActiveBodyUi.kt`, `ui/DigitalDetoxPickerUi.kt`, `ui/DigitalDetoxOverlayPartsUi.kt`, & `ui/DetoxSchedulesSection.kt` — M19A/M19B/M19B.2 Digital Detox Whitelist Phone Lockdown card (presets + custom `HH:MM` duration), active session body, whitelist/notification pickers, ambient overlay parts, & recurring weekly Detox schedules section.
+  - `ui/BrowserSearchPuzzleSection.kt`, `ui/ChromePoliciesLockCard.kt`, `ui/WebsiteBlocksLockCard.kt`, `ui/ExplicitSearchBlockCard.kt`, `ui/SiteQuickBlockSubSection.kt`, `ui/PlayStoreLockCard.kt`, & `ui/PrivateDnsCard.kt` — M20–M20.3c Content Shield, Browser & Search 3-piece puzzle, Site QuickBlock, Google Play Store Lock (hide-only + 15m lift), & unlimited Private DNS DoT presets cards.
+  - `ui/ZenGrayscaleCard.kt` (Greyscale Lock), `ui/DarkRoomGuardCard.kt`, `ui/DarkRoomExtrasUi.kt`, `ui/AkrasiaHorizonCard.kt`, & `ui/SelfUpdatePanel.kt` — Modular Tactical HUD cards.
+- **Policy & Core Logic:**
+  - `SystemPolicyManager.kt` — DPM restrictions, companion shield, assist/keyguard, OEM escape locks, split install/uninstall/sideload locks, `setUserControlDisabledPackages` union (including `com.android.vending` protection).
+  - `AppStoreLockManager.kt` — Legacy app-store lock restoration & Play Store unhide safety helper.
+  - `PlayStoreLockManager.kt` & `PlayUpdateWindowStore.kt` — M20.3a OS-level Google Play Store hide-only lock, 15-minute temporary pass alarm, & hidden weekly `02:30–04:30 AM` auto-update window (zero `ConnectivityManager`).
+  - `BrowserDnsPolicyManager.kt` & `BrowserSearchPuzzleManager.kt` — `browser_lock`, `chrome_policy_lock` v2, M20.3b Browser & Search 3-piece puzzle (Chrome Policies, Website Blocks, Explicit Search Block), Site QuickBlock integration, & Private DNS (`dns_lock`).
+  - `ContentShieldManager.kt`, `ContentShieldA11y.kt`, & `SiteQuickBlockStore.kt` — M20–M20.3c Content Shield orchestrator, debounced multilingual accessibility lexicon guard (Arabic Rasm + English), & Direct-Boot Site QuickBlock store.
+  - `DigitalDetoxManager.kt`, `DigitalDetoxStore.kt`, `DigitalDetoxLauncherHelper.kt`, `DigitalDetoxOverlayActivity.kt`, & `DetoxAccessibilityCacheHelper.kt` — M19A Digital Detox Zero-Mercy Whitelist Lockdown runtime, Direct-Boot store, pinned Home overlay activity, & zero-I/O accessibility cache helper.
+  - `DetoxScheduleStore.kt`, `DetoxScheduleReconciler.kt`, & `AppGroupStore.kt` — M19B/M19B.1 Direct-Boot `AtomicFile` recurring weekly Detox schedule store, `setAlarmClock` reconciler, & Direct-Boot named App Groups store.
+  - `PrivateDnsManager.kt` — API 35 Device Owner Private DNS DoT manager with unlimited DoT presets (`PrivateDnsPolicyMath`).
+  - `ZenRuleManager.kt` — Direct Samsung Colour Correction Greyscale (`Settings.Secure` daltonizer `mode 0`) + legacy Zen teardown manager (`ZenRulePolicyMath`).
+  - `DarkRoomGuardManager.kt`, `DarkRoomGuardStore.kt`, & `DarkRoomEnforcementHelper.kt` — M18D 3-layer Dark-Room Guard runtime manager (`STK33512`, screen-ON-only), Direct-Boot store (`focuslock_watchdog_de`), 10s heads-up warning (2s light-to-cancel only — no free cancel), 1h upward-only Greyscale Timer Lock, optional 15m QuickBlock routing (`QuickBlockManager.activateExternalQuickBlock`), legacy M18C standalone suspension cleanup, Timer Lock add-only apps & tightening-only sub-toggles, and bounded self-calibration.
+  - `UsageBehaviorMonitor.kt` — Live `PACKAGE_USAGE_STATS` monitor feeding `BingeVelocityMath`, `04:30 AM` `CircadianUsageEventsMath` top-apps usage, and incremental live foreground package resolution.
+  - `UsageTelemetryEngine.kt`, `UsageTelemetryStore.kt`, & `UsageDigestUploader.kt` — API 35 `UsageEventsQuery` telemetry capture, Direct-Boot store, and pseudonymized digest uploader.
+  - `SelfUpdateManager.kt` — Signed anti-downgrade APK verifier & async Device Owner `PackageInstaller` self-updater (`SelfUpdateVerifyMath`).
+  - `ScheduleManager.kt` — Direct-Boot `AlarmManager` schedule engine, QuickBlock reconciliation, & legacy M18C Dark-Room cleanup.
+  - `QuickBlockManager.kt` & `QuickBlockStorageAlarmHelper.kt` — Direct-Boot Quick Block engine with `AlarmManager` (`ELAPSED_REALTIME_WAKEUP`) expiry scheduling, upward-only external merge (`activateExternalQuickBlock`), truly additive extend (`extendActiveQuickBlock`), live `stateVersion` flow, and non-clobbering suspension reconciler.
+  - `WebViewPolicySyncManager.kt` — Managed WebView URL/DoH restrictions across installed apps.
+  - `WatchdogPreferences.kt` — Direct-Boot (`focuslock_watchdog_de`) persistent state & preferences.
+  - `CooldownManager.kt` — Lock states, upward-only ratchets, cooldown timers, bidirectional interlocks, per-card Timer Locks.
+  - `EmergencyRecoveryManager.kt` — Offline Crockford Base32 recovery vault & reverse-order teardown (including QuickBlock, Digital Detox, Content Shield, Play Store, & Dark-Room cleanup).
+  - `AppSuspensionManager.kt` — App suspension/hiding with `com.sec.android.*` safety filter.
+- **Pure Kotlin Domain (`domain/` & `domain/shield/` — zero `android.*` imports, verified via `scripts/run_domain_tests.sh`):**
+  - `domain/AppGroupMath.kt` — M19B.1 named App Group validation/codec & `HH:MM` wall-clock schedule time parsing (`AppGroupMathTest.kt`).
+  - `domain/DurationInputMath.kt` — M19B.2 `HH:MM` numeric timer duration parsing, clamping, compact formatting, and upward-only boundary validation (`DurationInputMathTest.kt`).
+  - `domain/DigitalDetoxMath.kt`, `domain/DigitalDetoxLauncherMath.kt`, `domain/DetoxGuardFastPathMath.kt`, & `domain/DetoxScheduleMath.kt` — M19A/M19B Digital Detox whitelist union-of-locks, additive extend, Home overlay fast-path, & recurring weekly schedule math (`DigitalDetoxMathTest.kt`, `DetoxGuardFastPathMathTest.kt`, `DetoxScheduleMathTest.kt`).
+  - `domain/PlayStoreLockMath.kt` & `domain/AppStoreLockMath.kt` — M20.3a Play Store hide-only lock / 15m lift / weekly auto-update window & legacy app-store classification math (`PlayStoreLockTest.kt`, `AppStoreLockMathTest.kt`).
+  - `domain/shield/` (`ArabicRasmMatcher.kt`, `ChromeManagedPolicySpec.kt`, `ChromeRestrictionsComposer.kt`, `ExplicitLexiconMatcher.kt`, `GoogleSearchAndPlayGuard.kt`, `PrivateDnsGuardPolicy.kt`, `ShieldPresetPacks.kt`, `ShieldUnionGuard.kt`, `SiteQuickBlockMath.kt`, `WhatsAppSurfaceGuard.kt`) — M20–M20.3c Content Shield, multilingual lexicon matcher, dev-safe bypass packs, Chrome managed policies, Site QuickBlock, & union-of-locks guard math (`domain/shield/*Test.kt`).
+  - `domain/CircadianUsageEventsMath.kt` — Exact `04:30 AM` logical-day `UsageEvents` foreground duration reconstructor, open-session clamping, overlap deduplication, and `Xh Ym` formatting (`CircadianUsageEventsMathTest.kt`).
+  - `domain/CooldownMath.kt` — Pure duration, ratchet, additive deadline extend, and cooldown math (`CooldownMathTest.kt`).
+  - `domain/RecoveryMath.kt` — Pure recovery code & lockout math (`RecoveryMathTest.kt`).
+  - `domain/ScheduleMath.kt` & `domain/ScheduleCodec.kt` — Schedule window evaluation & wire codec (`ScheduleMathTest.kt`, `ScheduleCodecTest.kt`).
+  - `domain/ResetTimerMath.kt` — Reset timer & 4-4-4-4 box-breathing cue math (`ResetTimerMathTest.kt`).
+  - `domain/QuickBlockMath.kt`, `domain/QuickBlockPerAppMath.kt`, `domain/QuickBlockSessionCodec.kt`, & `domain/QuickBlockReconcileMath.kt` — Upward-only external merge, per-app & truly additive extend Quick Block engine, wire codec, denylist, & reconcile math (`QuickBlockMathTest.kt`, `QuickBlockReconcileMathTest.kt`).
+  - `domain/DarkRoomGuardMath.kt` & `domain/DarkRoomLegacyTiltMath.kt` — M18D 3-layer Dark-Room Guard state machine (distraction-app gate, 20s dwell + 10s warning with 2s light-to-cancel, `22:00–06:00` night window, Timer Lock add-only apps & tightening-only sub-toggle guards, upward-only 1h Greyscale Timer Lock) & legacy tilt/lux evaluators (`DarkRoomGuardMathTest.kt`).
+  - `domain/DarkRoomCalibrationMath.kt` — Bounded on-device self-calibration (30-entry ring buffer, 7d `>= 3` / `> 40%` over `5+` false-alarm trigger, immutable clamps `dwell [15, 45]s`, `enterLux [1.0, 4.0]`, `exitLux [enter+3.0, 12.0]`, no auto-apply, deterministic rollback & Galaxy A14 defaults reset) (`DarkRoomCalibrationMathTest.kt`).
+  - `domain/GoogleAppGuardMath.kt` — History Accountability, Gemini-safe Google App guard, & Colour Correction screen matching (`GoogleAppGuardMathTest.kt`).
+  - `domain/SelfUpdateVerifyMath.kt` — APK signature/version verification & Chrome download policy (`github.com`/`githubusercontent.com` exemption) math (`SelfUpdateVerifyMathTest.kt`).
+  - `domain/ShieldCardLockMath.kt` — Per-card Timer Lock + Core Timer OR-gating math (`ShieldCardLockMathTest.kt`).
+  - `domain/UrlBlocklistMath.kt` — Custom URL blocklist & Adult-Game Hubs normalization math (`UrlBlocklistMathTest.kt`).
+  - `domain/UsageSessionReconstructor.kt`, `domain/UsageQuotaMath.kt`, & `domain/UsageDigestMath.kt` — Dual-bucket usage sessions, active-only quotas & 04:30 circadian reset, & pseudonymized digests (`UsageSessionReconstructorTest.kt`, `UsageQuotaMathTest.kt`, `UsageDigestMathTest.kt`).
+  - `domain/PrivateDnsPolicyMath.kt` — DoT hostname validation, 30-day bounded lock, additive lock extension, & drift reconciliation (`PrivateDnsPolicyMathTest.kt`).
+  - `domain/ZenRulePolicyMath.kt` — Zen schedule union, strictest-tier selection, & alarm/emergency safety invariants (`ZenRulePolicyMathTest.kt`).
+  - `domain/NotificationDigestMath.kt` — Quiet-window notification batching & critical bypass rules (`NotificationDigestMathTest.kt`).
+  - `domain/AkrasiaRuleMath.kt` — Asymmetric 7-day rule-loosening horizon & 1-per-7-day emergency override token math (`AkrasiaRuleMathTest.kt`).
+  - `domain/BingeVelocityMath.kt` — Rolling-window binge-velocity circuit breaker & cooldown/grayscale recommendation math (`BingeVelocityMathTest.kt`).
+- **Services & Receivers:**
+  - `SettingsGuardAccessibilityService.kt` — Anti-race Settings/Device Care, Colour Correction, Digital Detox overlay redirect, Content Shield lexicon guard, & overlay guard (with 60s Usage Access exemption).
+  - `DetoxNotificationListenerService.kt` — M19A Digital Detox custom notification mute listener (always exempting Calls, Alarms, FocusLock, SystemUI).
+  - `AccessibilityWatchdogService.kt` — Accessibility self-healing watchdog.
+  - `ScheduleAlarmReceiver.kt` — Direct-Boot schedule transition, QuickBlock expiry (`ACTION_QUICK_BLOCK_EXPIRE`), Digital Detox & Detox Schedule alarms, Play Store 15m lift / weekly update alarms, & legacy M18C Dark-Room cleanup alarm receiver.
+  - `BootReceiver.kt` — Direct-Boot & boot-completed policy re-enforcement.
+  - `DeviceOwnerReceiver.kt` — `DeviceAdminReceiver` entry point.
 
-## Device Owner Hard Invariants (NEVER VIOLATE)
-1. **Lock Task / Boot Shield (`startLockTask`)**:
-   - Must verify `dpm.isLockTaskPermitted(packageName)` before entering Lock Task.
-   - Must include a hard failsafe timeout (<= 15 seconds) or guaranteed escape trigger that calls `stopLockTask()`.
-   - Must never trap the user in an infinite boot/lock loop if the app crashes or the screen unlocks.
-2. **App Freezing (`setApplicationHidden`)**:
-   - Must check a hard denylist before hiding any package.
-   - NEVER allow hiding: `android`, `com.android.systemui`, `com.android.settings`, `com.google.android.gms`, `com.android.vending`, `com.focuslock.app`, Samsung launcher/system UI (`com.sec.android.*`), the active IME keyboard, the active WebView provider, or any package required by `AccessibilityWatchdogService`.
-   - Every hide operation must be reversible via an explicit unhide method.
+## 3. Non-Negotiable Invariants
+1. **Zero root** and **zero Samsung Knox SDK** — use only standard Android API <= 35 Device Owner APIs.
+2. **Zero `DISALLOW_FACTORY_RESET`** — never block factory reset (hard-blocked by `focuslock_audit.py`).
+3. **Zero full-packet `VpnService`** — enforce filtering via Private DNS + Chrome/WebView managed policies.
+4. **Zero `FOREVER` permanent locks** — every lock must have a bounded cooldown and preserve friend-held offline emergency recovery (`EmergencyRecoveryManager`).
+5. **Hard Denylists:**
+   - Keep `com.google.android.googlequicksearchbox` in `OEM_ESCAPE_HARD_DENYLIST`.
+   - Keep `com.android.vending` free of WebView managed restrictions (`WEBVIEW_HARD_DENYLIST`).
+6. **Pure Kotlin Domain Seam:**
+   - `app/src/main/java/com/focuslock/app/domain/` must remain pure Kotlin with **zero `android.*` imports**.
+7. **Direct-Boot Storage:**
+   - Preserve device-encrypted SharedPreferences (`focuslock_watchdog_de`) for all lock, cooldown, Dark-Room calibration, and recovery state.
+8. **M18C/M18D Dark-Room, QuickBlock Routing, Timer Lock & Additive-Extend Invariants:**
+   - Calibration clamps are hard-coded and immutable: `dwellSeconds in [15, 45]`, `enterLux in [1.0f, 4.0f]`, `exitLux in [enterLux + 3.0f, 12.0f]`.
+   - Self-calibration can **never** auto-apply silently, can **never** shorten or disable the 1-hour upward-only Greyscale Timer Lock or 15-minute QuickBlock routing, and must always support one-tap deterministic rollback + reset to Galaxy A14 defaults (`2.0 lx / 6.0 lx / 20s`).
+   - Dark-Room 15m distraction app blocking routes exclusively through `QuickBlockManager.activateExternalQuickBlock` (`max(existingQuickBlockExpiryMs, nowMs + 15m)` + package union + `AlarmManager` expiry), with startup/upgrade cleanup releasing any legacy M18C standalone suspensions.
+   - Dark-Room `WARNING` has **zero free cancel in dark** and aborts only on `lux >= exitLux` for 2 consecutive seconds (feeding `DarkRoomCalibrationMath` only on immediate brief-dip light recoveries).
+   - Standardize all copy to **Timer Lock** (never "Card Lock"). While Dark-Room Guard's Timer Lock is active: Distraction Apps are strictly add-only (UI + `DarkRoomGuardStore`), `"Block distraction apps in QuickBlock (15m)"` is ON-only, and `"NIGHT WINDOW (22:00–06:00)"` is OFF-only (24/7 tightening).
+   - Every active timed **Extend** action (`QuickBlockEngine.extendActiveAdditive`, `PrivateDnsPolicyMath.extendLockUntilMillis`, `CooldownMath.computeAdditiveEndMs`) is strictly additive: `min(max(existingEndMs, nowMs) + addedDurationMs, nowMs + maxCapMs)` (never resetting to `nowMs + addedDurationMs`, and always capped — zero `FOREVER`).
+   - Keep every modular UI, manager, and domain `.kt` file `<= 350` LOC and keep temporary verification artifacts strictly under `build/tmp/` (never `/tmp/`, always deleted before commit).
+9. **M18F QuickBlock Ownership Isolation & Zero-Tap Auto-Unblock (`applyDpmSuspensionOnly`):**
+   - `AppSuspensionManager.applyDpmSuspensionOnly(context, packages, suspended)` enforces `QuickBlockReconcileMath.HARD_DENYLIST`, `com.sec.android.*`, and dynamic protected-package filters while calling `dpm.setPackagesSuspended` **without** touching `userSuspendedPackages` or Shields manual-suspend state.
+   - All `QuickBlockManager` operations (`startOrExtendQuickBlock`, `activateExternalQuickBlock`, `extendActiveQuickBlock`, `reconcileActiveQuickBlocks`, `emergencyClearAll`) route exclusively through `applyDpmSuspensionOnly` (never `setPackageSuspended`).
+   - `MainActivity.reconcileSuspendLocksOnIo` and `SuspendControlsUi` exclude QuickBlock-only (and active schedule-only) packages from `userSuspendedPackages` backfill, `CooldownManager` manual keys, bulk manual cooldowns, and `MANUAL | SUSPENDED` badges so Dark-Room 15m and QuickBlock sessions live strictly in QuickBlock and auto-unblock with zero manual tap.
+   - Four redundant auto-unblock triggers guarantee `00:00` release: explicit `AlarmManager` (`ACTION_QUICK_BLOCK_EXPIRE` -> `ScheduleAlarmReceiver`), zero-I/O cached `nextQuickBlockExpiryMs` check in `SettingsGuardAccessibilityService` (screen-ON / window events / handler timer), live `QuickBlockSection` countdown expiry, and lifecycle reconciliation (`MainActivity.onResume`, boot, `ScheduleManager`).
+10. **M19A / M20–M20.3c / M19B / M19B.1 / M19B.2 Invariants:**
+   - **Digital Detox (M19A/M19B):** Strict Union-of-Locks (`ManualShield || QuickBlock || Schedule || DetoxNonWhitelisted`), Zero-Mercy bounded sessions (`15m`–`24h`, additive extend only, mid-session remove-only whitelist), recurring weekly schedules persisted via Direct-Boot `AtomicFile` (`DetoxScheduleStore`) and reconciled with `setAlarmClock` (`DetoxScheduleReconciler`).
+   - **Content Shield & Play Store Lock (M20–M20.3c):** Zero `ConnectivityManager`, zero `VpnService`, hide-only `com.android.vending` with 15m pass alarm + hidden weekly `02:30–04:30 AM` auto-update window, unlimited DoT presets, dev-safe bypass packs, and debounced multilingual lexicon matching.
+   - **Custom Numeric Inputs & App Groups (M19B.1/M19B.2):** `CustomTimeInputRow` (`00:00`–`23:59` wall-clock) and `CustomDurationInputRow` + `DurationInputMath` (`HH:MM` timer durations) always preserve 1-tap preset chips, clamp to caller min/max bounds, and strictly enforce upward-only Timer Lock extension (`30s`–`7d`, never shortening an active lock).
 
-## Required End-of-Task Report
-After editing, always output:
-1. Exact files modified (1-line reason each).
-2. Every `DevicePolicyManager`, `AccessibilityService`, or `BroadcastReceiver` call added or changed (or state "None").
-3. Exact manual test steps and the `adb logcat` tag to verify on the Galaxy A14.
+## 4. Workflow & Scoped Docs Routing Table
+- **Locate-then-read:** Use `rg -n` and bounded `sed -n` slices (<= 100 lines) instead of full-file reads on large files.
+- **Branch discipline:** Always work on and push only to `ai/<short-task-name>` branches; never commit or push directly to `main`.
+- **Offline VM & CI hygiene:** Run pure-JVM domain tests, `K2JVM_API35_TYPECHECK`, and `python3 scripts/focuslock_audit.py` locally (placing any temporary outputs under `build/tmp/` and deleting them before commit). Never run local `gradle` or `local_verify.sh`, and never poll GitHub Actions CI in a loop.
+- **Docs-only branches:** Skip CI dispatch when only Markdown files are modified.
 
-## Verified Baseline & Hardware Testing Rules
-- **Verified Baseline (M4B Step 1)**: Manual 10-second Lock Task (auto-release at 10s, cross-tab manual exit, and screen-off >10s safe release on unlock) is verified working on Samsung Galaxy A14 (SM-A145F) running Android 15 / One UI 7.0.
-- **PC/ADB Mandatory Pre-Flight Rule**: Any build modifying `BootReceiver.kt` or boot-triggered Lock Task MUST NOT be tested phone-only. It requires a PC with live `adb devices` confirmed before APK installation, and `adb shell am force-stop com.focuslock.app` ready as the USB escape hatch.
-
-## Verification Tooling
-- A `PreToolUse` hook (`.agents/hooks.json` -> `scripts/protected_files_gate.py`) hard-blocks edits to protected files and `DISALLOW_FACTORY_RESET`.
-- Before committing, run `python3 scripts/focuslock_audit.py` (or `python3 scripts/focuslock_audit.py --allow-suspension-manager` ONLY if Patch 2 requires a helper in `AppSuspensionManager.kt`) instead of writing ad-hoc inline Python verification scripts. Fix all `FAIL` and `WARN` items before pushing.
-
-## Milestone 6 (Patch 1 of 2) Snapshot
-- `BrowserDnsPolicyManager.kt` owns `browser_lock` (Chrome http/https persistent preferred + 4-probe generic browser discovery/suspension + foreground auto-sweep), `chrome_policy_lock` (`setApplicationRestrictions` with typed `IncognitoModeAvailability=1`, `DnsOverHttpsMode="off"`, `ForceGoogleSafeSearch`, `ForceYouTubeRestrict`, `String[] URLBlocklist/URLAllowlist`), and `dns_lock` (RFC 7858 validation + atomic DoT host before `DISALLOW_CONFIG_PRIVATE_DNS`/`DISALLOW_CONFIG_VPN`).
-- `CooldownManager.kt` & `WatchdogPreferences.kt` (Direct-Boot `focuslock_watchdog_de`) register all 6 keys (`launcher_lock`, `default_apps_lock`, `recents_lock`, `browser_lock`, `chrome_policy_lock`, `dns_lock`) with `30s`-`7d` presets; `SAFE_BATCH_EXCLUDED_LOCK_KEYS` skips `adb_lock`, `install_lock`, `recents_lock`, `default_apps_lock`, `dns_lock`.
-- `launcher_lock` <-> `recents_lock` bidirectional interlock (UI + IO): `recents_lock` requires `com.focus.launcher` installed, ready, and pinned via `launcher_lock` before suspending `com.sec.android.app.launcher` (`setPackagesSuspended` only); `launcher_lock` refuses unlock cooldown & completion while `recents_lock` is armed.
-- Ownership isolation: `browserLockSuspendedPackages` tracks only newly `browser_lock`-suspended browsers and never unsuspends `userSuspendedPackages` or `hiddenPackages`; `chrome_policy_lock` stores JSON config in `DE_KEY_CHROME_POLICY_CONFIG_JSON` and enforces strict monotonic one-way updates while armed or cooling down.
-
-## FocusLock Vault v1 Final Architecture
-- **Duration Ladder & Upward-Only Ratchet (`CooldownManager.kt`, `LockControlsUi.kt`)**:
-  - 9 standard presets (`30s`, `1h`, `6h`, `12h`, `24h`, `2d`, `3d`, `5d`, `7d`) in a 3x3 grid (`86_400_000L` formats as `24h`, `2L * 86_400_000L` as `2d`); 6 high-security presets (`12h`-`7d`) in a 2x3 grid (`adb_lock`, `safe_boot_lock`, `recovery_key_lock`).
-  - `ratchetArmedDurationUp` enforces monotonic increases strictly in domain logic (rejects `<= existingArmedMs` and enforces minimum durations), atomically cancels any active unlock cooldown when extending, persists via Direct-Boot synchronous `commit()`, and drives both single-card `↑` chips and **Batch Arm & Ratchet Up**.
-- **Universal Per-App `SUSPEND` Dialer (`SuspendControlsUi.kt`, `CooldownManager.kt`, `WatchdogPreferences.kt`)**:
-  - Independent `app_suspend:<pkg>` and `app_freeze:<pkg>` keys (separate from system lock keys), Direct-Boot `defaultAppLockDurationMs` (default `30s`), one-time `30s` upgrade backfill for pre-existing suspended/hidden packages not exclusively held by `browser_lock`, inline expandable 3x3 timer/ratchet pills, collapsible Universal App Dialer card (default timer + batch lock/ratchet), and bulk unlock replaced with **Start Cooldown for All Locked Apps**.
-  - Mutual ownership isolation with `browser_lock`: `SUSPEND` cannot suspend `com.android.chrome` or unsuspend `browser_lock`-held browsers while `browser_lock` is armed; unlocking `browser_lock` never unsuspends a browser that has an active `app_suspend:<pkg>` lock.
-- **Companion Shield, Sideload & Apps Control (`SystemPolicyManager.kt`)**:
-  - `companion_shield_lock`: protects user-selected companion apps (e.g., `com.focus.launcher`) via unified `reconcileUserControlDisabledPackages()` (API 30+ guard) and per-package `setUninstallBlocked`; monotonic one-way additions while armed; unlocking never strips FocusLock itself while `user_control_lock` or `uninstall_lock` is armed.
-  - `unknown_sources_lock`: `UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY` (API 29+ guard), excluded from Select All Safe.
-  - `apps_control_lock`: `UserManager.DISALLOW_APPS_CONTROL`, mandatory confirmation dialog at any duration (including `30s`) and on upward ratchet, excluded from Select All Safe.
-  - `AppSuspensionManager.kt` remains untouched with its broad `com.sec.android.*` safety filter intact.
-- **Offline Emergency Recovery Vault (`EmergencyRecoveryManager.kt`, `WatchdogPreferences.kt`, `LockControlsUi.kt`)**:
-  - 100% offline 16-char Crockford Base32 (`XXXX-XXXX-XXXX-XXXX`) generated with `SecureRandom`, stored only as 16-byte salt + `PBKDF2WithHmacSHA256` (100,000 iterations, iterated SHA-256 fallback) via Direct-Boot `commit()`, verified with `MessageDigest.isEqual`.
-  - Direct-Boot persistent brute-force lockout (5 consecutive failures -> 15-minute lockout across kill/reboot).
-  - Anti-tamper `recovery_key_lock` (`>= 12h`): disabling or rotating requires either the current valid code or completing the cooldown.
-  - Strict reverse-order teardown (`recents_lock` strictly before `launcher_lock`; DNS restrictions cleared before `setGlobalPrivateDnsModeOpportunistic`); supports High-Impact Only or All System Locks scope.
-- **Patch 1 DNS & UI Hotfixes (`BrowserDnsPolicyManager.kt`, `LockControlsUi.kt`, `MainActivity.kt`)**:
-  - Header updated to `FOCUSLOCK // VAULT v1`; DNS preset chips shortened to `AdGuard`, `Cloudflare`, `Custom` with explicit `dnsCustomMode` so unlocked selections never snap back to `livePrivateDnsHost` on refresh/recomposition.
-  - `armDnsLock` checks verified manual Private DNS fallback (`dpm.getGlobalPrivateDnsMode/Host` and `Settings.Global` `private_dns_mode/specifier`) when `setGlobalPrivateDnsModeSpecifiedHost` fails/throws on port-853 probe; if matching host is already configured, locks `DISALLOW_CONFIG_PRIVATE_DNS` + `DISALLOW_CONFIG_VPN`. Unlock always clears restrictions first and logs opportunistic reset status without failing unlock.
-
-## M7.5 Watchdog & Overlay Guard Hardening
-- Dedicated `SettingsGuardAccessibilityService.kt` (`res/xml/settings_guard_accessibility_config.xml`, `res/values/strings.xml`, registered in `AndroidManifest.xml` + `proguard-rules.pro`) guards Settings/Device Care with XML package scoping, `OnSharedPreferenceChangeListener` caching (zero disk I/O per event), multi-window `windows` scan (`<= 120` nodes, depth `<= 10`), stale-class freshness protection, and debounced `GLOBAL_ACTION_BACK` -> single `GLOBAL_ACTION_HOME` escalation (`AccessibilityWatchdogService.kt` untouched).
-- `watchdog_lock` (`30s`–`7d` + upward ratchet, All-Locks recovery teardown): monotonically locks `WATCHDOG` tab Stop/uncheck (UI + `WatchdogPreferences`), auto-guards `SettingsGuardAccessibilityService` for self-healing via `WRITE_SECURE_SETTINGS`, and guards Accessibility Settings + Samsung Device Care sleeping rules targeting FocusLock.
-- `overlay_guard_lock` (`30s`–`7d` + upward ratchet, High-Impact + All-Locks recovery teardown): surgically guards `"Appear on top"` Settings screens (`Block Entire Screen` default vs monotonic `Protected Apps Only`) without touching `UserManager.DISALLOW_APPS_CONTROL` or general App Info.
-- **Reminder:** Re-lock `"AndroidManifest.xml"` and `"/res/xml/"` / `"res/xml/"` in `scripts/protected_files_gate.py` and `scripts/focuslock_audit.py` after M7.5 merges.
-
-## M8A Anti-Race & Tier-1 Hardening
-- `SettingsGuardAccessibilityService.kt` anti-race hardening: runtime `notificationTimeout = 0L` + `TYPE_VIEW_CLICKED` pre-emptive row intercept (`Appear on top` in `App info` without blocking normal `App info`, plus FocusLock rows in Accessibility/Device Care), instant opaque touch-eating `TYPE_ACCESSIBILITY_OVERLAY` shield (`350ms` non-Settings/Home dismiss + `1_500ms` hard TTL + lifecycle/disarm teardown), and direct `GLOBAL_ACTION_HOME` at `120ms` throttle.
-- `chrome_policy_lock` v2 (`BrowserDnsPolicyManager.kt`): 22 Android-verified Chrome policies (zero Desktop-only keys), JSON-encoded `URLBlocklist` (`<= 1,000`) merging user rules with proxy/archive/alt-search/`chrome://flags|inspect|net-internals|net-export`/non-HTTP-scheme defaults, and Chrome Clear-Data protection via `reconcileUserControlDisabledPackages()` while `chrome_policy_lock` or `browser_lock` is armed.
-- `webview_shield_lock` (`WebViewPolicySyncManager.kt`, `M8HardeningUi.kt`): pushes `com.android.browser:URLBlocklist`, `URLAllowlist`, and `DnsOverHttpsMode="off"` (stripping `chrome://*`) across installed user apps + verified system WebView hosts (`captiveportallogin`, Gmail, Samsung Account, Settings), with manual Re-Sync, auto-resync on Chrome URL updates, and isolated `Bundle()` disarm cleanup.
-- Android 15 DPM & One UI 7 reinforcements (`SystemPolicyManager.kt`, `M8HardeningUi.kt`, `EmergencyRecoveryManager.kt`): `DISALLOW_NETWORK_RESET` in `dns_lock` (preserving M7 manual Private DNS fallback), `ADB_ENABLED=0` in `adb_lock`, `POST_NOTIFICATIONS` grant + best-effort `setPermittedAccessibilityServices` in `watchdog_lock`, `assist_keyguard_lock` (`DISALLOW_ASSIST_CONTENT` API 35+, `DISALLOW_USER_SWITCH` API 28+, `KEYGUARD_DISABLE_SHORTCUTS_ALL` API 34+, secondary-user audit), opt-in monotonic `oem_escape_lock` (19 curated One UI 7 escape packages, isolated from `SUSPEND`), and `OneUiPersistenceChecklistCard` in `WATCHDOG`.
-- M8B-Lite safety & tamper closure: `WebViewPolicySyncManager` read-modify-write `Bundle` merge/cleanup + `WEBVIEW_HARD_DENYLIST` (no system host clobbering), `DISALLOW_SAFE_BOOT` in `watchdog_lock`, `DISALLOW_ADD_USER` in `assist_keyguard_lock`, `chrome://download-internals|chrome-urls` + domain-only `URLBlocklist` `http(s)://` stripping (preserving `chrome://policy`), and `googlequicksearchbox` <-> Gemini warning.
-
-## Local Verification & Build Hygiene
-- Check `command -v /usr/share/gradle/bin/gradle >/dev/null 2>&1` first (if missing on a bare VM, print `LOCAL_GRADLE_UNAVAILABLE` and fall back to GitHub Actions CI).
-- Fast mid-edit check: `ANDROID_HOME=/opt/android-sdk /usr/share/gradle/bin/gradle compileReleaseKotlin --no-daemon --console=plain --warning-mode=none > /tmp/focuslock_gradle.log 2>&1`
-- Mandatory pre-push gate: `ANDROID_HOME=/opt/android-sdk /usr/share/gradle/bin/gradle assembleRelease --no-daemon --console=plain --warning-mode=none > /tmp/focuslock_gradle.log 2>&1`
-- On failure, inspect only compressed errors (<=30 lines): `grep -E "e:|ERROR|FAILURE|Lint|R8|\.kt:[0-9]+" /tmp/focuslock_gradle.log | head -n 30`
-- Always run `rm -rf .gradle app/build` before committing.
-- Monolith read discipline: for files >350 LOC (`MainActivity.kt`, `LockControlsUi.kt`, `SystemPolicyManager.kt`, `BrowserDnsPolicyManager.kt`), use `rg -n --max-count 20` + <=100-line slices instead of full-file reads.
-- Cap remote CI retry loops at 2 rounds max before escalating.
+| When editing... | Read first |
+| :--- | :--- |
+| `SystemPolicyManager.kt`, `WebViewPolicySyncManager.kt`, `BrowserDnsPolicyManager.kt`, `BootReceiver.kt`, or `AndroidManifest.xml` | [docs/device-owner-invariants.md](docs/device-owner-invariants.md) |
+| `domain/`, `app/src/test/`, `app/build.gradle.kts`, or `.github/workflows/build.yml` | [docs/ci-and-testing.md](docs/ci-and-testing.md) |

@@ -72,11 +72,15 @@ class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (
-            action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
-            action != Intent.ACTION_BOOT_COMPLETED &&
-            action != Intent.ACTION_MY_PACKAGE_REPLACED
-        ) {
+        val isTimeOrZoneChange =
+            action == Intent.ACTION_TIME_CHANGED ||
+            action == Intent.ACTION_TIMEZONE_CHANGED
+        val isBootOrUpdate =
+            action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
+            action == Intent.ACTION_BOOT_COMPLETED ||
+            action == Intent.ACTION_MY_PACKAGE_REPLACED
+
+        if (!isBootOrUpdate && !isTimeOrZoneChange) {
             return
         }
 
@@ -88,13 +92,26 @@ class BootReceiver : BroadcastReceiver() {
 
         val shouldEvaluateBootShield = action == Intent.ACTION_BOOT_COMPLETED
         val isLockedBoot = action == Intent.ACTION_LOCKED_BOOT_COMPLETED
-        if (!hasPermission && !shouldEvaluateBootShield && !isLockedBoot) return
 
         val pendingResult = goAsync()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope.launch {
             try {
                 withTimeout(BOOT_WORK_TIMEOUT_MS) {
+                    try {
+                        ScheduleManager.reconcileAndScheduleNext(appContext, action)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to reconcile schedule from $action", e)
+                    }
+
+                    if (isTimeOrZoneChange) {
+                        return@withTimeout
+                    }
+
+                    if (!hasPermission && !shouldEvaluateBootShield && !isLockedBoot) {
+                        return@withTimeout
+                    }
+
                     var shouldStartWatchdog = false
                     if (hasPermission) {
                         try {

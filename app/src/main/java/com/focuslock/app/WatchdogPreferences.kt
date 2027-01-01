@@ -3,6 +3,7 @@ package com.focuslock.app
 import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import android.os.UserManager
 import android.provider.Settings
 import android.util.Log
@@ -19,6 +20,12 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import com.focuslock.app.domain.ResetTimerMath
+import com.focuslock.app.domain.ResetTimerPreset
+import com.focuslock.app.domain.ResetTimerState
+import com.focuslock.app.domain.ScheduleCodec
+import com.focuslock.app.domain.ScheduleRule
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 
@@ -53,6 +60,13 @@ object WatchdogPreferences {
     private const val DE_KEY_USER_SUSPENDED_PACKAGES = "user_suspended_packages"
     private const val DE_KEY_CHROME_POLICY_LOCK_ENABLED = "chrome_policy_lock_enabled"
     private const val DE_KEY_CHROME_POLICY_CONFIG_JSON = "chrome_policy_config_json"
+    private const val DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED = "chrome_account_guard_lock_enabled"
+    internal const val DE_KEY_HISTORY_ACCOUNTABILITY_LOCK_ENABLED = "history_accountability_lock_enabled"
+    internal const val DE_KEY_HISTORY_LOCK_BOOT_COUNT = "history_accountability_lock_boot_count"
+    internal const val DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS = "history_accountability_lock_target_elapsed_ms"
+    internal const val DE_KEY_HISTORY_LOCK_TARGET_WALL_MS = "history_accountability_lock_target_wall_ms"
+    internal const val DE_KEY_HISTORY_LOCK_STARTED_WALL_MS = "history_accountability_lock_started_wall_ms"
+    internal const val DE_KEY_HISTORY_LOCK_DURATION_MS = "history_accountability_lock_duration_ms"
     private const val DE_KEY_DNS_LOCK_ENABLED = "dns_lock_enabled"
     private const val DE_KEY_DNS_PROVIDER_HOSTNAME = "dns_provider_hostname"
     private const val DE_KEY_DEFAULT_APP_LOCK_DURATION_MS = "default_app_lock_duration_ms"
@@ -77,6 +91,37 @@ object WatchdogPreferences {
     private const val DE_KEY_RECOVERY_LOCKOUT_BOOT_COUNT = "recovery_lockout_boot_count"
     private const val DE_KEY_RECOVERY_LOCKOUT_TARGET_ELAPSED_MS = "recovery_lockout_target_elapsed_ms"
     private const val DE_KEY_RECOVERY_LOCKOUT_TARGET_WALL_MS = "recovery_lockout_target_wall_ms"
+    private const val DE_KEY_SCHEDULE_RULES_SERIALIZED = "schedule_rules_serialized"
+    private const val DE_KEY_SCHEDULE_TARGET_PACKAGES = "schedule_target_packages"
+    private const val DE_KEY_SCHEDULE_APPLIED_ACTIVE = "schedule_applied_active"
+    internal const val DE_KEY_RESET_TIMER_STATE_JSON = "reset_timer_state_json"
+    internal const val DE_KEY_GRAYSCALE_ENABLED = "grayscale_shield_enabled"
+    internal const val DE_KEY_ZEN_SHIELD_ENABLED = "zen_shield_enabled"
+    internal const val DE_KEY_ADULT_GAME_HUBS_ENABLED = "adult_game_hubs_enabled"
+    internal const val DE_KEY_PROXY_TRANSLATE_BYPASS_ENABLED = "proxy_translate_bypass_enabled"
+    internal const val DE_KEY_AI_ADULT_HUBS_ENABLED = "ai_adult_hubs_enabled"
+    internal const val DE_KEY_CUSTOM_URL_BLOCKLIST_JSON = "custom_url_blocklist_json"
+    internal const val DE_KEY_SELF_UNINSTALL_LOCK_ENABLED = "self_uninstall_lock_enabled"
+    internal const val DE_KEY_SELF_UPDATE_LOCK_ENABLED = "self_update_lock_enabled"
+    internal const val DE_KEY_APP_STORES_LOCK_ENABLED = "app_stores_lock_enabled"
+    internal const val DE_KEY_APP_STORES_LOCK_SUSPENDED_PACKAGES = "app_stores_lock_suspended_packages"
+    internal const val DE_KEY_APP_STORES_LOCK_HIDDEN_PACKAGES = "app_stores_lock_hidden_packages"
+    internal const val DE_KEY_HISTORY_CARD_LOCK_ARMED = "history_card_lock_armed"
+    internal const val DE_KEY_URL_BLOCKLIST_CARD_LOCK_ARMED = "url_blocklist_card_lock_armed"
+    internal const val DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED = "zen_grayscale_card_lock_armed"
+    internal const val DE_KEY_PRIVATE_DNS_CARD_LOCK_ARMED = "private_dns_card_lock_armed"
+    internal const val DE_KEY_CONTENT_SHIELD_LOCK_ARMED = "content_shield_lock_armed"
+    internal const val DE_KEY_PLAY_STORE_LOCK_ARMED = "play_store_lock_armed"
+    internal const val DE_KEY_CHROME_POLICIES_LOCK_ARMED = "chrome_policies_lock_armed"
+    internal const val DE_KEY_WEBSITE_BLOCKS_LOCK_ARMED = "website_blocks_lock_armed"
+    internal const val DE_KEY_EXPLICIT_SEARCH_LOCK_ARMED = "explicit_search_lock_armed"
+    internal const val DE_KEY_DETOX_SCHEDULES_LOCK_ARMED = "detox_schedules_lock_armed"
+    internal const val DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED = "website_blocks_permanent_enabled"
+    internal const val DE_KEY_DARK_ROOM_GUARD_ENABLED = "dark_room_guard_enabled"
+    internal const val DE_KEY_DARK_ROOM_CARD_LOCK_ARMED = "dark_room_card_lock_armed"
+    internal const val DE_KEY_BINGE_VELOCITY_ENABLED = "binge_velocity_enabled"
+    internal const val DE_KEY_BINGE_VELOCITY_CARD_LOCK_ARMED = "binge_velocity_card_lock_armed"
+    internal const val DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS = "usage_access_exempt_until_elapsed_ms"
 
     const val BOOT_COUNT_UNSET = -1
     const val DEFAULT_UNLOCK_COOLDOWN_MS = 30_000L
@@ -1127,6 +1172,17 @@ object WatchdogPreferences {
             "appsControlLockEnabled"
         )
 
+    fun isChromeAccountGuardLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED)
+
+    fun setChromeAccountGuardLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_CHROME_ACCOUNT_GUARD_LOCK_ENABLED,
+            enabled,
+            "chromeAccountGuardLockEnabled"
+        )
+
     data class StoredRecoveryState(
         val enabled: Boolean = false,
         val saltHex: String = "",
@@ -1461,4 +1517,401 @@ object WatchdogPreferences {
             emptySet(),
             "oemEscapeHiddenPackages"
         )
+
+    fun getScheduleRulesDirectBoot(context: Context): List<ScheduleRule> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = dePrefs.getString(DE_KEY_SCHEDULE_RULES_SERIALIZED, "") ?: ""
+            return ScheduleCodec.decode(raw)
+        }
+    }
+
+    fun setScheduleRulesDirectBoot(context: Context, rules: List<ScheduleRule>): Boolean {
+        val appContext = context.applicationContext
+        val encoded = ScheduleCodec.encode(rules)
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_SCHEDULE_RULES_SERIALIZED, encoded)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist scheduleRules to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun getScheduleTargetPackagesDirectBoot(context: Context): Set<String> =
+        readStringSetDirectBoot(context, DE_KEY_SCHEDULE_TARGET_PACKAGES)
+
+    fun setScheduleTargetPackagesDirectBoot(context: Context, packages: Set<String>): Boolean =
+        writeStringSetDirectBoot(
+            context,
+            DE_KEY_SCHEDULE_TARGET_PACKAGES,
+            packages,
+            "scheduleTargetPackages"
+        )
+
+    fun isScheduleAppliedActiveDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_SCHEDULE_APPLIED_ACTIVE, defaultValue = false)
+
+    fun setScheduleAppliedActiveDirectBoot(context: Context, active: Boolean): Boolean =
+        writeBooleanDirectBoot(
+            context,
+            DE_KEY_SCHEDULE_APPLIED_ACTIVE,
+            active,
+            "scheduleAppliedActive"
+        )
+
+    fun parseResetTimerStateJson(raw: String?): ResetTimerState? {
+        if (raw.isNullOrBlank()) return null
+        return try {
+            val obj = JSONObject(raw)
+            val presetName = obj.optString("preset", "")
+            val preset = ResetTimerPreset.entries.firstOrNull { it.name == presetName }
+                ?: return null
+            val durationMs = obj.optLong("durationMs", preset.durationMs)
+            if (durationMs <= 0L) return null
+            ResetTimerState(
+                preset = preset,
+                durationMs = durationMs,
+                startedElapsedMs = obj.optLong("startedElapsedMs", 0L),
+                startedWallMs = obj.optLong("startedWallMs", 0L),
+                startedBootCount = obj.optInt("startedBootCount", BOOT_COUNT_UNSET),
+                active = obj.optBoolean("active", false)
+            )
+        } catch (e: Exception) {
+            Log.w(SHIELD_TAG, "Failed to parse resetTimerState from DE storage", e)
+            null
+        }
+    }
+
+    fun getResetTimerStateDirectBoot(context: Context): ResetTimerState? {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return parseResetTimerStateJson(dePrefs.getString(DE_KEY_RESET_TIMER_STATE_JSON, null))
+        }
+    }
+
+    fun getCoreTimerRemainingMsDirectBoot(context: Context): Long {
+        val appContext = context.applicationContext
+        val state = getResetTimerStateDirectBoot(appContext) ?: return 0L
+        return ResetTimerMath.remainingMs(
+            state = state,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            nowWallMs = System.currentTimeMillis(),
+            currentBootCount = getCurrentBootCount(appContext)
+        )
+    }
+
+    fun isCoreTimerArmedDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val state = getResetTimerStateDirectBoot(appContext)
+        return ResetTimerMath.isCoreTimerArmed(
+            state = state,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            nowWallMs = System.currentTimeMillis(),
+            currentBootCount = getCurrentBootCount(appContext)
+        )
+    }
+
+    fun isGrayscaleEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_GRAYSCALE_ENABLED, defaultValue = false)
+
+    fun setGrayscaleEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_GRAYSCALE_ENABLED, enabled, "grayscaleEnabled")
+
+    fun isZenShieldEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_ZEN_SHIELD_ENABLED, defaultValue = false)
+
+    fun setZenShieldEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_ZEN_SHIELD_ENABLED, enabled, "zenShieldEnabled")
+
+    fun clearLegacyHistoryLockTimerDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val hasStale = dePrefs.contains(DE_KEY_HISTORY_LOCK_BOOT_COUNT) ||
+                dePrefs.contains(DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS) ||
+                dePrefs.contains(DE_KEY_HISTORY_LOCK_TARGET_WALL_MS) ||
+                dePrefs.contains(DE_KEY_HISTORY_LOCK_STARTED_WALL_MS) ||
+                dePrefs.contains(DE_KEY_HISTORY_LOCK_DURATION_MS)
+            if (!hasStale) return true
+            return dePrefs.edit()
+                .remove(DE_KEY_HISTORY_LOCK_BOOT_COUNT)
+                .remove(DE_KEY_HISTORY_LOCK_TARGET_ELAPSED_MS)
+                .remove(DE_KEY_HISTORY_LOCK_TARGET_WALL_MS)
+                .remove(DE_KEY_HISTORY_LOCK_STARTED_WALL_MS)
+                .remove(DE_KEY_HISTORY_LOCK_DURATION_MS)
+                .commit()
+        }
+    }
+
+    fun saveResetTimerStateDirectBoot(context: Context, state: ResetTimerState): Boolean {
+        val appContext = context.applicationContext
+        val json = JSONObject().apply {
+            put("preset", state.preset.name)
+            put("durationMs", state.durationMs)
+            put("startedElapsedMs", state.startedElapsedMs)
+            put("startedWallMs", state.startedWallMs)
+            put("startedBootCount", state.startedBootCount)
+            put("active", state.active)
+        }.toString()
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_RESET_TIMER_STATE_JSON, json)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist resetTimerState to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun clearResetTimerStateDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .remove(DE_KEY_RESET_TIMER_STATE_JSON)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to clear resetTimerState from DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isAdultGameHubsEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_ADULT_GAME_HUBS_ENABLED, defaultValue = false)
+
+    fun setAdultGameHubsEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_ADULT_GAME_HUBS_ENABLED, enabled, "adultGameHubsEnabled")
+
+    fun isProxyTranslateBypassEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_PROXY_TRANSLATE_BYPASS_ENABLED, defaultValue = false)
+
+    fun setProxyTranslateBypassEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_PROXY_TRANSLATE_BYPASS_ENABLED, enabled, "proxyTranslateBypassEnabled")
+
+    fun isAiAdultHubsEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_AI_ADULT_HUBS_ENABLED, defaultValue = false)
+
+    fun setAiAdultHubsEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_AI_ADULT_HUBS_ENABLED, enabled, "aiAdultHubsEnabled")
+
+    fun getCustomUrlBlocklistDirectBoot(context: Context): List<String> {
+        val appContext = context.applicationContext
+        val raw = synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            dePrefs.getString(DE_KEY_CUSTOM_URL_BLOCKLIST_JSON, null)
+        } ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val entry = arr.optString(i, "").trim()
+                if (entry.isNotEmpty()) out.add(entry)
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    fun setCustomUrlBlocklistDirectBoot(context: Context, entries: List<String>): Boolean {
+        val appContext = context.applicationContext
+        val arr = JSONArray()
+        for (entry in entries) {
+            val trimmed = entry.trim()
+            if (trimmed.isNotEmpty()) arr.put(trimmed)
+        }
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putString(DE_KEY_CUSTOM_URL_BLOCKLIST_JSON, arr.toString())
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist customUrlBlocklist to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun clearCustomUrlBlocklistDirectBoot(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putBoolean(DE_KEY_ADULT_GAME_HUBS_ENABLED, false)
+                .putBoolean(DE_KEY_PROXY_TRANSLATE_BYPASS_ENABLED, false)
+                .putBoolean(DE_KEY_AI_ADULT_HUBS_ENABLED, false)
+                .remove(DE_KEY_CUSTOM_URL_BLOCKLIST_JSON)
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to clear customUrlBlocklist from DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isSelfUninstallLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_SELF_UNINSTALL_LOCK_ENABLED, defaultValue = false)
+
+    fun setSelfUninstallLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_SELF_UNINSTALL_LOCK_ENABLED, enabled, "selfUninstallLockEnabled")
+
+    fun isSelfUpdateLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_SELF_UPDATE_LOCK_ENABLED, defaultValue = false)
+
+    fun setSelfUpdateLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_SELF_UPDATE_LOCK_ENABLED, enabled, "selfUpdateLockEnabled")
+
+    fun isAppStoresLockEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_APP_STORES_LOCK_ENABLED, defaultValue = false)
+
+    fun setAppStoresLockEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_APP_STORES_LOCK_ENABLED, enabled, "appStoresLockEnabled")
+
+    fun getAppStoresLockSuspendedPackagesDirectBoot(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getStringSet(DE_KEY_APP_STORES_LOCK_SUSPENDED_PACKAGES, null)
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+                .orEmpty()
+        }
+    }
+
+    fun setAppStoresLockSuspendedPackagesDirectBoot(context: Context, packages: Set<String>): Boolean {
+        val appContext = context.applicationContext
+        val sanitized = packages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putStringSet(DE_KEY_APP_STORES_LOCK_SUSPENDED_PACKAGES, HashSet(sanitized))
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist appStoresLockSuspendedPackages to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun getAppStoresLockHiddenPackagesDirectBoot(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getStringSet(DE_KEY_APP_STORES_LOCK_HIDDEN_PACKAGES, null)
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+                .orEmpty()
+        }
+    }
+
+    fun setAppStoresLockHiddenPackagesDirectBoot(context: Context, packages: Set<String>): Boolean {
+        val appContext = context.applicationContext
+        val sanitized = packages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = dePrefs.edit()
+                .putStringSet(DE_KEY_APP_STORES_LOCK_HIDDEN_PACKAGES, HashSet(sanitized))
+                .commit()
+            if (!committed) {
+                Log.e(SHIELD_TAG, "Failed to persist appStoresLockHiddenPackages to DE storage")
+            }
+            return committed
+        }
+    }
+
+    fun isDarkRoomGuardEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_DARK_ROOM_GUARD_ENABLED, defaultValue = false)
+
+    fun setDarkRoomGuardEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_DARK_ROOM_GUARD_ENABLED, enabled, "darkRoomGuardEnabled")
+
+    fun isBingeVelocityEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_BINGE_VELOCITY_ENABLED, defaultValue = false)
+
+    fun setBingeVelocityEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_BINGE_VELOCITY_ENABLED, enabled, "bingeVelocityEnabled")
+
+    fun isShieldCardLockArmedDirectBoot(context: Context, lockKey: String): Boolean {
+        val prefKey = shieldCardLockPrefKey(lockKey) ?: return false
+        return readBooleanDirectBoot(context, prefKey, defaultValue = false)
+    }
+
+    fun setShieldCardLockArmedDirectBoot(context: Context, lockKey: String, armed: Boolean): Boolean {
+        val prefKey = shieldCardLockPrefKey(lockKey) ?: return false
+        return writeBooleanDirectBoot(context, prefKey, armed, "shieldCardLock:$lockKey")
+    }
+
+    private fun shieldCardLockPrefKey(lockKey: String): String? = when (lockKey) {
+        CooldownManager.LOCK_KEY_HISTORY_ACCOUNTABILITY -> DE_KEY_HISTORY_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_URL_BLOCKLIST -> DE_KEY_URL_BLOCKLIST_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_ZEN_GRAYSCALE -> DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_PRIVATE_DNS_CARD -> DE_KEY_PRIVATE_DNS_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_DARK_ROOM_GUARD -> DE_KEY_DARK_ROOM_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_BINGE_VELOCITY -> DE_KEY_BINGE_VELOCITY_CARD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_CONTENT_SHIELD -> DE_KEY_CONTENT_SHIELD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_PLAY_STORE -> DE_KEY_PLAY_STORE_LOCK_ARMED
+        CooldownManager.LOCK_KEY_CHROME_POLICIES -> DE_KEY_CHROME_POLICIES_LOCK_ARMED
+        CooldownManager.LOCK_KEY_WEBSITE_BLOCKS -> DE_KEY_WEBSITE_BLOCKS_LOCK_ARMED
+        CooldownManager.LOCK_KEY_EXPLICIT_SEARCH -> DE_KEY_EXPLICIT_SEARCH_LOCK_ARMED
+        CooldownManager.LOCK_KEY_DETOX_SCHEDULES -> DE_KEY_DETOX_SCHEDULES_LOCK_ARMED
+        else -> null
+    }
+
+    fun isWebsiteBlocksPermanentEnabledDirectBoot(context: Context): Boolean {
+        val dePrefs = getDeviceProtectedContext(context.applicationContext)
+            .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+        return if (dePrefs.contains(DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED)) {
+            dePrefs.getBoolean(DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED, false)
+        } else {
+            isAdultGameHubsEnabledDirectBoot(context) ||
+                isProxyTranslateBypassEnabledDirectBoot(context) ||
+                isAiAdultHubsEnabledDirectBoot(context) ||
+                getCustomUrlBlocklistDirectBoot(context).isNotEmpty()
+        }
+    }
+
+    fun setWebsiteBlocksPermanentEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED, enabled, "websiteBlocksPermanent")
+
+    fun setUsageAccessExemptUntilElapsedMsDirectBoot(context: Context, untilElapsedMs: Long): Boolean {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.edit()
+                .putLong(DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, untilElapsedMs.coerceAtLeast(0L))
+                .commit()
+        }
+    }
+
+    fun getUsageAccessExemptUntilElapsedMsDirectBoot(context: Context): Long {
+        val appContext = context.applicationContext
+        synchronized(prefsLock) {
+            val dePrefs = getDeviceProtectedContext(appContext)
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+            return dePrefs.getLong(DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS, 0L)
+        }
+    }
 }

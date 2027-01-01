@@ -45,6 +45,14 @@ object WebViewPolicySyncManager {
 
     val WEBVIEW_HARD_DENYLIST: Set<String> = setOf(
         "android",
+        "com.android.systemui",
+        "com.android.phone",
+        "com.android.providers.downloads",
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.google.android.permissioncontroller",
+        "com.google.android.gms.supervision",
+        "com.google.android.partnersetup",
         // Google / Play core
         "com.android.vending",
         "com.google.android.gms",
@@ -209,6 +217,23 @@ object WebViewPolicySyncManager {
             val targets = LinkedHashSet<String>(discoverTargetPackages(appContext, pm))
             // Keep previously synced eligible installed apps up to date even if flags changed
             for (prevPkg in WatchdogPreferences.getWebViewShieldSyncedPackagesDirectBoot(appContext)) {
+                if (prevPkg != selfPkg && prevPkg != BrowserDnsPolicyManager.CHROME_PACKAGE &&
+                    WEBVIEW_HARD_DENYLIST.contains(prevPkg) &&
+                    BrowserDnsPolicyManager.isPackageInstalled(pm, prevPkg)
+                ) {
+                    // Legacy cleanup: strip only our WebView keys (RMW) from now-denylisted hosts (e.g. Play Store)
+                    runCatching {
+                        val existing = dpm.getApplicationRestrictions(admin, prevPkg)
+                        if (existing != null && !existing.isEmpty) {
+                            val cleaned = Bundle(existing)
+                            val stale = cleaned.keySet().filter { it.startsWith(WEBVIEW_KEY_PREFIX) }
+                            if (stale.isNotEmpty()) {
+                                stale.forEach { cleaned.remove(it) }
+                                dpm.setApplicationRestrictions(admin, prevPkg, cleaned)
+                            }
+                        }
+                    }.onFailure { Log.w(TAG, "WebViewPolicySyncManager: legacy cleanup failed for $prevPkg", it) }
+                }
                 if (!isExcludedFromWebViewSync(prevPkg, selfPkg) &&
                     BrowserDnsPolicyManager.isPackageInstalled(pm, prevPkg)
                 ) {

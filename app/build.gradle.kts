@@ -12,7 +12,7 @@ android {
         applicationId = "com.focuslock.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.let { 1000 + it } ?: 1000
         versionName = "0.4.0-M4A"
     }
 
@@ -70,4 +70,6 @@ dependencies {
 
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    testImplementation("junit:junit:4.13.2")
 }

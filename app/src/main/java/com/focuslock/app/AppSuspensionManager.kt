@@ -15,6 +15,8 @@ import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import androidx.compose.runtime.Immutable
+import com.focuslock.app.domain.DigitalDetoxMath
+import com.focuslock.app.domain.QuickBlockReconcileMath
 
 @Immutable
 data class InstalledAppItem(
@@ -36,6 +38,13 @@ data class DeviceLockState(
 data class UnhideAllSummary(
     val restoredPackages: List<String> = emptyList(),
     val failedPackages: List<String> = emptyList()
+)
+
+data class DpmSuspensionBatchResult(
+    val succeededPackages: Set<String> = emptySet(),
+    val failedPackages: Set<String> = emptySet(),
+    val skippedProtectedPackages: Set<String> = emptySet(),
+    val isDeviceOwner: Boolean = true
 )
 
 object AppSuspensionManager {
@@ -349,6 +358,15 @@ object AppSuspensionManager {
         return packageName.startsWith("com.sec.android.") || protectedSet.contains(packageName)
     }
 
+    private fun isProtectedFromDpmSuspension(
+        packageName: String,
+        protectedSet: Set<String>
+    ): Boolean {
+        if (protectedSet.contains(packageName)) return true
+        return packageName.startsWith("com.sec.android.") &&
+            !DigitalDetoxMath.isSuspendableSamsungMediaOrBrowser(packageName)
+    }
+
     private fun isSystemPackage(pm: PackageManager, packageName: String): Boolean {
         return try {
             val flags = PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.MATCH_DISABLED_COMPONENTS
@@ -517,6 +535,85 @@ object AppSuspensionManager {
             }
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Raw DevicePolicyManager package suspension/unsuspension helper for non-manual owners
+     * (e.g. [QuickBlockManager] / Dark-Room Guard).
+     *
+     * Enforces [QuickBlockReconcileMath.HARD_DENYLIST], the `com.sec.android.*` wildcard filter,
+     * and dynamic protected-package filters without reading or mutating `userSuspendedPackages`
+     * or any Shields manual-suspend state.
+     */
+    fun applyDpmSuspensionOnly(
+        context: Context,
+        packages: Collection<String>,
+        suspended: Boolean
+    ): DpmSuspensionBatchResult {
+        val appContext = context.applicationContext
+        val normalized = LinkedHashSet<String>(packages.size)
+        for (raw in packages) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) normalized.add(trimmed)
+        }
+        if (normalized.isEmpty()) {
+            return DpmSuspensionBatchResult(isDeviceOwner = isDeviceOwner(appContext))
+        }
+
+        val protectedSet = HashSet<String>(getProtectedFromFreezePackages(appContext)).apply {
+            addAll(QuickBlockReconcileMath.HARD_DENYLIST)
+        }
+        val safePackages = LinkedHashSet<String>(normalized.size)
+        val skippedProtected = LinkedHashSet<String>()
+        for (pkg in normalized) {
+            if (isProtectedFromDpmSuspension(pkg, protectedSet)) {
+                skippedProtected.add(pkg)
+            } else {
+                safePackages.add(pkg)
+            }
+        }
+        if (safePackages.isEmpty()) {
+            return DpmSuspensionBatchResult(
+                skippedProtectedPackages = skippedProtected,
+                isDeviceOwner = isDeviceOwner(appContext)
+            )
+        }
+
+        val dpm = appContext.getSystemService(DevicePolicyManager::class.java)
+            ?: return DpmSuspensionBatchResult(
+                failedPackages = safePackages,
+                skippedProtectedPackages = skippedProtected,
+                isDeviceOwner = false
+            )
+        if (!dpm.isDeviceOwnerApp(appContext.packageName)) {
+            return DpmSuspensionBatchResult(
+                failedPackages = safePackages,
+                skippedProtectedPackages = skippedProtected,
+                isDeviceOwner = false
+            )
+        }
+
+        return try {
+            val failed = dpm.setPackagesSuspended(
+                getAdminComponent(appContext),
+                safePackages.toTypedArray(),
+                suspended
+            ).toSet()
+            val succeeded = safePackages - failed
+            DpmSuspensionBatchResult(
+                succeededPackages = succeeded,
+                failedPackages = failed,
+                skippedProtectedPackages = skippedProtected,
+                isDeviceOwner = true
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "applyDpmSuspensionOnly(suspended=$suspended) failed for ${safePackages.size} pkg(s)", e)
+            DpmSuspensionBatchResult(
+                failedPackages = safePackages,
+                skippedProtectedPackages = skippedProtected,
+                isDeviceOwner = true
+            )
         }
     }
 

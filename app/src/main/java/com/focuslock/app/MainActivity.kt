@@ -22,6 +22,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,8 +33,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -48,6 +52,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -75,12 +80,31 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import com.focuslock.app.domain.PrivateDnsMode
+import com.focuslock.app.ui.BehaviorGuardSection
+import com.focuslock.app.ui.CockpitOverviewSection
+import com.focuslock.app.ui.DigitalDetoxCard
+import com.focuslock.app.ui.QuickBlockSection
+import com.focuslock.app.ui.SelfUpdatePanel
+import com.focuslock.app.ui.ShieldsControlSection
+import com.focuslock.app.ui.components.PixelCrownSprite
+import com.focuslock.app.ui.components.PixelLockSprite
+import com.focuslock.app.ui.components.PixelShieldSprite
+import com.focuslock.app.ui.components.ShieldIntegrityBar
+import com.focuslock.app.ui.components.TacticalCard
+import com.focuslock.app.ui.components.clampShieldSegments
+import com.focuslock.app.ui.theme.HudMood
+import com.focuslock.app.ui.theme.LocalTacticalPalette
+import com.focuslock.app.ui.theme.TacticalPalette
+import com.focuslock.app.ui.theme.TacticalThemeId
+import com.focuslock.app.ui.theme.TacticalTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 @Immutable
 data class InstalledAccessibilityItem(
@@ -95,7 +119,7 @@ private class AsyncJobHolder {
     var policyRequestId: Long = 0L
 }
 
-internal val BgCanvas = Color(0xFF0E0F14)
+internal val BgCanvas = TacticalTokens.BgCanvas
 internal val BgSurface = Color(0xFF171923)
 internal val BgSurfaceAlt = Color(0xFF1B1E2B)
 internal val AccentGreen = Color(0xFF66BB6A)
@@ -191,7 +215,12 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    background = TacticalTokens.BgCanvas,
+                    surface = TacticalTokens.BgSurface
+                )
+            ) {
                 FocusLockApp(
                     isLockTaskActive = isLockTaskActive,
                     isLockTaskBootShield = isLockTaskBootShield,
@@ -229,6 +258,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         reconcileActiveLockTaskSession(source = "onResume")
         consumePendingBootShieldTrigger()
+        runCatching { DarkRoomGuardManager.syncLifecycle(applicationContext) }
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { QuickBlockManager.reconcileActiveQuickBlocks(applicationContext) }
+            runCatching { DigitalDetoxManager.reconcile(applicationContext) }
+        }
     }
 
     override fun onPause() {
@@ -728,13 +762,17 @@ private val HIGH_IMPACT_RATCHET_KEYS: Set<String> = setOf(
     CooldownManager.LOCK_KEY_INSTALL,
     CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
     CooldownManager.LOCK_KEY_DNS,
-    CooldownManager.LOCK_KEY_APPS_CONTROL
+    CooldownManager.LOCK_KEY_APPS_CONTROL,
+    CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD
 )
 
 private fun lockDisplayTitle(lockKey: String): String {
     return when (lockKey) {
         CooldownManager.LOCK_KEY_INSTALL -> "Global Install Lock"
+        CooldownManager.LOCK_KEY_SELF_UPDATE -> "FocusLock Self-Update Lock"
+        CooldownManager.LOCK_KEY_APP_STORES -> "Google Play & App Stores Lock"
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> "Block APK Sideloading"
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL -> "FocusLock Uninstall Lock (Self-Protection)"
         CooldownManager.LOCK_KEY_UNINSTALL -> "Global Uninstall Lock"
         CooldownManager.LOCK_KEY_BOOT_SHIELD -> "Boot Shield (20s on Boot)"
         CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT -> "Hide Boot Shield Exit Button"
@@ -754,6 +792,7 @@ private fun lockDisplayTitle(lockKey: String): String {
         CooldownManager.LOCK_KEY_RECENTS -> "Block Recent Apps"
         CooldownManager.LOCK_KEY_BROWSER -> "Chrome-Only Browser Lock"
         CooldownManager.LOCK_KEY_CHROME_POLICY -> "Managed Chrome Policy Lock v2"
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> "Chrome & Account Lock"
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> "Per-App System WebView Shield"
         CooldownManager.LOCK_KEY_DNS -> "Custom Private DNS & VPN Lock"
         CooldownManager.LOCK_KEY_RECOVERY_KEY -> "Offline Emergency Recovery Key"
@@ -767,6 +806,7 @@ private fun batchExecutionOrder(lockKey: String): Int {
         CooldownManager.LOCK_KEY_BROWSER -> 20
         CooldownManager.LOCK_KEY_CHROME_POLICY -> 25
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> 26
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> 27
         CooldownManager.LOCK_KEY_DNS -> 30
         CooldownManager.LOCK_KEY_DEFAULT_APPS -> 40
         CooldownManager.LOCK_KEY_RECENTS -> 50
@@ -775,7 +815,10 @@ private fun batchExecutionOrder(lockKey: String): Int {
         CooldownManager.LOCK_KEY_OVERLAY_GUARD -> 57
         CooldownManager.LOCK_KEY_ASSIST_KEYGUARD -> 58
         CooldownManager.LOCK_KEY_OEM_ESCAPE -> 59
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL -> 61
+        CooldownManager.LOCK_KEY_APP_STORES -> 63
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> 65
+        CooldownManager.LOCK_KEY_SELF_UPDATE -> 67
         CooldownManager.LOCK_KEY_APPS_CONTROL -> 95
         CooldownManager.LOCK_KEY_ADB -> 100
         else -> 60
@@ -783,6 +826,9 @@ private fun batchExecutionOrder(lockKey: String): Int {
 }
 
 private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
+    runCatching { SystemPolicyManager.reconcileInstallLockRestriction(appContext) }
+    runCatching { AppStoreLockManager.restoreLegacyHeldPackagesIfAny(appContext) }
+    runCatching { BrowserDnsPolicyManager.reconcileChromeDownloadRestrictionsIfActive(appContext) }
     val autoSuspendedBrowsers = BrowserDnsPolicyManager.sweepAndEnforceSecondaryBrowsersIfArmed(appContext)
     val isOwner = AppSuspensionManager.isDeviceOwner(appContext)
     val status = SystemPolicyManager.getSystemPolicyStatus(appContext)
@@ -800,8 +846,8 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
     val initialPending = CooldownManager.getAllPendingCooldowns(appContext)
     var prunedOrphan = false
     for (pendingKey in initialPending.keys) {
-        if (CooldownManager.isAppLockKey(pendingKey)) {
-            // Never prune per-app SUSPEND timers during LOCKS snapshot load
+        if (CooldownManager.isAppLockKey(pendingKey) || CooldownManager.isShieldCardLockKey(pendingKey)) {
+            // Never prune per-app SUSPEND or VAULT Shield card timers during LOCKS snapshot load
             continue
         }
         if (pendingKey == CooldownManager.LOCK_KEY_RECOVERY_KEY) {
@@ -816,7 +862,8 @@ private fun loadFullLockSnapshotOnIo(appContext: Context): LockPolicySnapshot {
             val isPrefBackedKey = pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD ||
                 pendingKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT ||
                 pendingKey == CooldownManager.LOCK_KEY_WATCHDOG ||
-                pendingKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD
+                pendingKey == CooldownManager.LOCK_KEY_OVERLAY_GUARD ||
+                pendingKey == CooldownManager.LOCK_KEY_SELF_UPDATE
             if (!activeKeys.contains(pendingKey) && (isOwner || isPrefBackedKey)) {
                 CooldownManager.cancelCooldown(appContext, pendingKey)
                 CooldownManager.clearArmedDuration(appContext, pendingKey)
@@ -867,19 +914,33 @@ private fun reconcileSuspendLocksOnIo(
     }
     val browserOwnedSuspended = WatchdogPreferences.getBrowserLockSuspendedPackagesDirectBoot(appContext)
     val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
+    val quickBlockOwned = QuickBlockManager.getActivePackages(appContext) +
+        QuickBlockManager.getAppliedPackages(appContext)
+    val detoxOwned = DigitalDetoxManager.getActiveOwnedPackages(appContext)
+    val scheduleOwned = if (WatchdogPreferences.isScheduleAppliedActiveDirectBoot(appContext)) {
+        WatchdogPreferences.getScheduleTargetPackagesDirectBoot(appContext)
+    } else {
+        emptySet()
+    }
     val oemEscapeArmed = WatchdogPreferences.isOemEscapeLockEnabledDirectBoot(appContext)
     val oemEscapeOwnedHidden = WatchdogPreferences.getOemEscapeHiddenPackagesDirectBoot(appContext)
     val userHidden = WatchdogPreferences.getHiddenPackagesDirectBoot(appContext)
 
-    // Upgrade backfill (zero lockout surprise): pre-Patch-2 suspended/hidden apps default to 30s
+    // Upgrade backfill (zero lockout surprise): pre-Patch-2 suspended/hidden apps default to 30s.
+    // Never backfill packages owned exclusively by Browser Lock, QuickBlock (incl. Dark-Room 15m),
+    // Digital Detox, or Overnight Schedule into Shields manual userSuspendedPackages / CooldownManager keys.
     for (app in loadedApps) {
         if (app.isSuspended) {
             val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
+            val hasManualRecord = userSuspended.contains(app.packageName) ||
+                CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)
             val exclusivelyBrowserOwned = browserStatus.isBrowserLockArmed &&
                 (browserManagedPkgs.contains(app.packageName) || browserOwnedSuspended.contains(app.packageName)) &&
-                !userSuspended.contains(app.packageName) &&
-                !CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)
-            if (!exclusivelyBrowserOwned) {
+                !hasManualRecord
+            val exclusivelyQuickBlockOwned = quickBlockOwned.contains(app.packageName) && !hasManualRecord
+            val exclusivelyDetoxOwned = detoxOwned.contains(app.packageName) && !hasManualRecord
+            val exclusivelyScheduleOwned = scheduleOwned.contains(app.packageName) && !hasManualRecord
+            if (!exclusivelyBrowserOwned && !exclusivelyQuickBlockOwned && !exclusivelyDetoxOwned && !exclusivelyScheduleOwned) {
                 if (!CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)) {
                     CooldownManager.recordArmedDuration(
                         appContext,
@@ -967,11 +1028,38 @@ private fun armLockKeyOnIo(
             )
         }
 
+        CooldownManager.LOCK_KEY_SELF_UPDATE -> {
+            val res = SystemPolicyManager.setSelfUpdateLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isSelfUpdateLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_APP_STORES -> {
+            val res = SystemPolicyManager.setAppStoresLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isAppStoresLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> {
             val res = SystemPolicyManager.setUnknownSourcesLock(appContext, true)
             LockMutationOutcome(
                 success = res.success,
                 verifiedArmed = res.status.isUnknownSourcesLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL -> {
+            val res = SystemPolicyManager.setSelfUninstallLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isSelfUninstallLockArmed,
                 errorMessage = res.errorMessage
             )
         }
@@ -1172,6 +1260,15 @@ private fun armLockKeyOnIo(
             )
         }
 
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> {
+            val res = SystemPolicyManager.setChromeAccountGuardLock(appContext, true)
+            LockMutationOutcome(
+                success = res.success,
+                verifiedArmed = res.status.isChromeAccountGuardLockArmed,
+                errorMessage = res.errorMessage
+            )
+        }
+
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> {
             val res = WebViewPolicySyncManager.setWebViewShieldLock(appContext, true)
             LockMutationOutcome(
@@ -1229,9 +1326,24 @@ private fun unlockLockKeyOnIo(
             (!res.status.isInstallLockArmed) to (res.errorMessage ?: "Failed to unlock Global Install Lock")
         }
 
+        CooldownManager.LOCK_KEY_SELF_UPDATE -> {
+            val res = SystemPolicyManager.setSelfUpdateLock(appContext, false)
+            (!res.status.isSelfUpdateLockArmed) to (res.errorMessage ?: "Failed to unlock FocusLock Self-Update Lock")
+        }
+
+        CooldownManager.LOCK_KEY_APP_STORES -> {
+            val res = SystemPolicyManager.setAppStoresLock(appContext, false)
+            (!res.status.isAppStoresLockArmed) to (res.errorMessage ?: "Failed to unlock Google Play & App Stores Lock")
+        }
+
         CooldownManager.LOCK_KEY_UNKNOWN_SOURCES -> {
             val res = SystemPolicyManager.setUnknownSourcesLock(appContext, false)
             (!res.status.isUnknownSourcesLockArmed && res.success) to (res.errorMessage ?: "Failed to unlock APK Sideloading Lock")
+        }
+
+        CooldownManager.LOCK_KEY_SELF_UNINSTALL -> {
+            val res = SystemPolicyManager.setSelfUninstallLock(appContext, false)
+            (!res.status.isSelfUninstallLockArmed) to (res.errorMessage ?: "Failed to unlock FocusLock Uninstall Lock")
         }
 
         CooldownManager.LOCK_KEY_UNINSTALL -> {
@@ -1331,6 +1443,12 @@ private fun unlockLockKeyOnIo(
             (!res.isArmed && res.success) to (res.errorMessage ?: "Failed to unlock Managed Chrome Policy Lock")
         }
 
+        CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> {
+            val res = SystemPolicyManager.setChromeAccountGuardLock(appContext, false)
+            (!res.status.isChromeAccountGuardLockArmed && res.success) to
+                (res.errorMessage ?: "Failed to unlock Chrome & Account Lock")
+        }
+
         CooldownManager.LOCK_KEY_WEBVIEW_SHIELD -> {
             val res = WebViewPolicySyncManager.setWebViewShieldLock(appContext, false)
             (!res.isArmed && res.success) to (res.errorMessage ?: "Failed to unlock Per-App System WebView Shield")
@@ -1388,6 +1506,8 @@ private fun FocusLockApp(
     }
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var activeThemeId by remember { mutableStateOf(TacticalThemeId.loadDirectBoot(appContext)) }
+    var expandOvernightRequestNonce by rememberSaveable { mutableIntStateOf(0) }
     var showSystemApps by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showSuspendedOnly by rememberSaveable { mutableStateOf(false) }
@@ -1524,6 +1644,8 @@ private fun FocusLockApp(
         isRefreshingApps = true
         jobHolder.appsRefreshJob = scope.launch {
             val (apps, browserStatus, timerSnapshot) = withContext(Dispatchers.IO) {
+                runCatching { QuickBlockManager.reconcileActiveQuickBlocks(appContext) }
+                runCatching { DigitalDetoxManager.reconcile(appContext) }
                 val loaded = AppSuspensionManager.loadApps(appContext, includeSystem = includeSystem)
                 val browserDns = BrowserDnsPolicyManager.getBrowserDnsStatus(appContext)
                 reconcileSuspendLocksOnIo(appContext, loaded, browserDns)
@@ -1820,63 +1942,71 @@ private fun FocusLockApp(
         }
     }
 
+    val coreHealthyCount = listOf(
+        isDeviceOwner,
+        hasSecureSettings,
+        isWatchdogRunning,
+        systemPolicyStatus.settingsGuardAccessibilityEnabled
+    ).count { it }
+    val supportedLockCount = lockSpecs.count { it.isSupported }
+    val armedLockCount = lockSpecs.count { it.isSupported && it.isArmed }
+    val shieldHeaderMood = when {
+        isLockTaskActive -> HudMood.LOCKED
+        hasLoadedPolicyOnce && supportedLockCount > 0 && armedLockCount > 0 -> HudMood.FOCUS
+        coreHealthyCount == 4 -> HudMood.READY
+        else -> HudMood.RESET
+    }
+    val shieldHeaderSegments = if (hasLoadedPolicyOnce && supportedLockCount > 0 && armedLockCount > 0) {
+        clampShieldSegments(
+            ((armedLockCount * 10f) / supportedLockCount.toFloat()).roundToInt().coerceAtLeast(1),
+            10
+        )
+    } else {
+        clampShieldSegments((coreHealthyCount * 10) / 4, 10)
+    }
+    val shieldHeaderBadge = when {
+        isLockTaskActive -> "LOCK TASK"
+        hasLoadedPolicyOnce && supportedLockCount > 0 && armedLockCount > 0 -> "$armedLockCount/$supportedLockCount ARMED"
+        coreHealthyCount == 4 -> "SHIELD READY"
+        else -> "$coreHealthyCount/4 CORE"
+    }
+    val shieldHeaderMode = if (isDeviceOwner) {
+        "DO ACTIVE · API ${Build.VERSION.SDK_INT}"
+    } else {
+        "STANDARD · API ${Build.VERSION.SDK_INT}"
+    }
+
+    CompositionLocalProvider(
+        LocalTacticalPalette provides TacticalPalette(activeThemeId)
+    ) {
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
             .imePadding(),
-        containerColor = BgCanvas
+        containerColor = TacticalTokens.BgCanvas,
+        bottomBar = {
+            TacticalBottomNavBar(
+                selectedTab = selectedTab,
+                onSelectTab = { tabIndex ->
+                    errorMessage = null
+                    selectedTab = tabIndex
+                }
+            )
+        }
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "FOCUSLOCK // VAULT v1",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = TextPrimary
+            TacticalShieldHeader(
+                modeLabel = shieldHeaderMode,
+                badgeText = shieldHeaderBadge,
+                activeSegments = shieldHeaderSegments,
+                mood = shieldHeaderMood
             )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RowShape)
-                    .background(BgSurface)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                TabButton(
-                    label = "WATCHDOG",
-                    selected = selectedTab == 0,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        errorMessage = null
-                        selectedTab = 0
-                    }
-                )
-                TabButton(
-                    label = "SUSPEND",
-                    selected = selectedTab == 1,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        errorMessage = null
-                        selectedTab = 1
-                    }
-                )
-                TabButton(
-                    label = "LOCKS",
-                    selected = selectedTab == 2,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        errorMessage = null
-                        selectedTab = 2
-                    }
-                )
-            }
 
             errorMessage?.let { msg ->
                 InfoBanner(
@@ -1897,6 +2027,13 @@ private fun FocusLockApp(
 
             when (selectedTab) {
                 0 -> WatchdogTab(
+                    activeThemeId = activeThemeId,
+                    onSelectTheme = { nextTheme ->
+                        activeThemeId = nextTheme
+                        scope.launch(Dispatchers.IO) {
+                            TacticalThemeId.saveDirectBoot(appContext, nextTheme)
+                        }
+                    },
                     isDeviceOwner = isDeviceOwner,
                     hasSecureSettings = hasSecureSettings,
                     hasNotifications = hasNotifications,
@@ -1912,6 +2049,24 @@ private fun FocusLockApp(
                     watchdogCooldownRemainingMs = cooldownRemainingByKey[CooldownManager.LOCK_KEY_WATCHDOG] ?: 0L,
                     isOverlayGuardLockArmed = systemPolicyStatus.isOverlayGuardLockArmed ||
                         pendingCooldowns.containsKey(CooldownManager.LOCK_KEY_OVERLAY_GUARD),
+                    isBrowserLockArmed = systemPolicyStatus.isBrowserLockArmed,
+                    suspendedAppCount = installedApps.count { it.isSuspended },
+                    privateDnsHost = systemPolicyStatus.browserDns.livePrivateDnsHost
+                        ?: systemPolicyStatus.browserDns.configuredDnsHost,
+                    isDnsLockArmed = systemPolicyStatus.isDnsLockArmed,
+                    installedApps = installedApps,
+                    onQuickBlockReconciled = { triggerAppsRefresh(showSystemApps) },
+                    onNavigateToShields = { expandOvernight ->
+                        errorMessage = null
+                        if (expandOvernight) {
+                            expandOvernightRequestNonce++
+                        }
+                        selectedTab = 1
+                    },
+                    onNavigateToVault = {
+                        errorMessage = null
+                        selectedTab = 2
+                    },
                     packageName = appContext.packageName,
                     installedServices = installedServices,
                     guardedServices = guardedServices,
@@ -2147,12 +2302,18 @@ private fun FocusLockApp(
                                     } else {
                                         emptySet()
                                     }
+                                    val quickBlockActive = QuickBlockManager.getActivePackages(appContext)
+                                    val userSuspended = WatchdogPreferences.getUserSuspendedPackagesDirectBoot(appContext)
                                     for (app in installedApps) {
                                         val suspendKey = CooldownManager.appSuspendLockKey(app.packageName)
                                         val freezeKey = CooldownManager.appFreezeLockKey(app.packageName)
                                         val isBrowserManaged = browserStatus.isBrowserLockArmed &&
                                             managedBrowsers.contains(app.packageName)
+                                        val hasManualSuspend = userSuspended.contains(app.packageName) ||
+                                            CooldownManager.hasRecordedArmedDuration(appContext, suspendKey)
+                                        val isQuickBlockOnly = quickBlockActive.contains(app.packageName) && !hasManualSuspend
                                         val hasUserSuspend = app.isSuspended &&
+                                            !isQuickBlockOnly &&
                                             (!isBrowserManaged || CooldownManager.hasRecordedArmedDuration(appContext, suspendKey))
                                         if (hasUserSuspend && CooldownManager.getPendingCooldown(appContext, suspendKey) == null) {
                                             CooldownManager.startSnapshottedUnlockCooldown(
@@ -2659,6 +2820,8 @@ private fun FocusLockApp(
                             }
                         }
                     },
+                    onScheduleReconciled = { triggerAppsRefresh(showSystemApps) },
+                    expandOvernightRequestNonce = expandOvernightRequestNonce,
                     modifier = Modifier.weight(1f)
                 )
 
@@ -2819,6 +2982,7 @@ private fun FocusLockApp(
                             val isHighImpactOp = when {
                                 spec.lockKey == CooldownManager.LOCK_KEY_ADB -> true
                                 spec.lockKey == CooldownManager.LOCK_KEY_APPS_CONTROL -> true
+                                spec.lockKey == CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> true
                                 spec.isArmed && HIGH_IMPACT_RATCHET_KEYS.contains(spec.lockKey) -> true
                                 spec.lockKey == CooldownManager.LOCK_KEY_INSTALL &&
                                     targetMs >= CooldownManager.INSTALL_LOCK_CONFIRM_MIN_DURATION_MS -> true
@@ -2948,6 +3112,12 @@ private fun FocusLockApp(
 
                                 lockKey == CooldownManager.LOCK_KEY_APPS_CONTROL -> {
                                     pendingConfirmation = PendingArmConfirmation.SingleAppsControl(
+                                        resolvedDurationMs = resolvedMs
+                                    )
+                                }
+
+                                lockKey == CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD -> {
+                                    pendingConfirmation = PendingArmConfirmation.SingleChromeAccountGuard(
                                         resolvedDurationMs = resolvedMs
                                     )
                                 }
@@ -3464,6 +3634,13 @@ private fun FocusLockApp(
                         )
                     }
 
+                    is PendingArmConfirmation.SingleChromeAccountGuard -> {
+                        executeSingleArm(
+                            CooldownManager.LOCK_KEY_CHROME_ACCOUNT_GUARD,
+                            confirmation.resolvedDurationMs
+                        )
+                    }
+
                     is PendingArmConfirmation.SingleDns -> {
                         executeSingleArm(
                             CooldownManager.LOCK_KEY_DNS,
@@ -3659,37 +3836,231 @@ private fun FocusLockApp(
             }
         )
     }
+    }
 }
 
 @Composable
-private fun TabButton(
+private fun TacticalShieldHeader(
+    modeLabel: String,
+    badgeText: String,
+    activeSegments: Int,
+    mood: HudMood,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalTacticalPalette.current
+    val accent = palette.accent
+    val shape = RoundedCornerShape(TacticalTokens.CardRadius)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(TacticalTokens.BgSurface)
+            .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(shape)
+                        .background(TacticalTokens.BgElevated)
+                        .border(TacticalTokens.BorderWidth, accent.copy(alpha = 0.55f), shape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    PixelShieldSprite(
+                        tint = accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "FOCUS LOCK",
+                        color = TacticalTokens.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = modeLabel,
+                        color = TacticalTokens.TextMuted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Text(
+                text = badgeText,
+                color = accent,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .padding(start = 6.dp)
+                    .clip(shape)
+                    .background(accent.copy(alpha = 0.14f))
+                    .border(TacticalTokens.BorderWidth, accent.copy(alpha = 0.55f), shape)
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(TacticalTokens.CompactGap),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "SHIELD",
+                color = TacticalTokens.TextMuted,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
+            )
+            ShieldIntegrityBar(
+                activeSegments = activeSegments,
+                totalSegments = 10,
+                mood = mood,
+                activeColor = accent,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TacticalBottomNavBar(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(TacticalTokens.BgSurface)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(TacticalTokens.BorderWidth)
+                .background(TacticalTokens.BorderHairline)
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TacticalBottomNavItem(
+                label = "COCKPIT",
+                selected = selectedTab == 0,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectTab(0) },
+                icon = { tint ->
+                    PixelCrownSprite(
+                        tint = tint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            )
+            TacticalBottomNavItem(
+                label = "SHIELDS",
+                selected = selectedTab == 1,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectTab(1) },
+                icon = { tint ->
+                    PixelShieldSprite(
+                        tint = tint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            )
+            TacticalBottomNavItem(
+                label = "VAULT",
+                selected = selectedTab == 2,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectTab(2) },
+                icon = { tint ->
+                    PixelLockSprite(
+                        tint = tint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TacticalBottomNavItem(
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    icon: @Composable (Color) -> Unit
 ) {
-    Box(
+    val palette = LocalTacticalPalette.current
+    val accent = palette.accent
+    val shape = RoundedCornerShape(TacticalTokens.CardRadius)
+    val contentTint = if (selected) accent else TacticalTokens.TextMuted
+
+    Column(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) Color(0xFF283044) else Color.Transparent)
+            .heightIn(min = TacticalTokens.MinTouchTarget)
+            .clip(shape)
+            .background(
+                if (selected) accent.copy(alpha = 0.14f) else Color.Transparent
+            )
+            .border(
+                width = TacticalTokens.BorderWidth,
+                color = if (selected) accent else Color.Transparent,
+                shape = shape
+            )
             .clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
-        contentAlignment = Alignment.Center
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
+        icon(contentTint)
+        Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = label,
-            color = if (selected) TextPrimary else TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
+            color = contentTint,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             fontFamily = FontFamily.Monospace,
             maxLines = 1,
-            softWrap = false
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
 
 @Composable
 private fun WatchdogTab(
+    activeThemeId: TacticalThemeId,
+    onSelectTheme: (TacticalThemeId) -> Unit,
     isDeviceOwner: Boolean,
     hasSecureSettings: Boolean,
     hasNotifications: Boolean,
@@ -3701,6 +4072,14 @@ private fun WatchdogTab(
     watchdogPendingCooldown: PendingCooldown?,
     watchdogCooldownRemainingMs: Long,
     isOverlayGuardLockArmed: Boolean,
+    isBrowserLockArmed: Boolean,
+    suspendedAppCount: Int,
+    privateDnsHost: String?,
+    isDnsLockArmed: Boolean,
+    installedApps: List<InstalledAppItem>,
+    onQuickBlockReconciled: () -> Unit,
+    onNavigateToShields: (expandOvernight: Boolean) -> Unit,
+    onNavigateToVault: () -> Unit,
     packageName: String,
     installedServices: List<InstalledAccessibilityItem>,
     guardedServices: Set<String>,
@@ -3711,93 +4090,200 @@ private fun WatchdogTab(
     onToggleService: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalTacticalPalette.current
     val watchdogLocked = isWatchdogLockArmed || watchdogPendingCooldown != null
+    var diagnosticsExpanded by rememberSaveable { mutableStateOf(false) }
     val guardComponent = remember(guardComponentString) {
         ComponentName.unflattenFromString(guardComponentString)
     }
     val canonicalGuardedComponents = remember(guardedServices) {
         guardedServices.mapNotNull { ComponentName.unflattenFromString(it.trim()) }.toSet()
     }
+    val coreHealthyCount = listOf(
+        isDeviceOwner,
+        hasSecureSettings,
+        isWatchdogRunning,
+        isSettingsGuardEnabled
+    ).count { it }
 
-    Column(
+    LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(bottom = 12.dp)
     ) {
         if (watchdogLocked) {
-            val durationLabel = CooldownManager.formatDurationShort(watchdogArmedDurationMs)
-            val bodyText = if (watchdogPendingCooldown != null) {
-                "Unlock cooldown active: ${CooldownManager.formatRemainingTime(watchdogCooldownRemainingMs)} remaining (complete unlock in LOCKS tab). Adding new guarded services remains allowed."
-            } else {
-                "Stopping Watchdog or removing guarded services is blocked. Adding new guarded services remains allowed."
+            item(key = "watchdog_lock_banner") {
+                val durationLabel = CooldownManager.formatDurationShort(watchdogArmedDurationMs)
+                val bodyText = if (watchdogPendingCooldown != null) {
+                    "Unlock cooldown active: ${CooldownManager.formatRemainingTime(watchdogCooldownRemainingMs)} remaining (complete unlock in VAULT tab). Adding new guarded services remains allowed."
+                } else {
+                    "Stopping Watchdog or removing guarded services is blocked. Adding new guarded services remains allowed."
+                }
+                InfoBanner(
+                    title = "WATCHDOG TIME-LOCKED ($durationLabel) — Unlock in VAULT tab",
+                    body = bodyText,
+                    accentColor = AccentAmber
+                )
             }
-            InfoBanner(
-                title = "WATCHDOG TIME-LOCKED ($durationLabel) — Unlock in LOCKS tab",
-                body = bodyText,
-                accentColor = AccentAmber
+        }
+
+        item(key = "cockpit_overview") {
+            CockpitOverviewSection(
+                context = LocalContext.current,
+                activeThemeId = activeThemeId,
+                onSelectTheme = onSelectTheme,
+                isDeviceOwner = isDeviceOwner,
+                isSettingsGuardEnabled = isSettingsGuardEnabled,
+                suspendedAppCount = suspendedAppCount,
+                privateDnsHost = privateDnsHost,
+                isDnsLockArmed = isDnsLockArmed,
+                onQuickBlockReconciled = onQuickBlockReconciled,
+                onNavigateToShields = onNavigateToShields,
+                onNavigateToVault = onNavigateToVault
             )
         }
 
-        StatusRow(label = "Device Owner", active = isDeviceOwner)
-        StatusRow(label = "WRITE_SECURE_SETTINGS", active = hasSecureSettings)
-        StatusRow(label = "Watchdog Service", active = isWatchdogRunning)
-        StatusRow(label = "FocusLock Guard (Accessibility)", active = isSettingsGuardEnabled)
-
-        if (!isSettingsGuardEnabled) {
-            OutlinedButton(
-                onClick = onOpenAccessibilitySettings,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Open Accessibility Settings")
-            }
-        }
-
-        if (!hasSecureSettings) {
-            InfoBanner(
-                title = "ADB Command Required",
-                body = "adb shell pm grant $packageName android.permission.WRITE_SECURE_SETTINGS",
-                accentColor = AccentAmber
+        item(key = "quick_block_section") {
+            QuickBlockSection(
+                context = LocalContext.current,
+                isDeviceOwner = isDeviceOwner,
+                installedApps = installedApps,
+                isBrowserLockArmed = isBrowserLockArmed,
+                onQuickBlockReconciled = onQuickBlockReconciled
             )
         }
 
-        if (!hasNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            OutlinedButton(
-                onClick = onRequestNotifications,
-                modifier = Modifier.fillMaxWidth()
+        item(key = "digital_detox_section") {
+            DigitalDetoxCard(
+                context = LocalContext.current,
+                isDeviceOwner = isDeviceOwner,
+                installedApps = installedApps,
+                onDetoxReconciled = onQuickBlockReconciled
+            )
+        }
+
+        item(key = "behavior_guard_section") {
+            BehaviorGuardSection(context = LocalContext.current)
+        }
+
+        item(key = "diagnostics_accordion_header") {
+            TacticalCard(
+                accentOverride = if (diagnosticsExpanded) palette.accent else TacticalTokens.BorderStrong,
+                borderColor = if (diagnosticsExpanded) palette.accent.copy(alpha = 0.55f) else TacticalTokens.BorderHairline,
+                contentPadding = PaddingValues(0.dp)
             ) {
-                Text("Grant Notification Permission")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = TacticalTokens.MinTouchTarget)
+                        .clickable { diagnosticsExpanded = !diagnosticsExpanded }
+                        .padding(horizontal = TacticalTokens.CardPadding, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "DIAGNOSTICS & GUARDED ACCESSIBILITY",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = TacticalTokens.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "$coreHealthyCount/4 core checks · ${guardedServices.size} guarded services",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = TacticalTokens.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = if (diagnosticsExpanded) "[HIDE]" else "[EXPAND]",
+                        color = palette.accent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(start = 8.dp)
+                    )
+                }
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Button(
-                onClick = onStartWatchdog,
-                enabled = hasSecureSettings && !isWatchdogRunning && guardedServices.isNotEmpty(),
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
-            ) {
-                Text("Start Watchdog")
+        if (diagnosticsExpanded) {
+            item(key = "watchdog_diagnostics") {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatusRow(label = "Device Owner", active = isDeviceOwner)
+                    StatusRow(label = "WRITE_SECURE_SETTINGS", active = hasSecureSettings)
+                    StatusRow(label = "Watchdog Service", active = isWatchdogRunning)
+                    StatusRow(label = "FocusLock Guard (Accessibility)", active = isSettingsGuardEnabled)
+
+                    if (!isSettingsGuardEnabled) {
+                        OutlinedButton(
+                            onClick = onOpenAccessibilitySettings,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Open Accessibility Settings")
+                        }
+                    }
+
+                    if (!hasSecureSettings) {
+                        InfoBanner(
+                            title = "ADB Command Required",
+                            body = "adb shell pm grant $packageName android.permission.WRITE_SECURE_SETTINGS",
+                            accentColor = AccentAmber
+                        )
+                    }
+
+                    if (!hasNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        OutlinedButton(
+                            onClick = onRequestNotifications,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Grant Notification Permission")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onStartWatchdog,
+                            enabled = hasSecureSettings && !isWatchdogRunning && guardedServices.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+                        ) {
+                            Text("Start Watchdog")
+                        }
+
+                        OutlinedButton(
+                            onClick = onStopWatchdog,
+                            enabled = isWatchdogRunning && !watchdogLocked,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (watchdogLocked) "Stop [Locked]" else "Stop")
+                        }
+                    }
+
+                    com.focuslock.app.ui.DetoxRestoredHomeDiagnosticsRow()
+                }
             }
 
-            OutlinedButton(
-                onClick = onStopWatchdog,
-                enabled = isWatchdogRunning && !watchdogLocked,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(if (watchdogLocked) "Stop [Locked]" else "Stop")
-            }
-        }
-
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            contentPadding = PaddingValues(bottom = 12.dp)
-        ) {
             item(key = "one_ui_persistence_checklist") {
                 OneUiPersistenceChecklistCard(packageName = packageName)
             }
+
             item(key = "guarded_services_header") {
                 Text(
                     text = "GUARDED ACCESSIBILITY SERVICES (${guardedServices.size})",
@@ -3808,6 +4294,7 @@ private fun WatchdogTab(
                     modifier = Modifier.padding(top = 4.dp)
                 )
             }
+
             items(
                 items = installedServices,
                 key = { it.componentString },
@@ -3831,6 +4318,7 @@ private fun WatchdogTab(
         }
     }
 }
+
 
 @Composable
 private fun AccessibilityServiceRow(
@@ -3988,15 +4476,48 @@ private fun LocksTab(
     onConfirmCooldownRotateRecovery: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val appContext = LocalContext.current.applicationContext
+    val installSideloadKeys = remember {
+        setOf(
+            CooldownManager.LOCK_KEY_INSTALL,
+            CooldownManager.LOCK_KEY_SELF_UPDATE,
+            CooldownManager.LOCK_KEY_UNKNOWN_SOURCES,
+            CooldownManager.LOCK_KEY_SELF_UNINSTALL,
+            CooldownManager.LOCK_KEY_UNINSTALL
+        )
+    }
+    val installSideloadSpecs = remember(lockSpecs) {
+        lockSpecs.filter { it.lockKey in installSideloadKeys }
+    }
     val coreSpecs = remember(lockSpecs) {
-        lockSpecs.filter { it.section == LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER }
+        lockSpecs.filter {
+            it.section == LockSectionGroup.CORE_SYSTEM_AND_ANTI_TAMPER &&
+                it.lockKey !in installSideloadKeys
+        }
     }
-    val launcherNavSpecs = remember(lockSpecs) {
-        lockSpecs.filter { it.section == LockSectionGroup.LAUNCHER_AND_NAVIGATION }
+    val launcherBrowserNetworkSpecs = remember(lockSpecs) {
+        lockSpecs.filter {
+            it.section == LockSectionGroup.LAUNCHER_AND_NAVIGATION ||
+                it.section == LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS
+        }
     }
-    val browserDnsSpecs = remember(lockSpecs) {
-        lockSpecs.filter { it.section == LockSectionGroup.BROWSER_AND_NETWORK_FORTRESS }
+    var shieldsExpanded by rememberSaveable { mutableStateOf(false) }
+    var installExpanded by rememberSaveable { mutableStateOf(false) }
+    var coreExpanded by rememberSaveable { mutableStateOf(false) }
+    var networkExpanded by rememberSaveable { mutableStateOf(false) }
+    var recoveryExpanded by rememberSaveable { mutableStateOf(false) }
+    var tacticalShieldsArmedCount by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(appContext, isDeviceOwner, systemPolicyStatus.isDnsLockArmed, shieldsExpanded) {
+        tacticalShieldsArmedCount = withContext(Dispatchers.IO) {
+            val dnsActive = systemPolicyStatus.isDnsLockArmed ||
+                PrivateDnsManager.readObservedState(appContext).mode == PrivateDnsMode.STRICT_HOST
+            val puzzle = BrowserSearchPuzzleManager.getPosture(appContext)
+            val zenActive = ZenRuleManager.isZenActive(appContext) || ZenRuleManager.isGrayscaleObservedOn(appContext)
+            listOf(dnsActive, puzzle.policiesLocked, puzzle.sitesLocked, puzzle.searchLocked, zenActive).count { it }
+        }
     }
+
     val isAnyMutationBusy = isHydrating || isBatchArming || isRecoveryBusy || busyLockKeys.isNotEmpty()
     val hasInstalledSelectedCompanions = remember(systemPolicyStatus.companionCandidates) {
         systemPolicyStatus.companionCandidates.any { it.isSelected && it.isInstalled }
@@ -4012,6 +4533,16 @@ private fun LocksTab(
         val prefMs = preferredDurations[lockKey]
             ?: CooldownManager.defaultDurationForLockKey(lockKey)
         val extra: (@Composable () -> Unit)? = when (lockKey) {
+            CooldownManager.LOCK_KEY_SELF_UPDATE -> {
+                {
+                    SelfUpdatePanel(
+                        isSelfUpdateLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
+                        isDeviceOwner = isDeviceOwner,
+                        isBusy = isCardBusy
+                    )
+                }
+            }
+
             CooldownManager.LOCK_KEY_COMPANION_SHIELD -> {
                 {
                     CompanionShieldConfigPanel(
@@ -4086,21 +4617,6 @@ private fun LocksTab(
                 }
             }
 
-            CooldownManager.LOCK_KEY_DNS -> {
-                {
-                    PrivateDnsConfigPanel(
-                        dnsHostInput = dnsHostInput,
-                        isCustomMode = dnsCustomMode,
-                        livePrivateDnsHost = systemPolicyStatus.browserDns.livePrivateDnsHost,
-                        isDnsLocked = spec.isArmed || pendingCooldowns.containsKey(lockKey),
-                        isBusy = isCardBusy,
-                        onHostInputChange = onDnsHostInputChange,
-                        onSelectPresetHost = onSelectDnsPresetHost,
-                        onSelectCustomMode = onSelectDnsCustomMode
-                    )
-                }
-            }
-
             else -> null
         }
 
@@ -4120,15 +4636,25 @@ private fun LocksTab(
         )
     }
 
+    val installArmed = installSideloadSpecs.count { it.isSupported && it.isArmed }
+    val installTotal = installSideloadSpecs.count { it.isSupported }.coerceAtLeast(installSideloadSpecs.size)
+    val coreArmed = coreSpecs.count { it.isSupported && it.isArmed }
+    val coreTotal = coreSpecs.count { it.isSupported }.coerceAtLeast(coreSpecs.size)
+    val networkArmed = launcherBrowserNetworkSpecs.count { it.isSupported && it.isArmed }
+    val networkTotal = launcherBrowserNetworkSpecs.count { it.isSupported }.coerceAtLeast(launcherBrowserNetworkSpecs.size)
+    val recoveryBadge = when {
+        recoveryStatus.isLockedOut -> "LOCKOUT"
+        recoveryStatus.isEnabled -> "ARMED"
+        else -> "OPT-IN"
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        StatusRow(label = "Device Owner", active = isDeviceOwner)
-
         if (!isDeviceOwner) {
             InfoBanner(
                 title = "Device Owner Required for App Locks",
@@ -4166,70 +4692,187 @@ private fun LocksTab(
             hideBootShieldExitButton = hideBootShieldExitButton
         )
 
-        LockSectionHeader("CORE SYSTEM & ANTI-TAMPER")
+        VaultAccordionSection(
+            title = "01 // TACTICAL SHIELDS & ZEN",
+            badgeText = "$tacticalShieldsArmedCount/5",
+            hasActiveLocks = tacticalShieldsArmedCount > 0,
+            expanded = shieldsExpanded,
+            onToggle = { shieldsExpanded = !shieldsExpanded }
+        ) {
+            ShieldsControlSection(
+                context = LocalContext.current,
+                isDeviceOwner = isDeviceOwner,
+                onPrivateDnsHostApplied = onSelectDnsPresetHost
+            )
+        }
 
-        for (spec in coreSpecs) {
-            renderCard(spec)
-            if (spec.lockKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) {
-                LockTaskTestCard(
-                    isLockTaskActive = isLockTaskActive,
-                    isLockTaskStarting = isLockTaskStarting,
-                    remainingSeconds = lockTaskRemainingSeconds,
-                    statusMessage = lockTaskStatusMessage,
-                    showExitButton = showExitLockTaskButton,
-                    onStartTest = onStartLockTaskTest,
-                    onExitLockTask = onExitLockTask
-                )
+        VaultAccordionSection(
+            title = "02 // INSTALL & SIDELOAD",
+            badgeText = "$installArmed/$installTotal",
+            hasActiveLocks = installArmed > 0,
+            expanded = installExpanded,
+            onToggle = { installExpanded = !installExpanded }
+        ) {
+            for (spec in installSideloadSpecs) {
+                renderCard(spec)
+                if (spec.lockKey == CooldownManager.LOCK_KEY_INSTALL) {
+                    com.focuslock.app.ui.PlayStoreLockCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
+                }
             }
         }
 
-        LockSectionHeader("LAUNCHER & NAVIGATION")
-
-        for (spec in launcherNavSpecs) {
-            renderCard(spec)
+        VaultAccordionSection(
+            title = "03 // CORE SYSTEM & ANTI-TAMPER",
+            badgeText = "$coreArmed/$coreTotal",
+            hasActiveLocks = coreArmed > 0,
+            expanded = coreExpanded,
+            onToggle = { coreExpanded = !coreExpanded }
+        ) {
+            for (spec in coreSpecs) {
+                renderCard(spec)
+                if (spec.lockKey == CooldownManager.LOCK_KEY_BOOT_SHIELD_EXIT) {
+                    LockTaskTestCard(
+                        isLockTaskActive = isLockTaskActive,
+                        isLockTaskStarting = isLockTaskStarting,
+                        remainingSeconds = lockTaskRemainingSeconds,
+                        statusMessage = lockTaskStatusMessage,
+                        showExitButton = showExitLockTaskButton,
+                        onStartTest = onStartLockTaskTest,
+                        onExitLockTask = onExitLockTask
+                    )
+                }
+            }
         }
 
-        LockSectionHeader("BROWSER & NETWORK FORTRESS")
-
-        for (spec in browserDnsSpecs) {
-            renderCard(spec)
+        VaultAccordionSection(
+            title = "04 // LAUNCHER, BROWSER & NETWORK",
+            badgeText = "$networkArmed/$networkTotal",
+            hasActiveLocks = networkArmed > 0,
+            expanded = networkExpanded,
+            onToggle = { networkExpanded = !networkExpanded }
+        ) {
+            for (spec in launcherBrowserNetworkSpecs) {
+                renderCard(spec)
+            }
         }
 
-        LockSectionHeader("EMERGENCY RECOVERY VAULT")
-
-        val recoveryGuardKey = CooldownManager.LOCK_KEY_RECOVERY_KEY
-        EmergencyRecoveryVaultCard(
-            recoveryStatus = recoveryStatus,
-            preferredGuardMs = preferredDurations[recoveryGuardKey]
-                ?: CooldownManager.defaultDurationForLockKey(recoveryGuardKey),
-            armedGuardMs = armedDurations[recoveryGuardKey],
-            guardPendingCooldown = pendingCooldowns[recoveryGuardKey],
-            guardCooldownRemainingMs = cooldownRemainingByKey[recoveryGuardKey] ?: 0L,
-            isBusy = isHydrating || isBatchArming || isRecoveryBusy || busyLockKeys.contains(recoveryGuardKey),
-            onSelectGuardDuration = onSelectRecoveryGuardDuration,
-            onOpenGenerateSetup = onOpenGenerateRecoverySetup,
-            onOpenEmergencyUnlock = onOpenEmergencyUnlock,
-            onOpenVerifyCurrentForDisable = onOpenVerifyCurrentForDisable,
-            onOpenVerifyCurrentForRotate = onOpenVerifyCurrentForRotate,
-            onStartGuardCooldown = onStartRecoveryGuardCooldown,
-            onCancelGuardCooldown = onCancelRecoveryGuardCooldown,
-            onConfirmCooldownDisable = onConfirmCooldownDisableRecovery,
-            onConfirmCooldownRotate = onConfirmCooldownRotateRecovery
-        )
+        VaultAccordionSection(
+            title = "05 // OFFLINE RECOVERY VAULT",
+            badgeText = recoveryBadge,
+            hasActiveLocks = recoveryStatus.isEnabled,
+            expanded = recoveryExpanded,
+            onToggle = { recoveryExpanded = !recoveryExpanded }
+        ) {
+            val recoveryGuardKey = CooldownManager.LOCK_KEY_RECOVERY_KEY
+            EmergencyRecoveryVaultCard(
+                recoveryStatus = recoveryStatus,
+                preferredGuardMs = preferredDurations[recoveryGuardKey]
+                    ?: CooldownManager.defaultDurationForLockKey(recoveryGuardKey),
+                armedGuardMs = armedDurations[recoveryGuardKey],
+                guardPendingCooldown = pendingCooldowns[recoveryGuardKey],
+                guardCooldownRemainingMs = cooldownRemainingByKey[recoveryGuardKey] ?: 0L,
+                isBusy = isHydrating || isBatchArming || isRecoveryBusy || busyLockKeys.contains(recoveryGuardKey),
+                onSelectGuardDuration = onSelectRecoveryGuardDuration,
+                onOpenGenerateSetup = onOpenGenerateRecoverySetup,
+                onOpenEmergencyUnlock = onOpenEmergencyUnlock,
+                onOpenVerifyCurrentForDisable = onOpenVerifyCurrentForDisable,
+                onOpenVerifyCurrentForRotate = onOpenVerifyCurrentForRotate,
+                onStartGuardCooldown = onStartRecoveryGuardCooldown,
+                onCancelGuardCooldown = onCancelRecoveryGuardCooldown,
+                onConfirmCooldownDisable = onConfirmCooldownDisableRecovery,
+                onConfirmCooldownRotate = onConfirmCooldownRotateRecovery
+            )
+        }
     }
 }
 
 @Composable
-private fun LockSectionHeader(title: String) {
-    Text(
-        text = title,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        fontFamily = FontFamily.Monospace,
-        color = TextSecondary,
-        modifier = Modifier.padding(top = 4.dp)
-    )
+private fun VaultAccordionSection(
+    title: String,
+    badgeText: String,
+    hasActiveLocks: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val palette = LocalTacticalPalette.current
+    val accent = if (hasActiveLocks) palette.accent else TacticalTokens.TextSecondary
+    val shape = RoundedCornerShape(TacticalTokens.CardRadius)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        TacticalCard(
+            accentOverride = if (expanded || hasActiveLocks) palette.accent else TacticalTokens.BorderStrong,
+            borderColor = if (expanded) palette.accent.copy(alpha = 0.55f) else TacticalTokens.BorderHairline,
+            contentPadding = PaddingValues(0.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = TacticalTokens.MinTouchTarget)
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = TacticalTokens.CardPadding, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = TacticalTokens.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = 8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(shape)
+                            .background(accent.copy(alpha = 0.14f))
+                            .border(TacticalTokens.BorderWidth, accent.copy(alpha = 0.55f), shape)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = accent,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Text(
+                        text = if (expanded) "[HIDE]" else "[EXPAND]",
+                        color = palette.accent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                content()
+            }
+        }
+    }
 }
+
 
 @Composable
 private fun LockTaskTestCard(

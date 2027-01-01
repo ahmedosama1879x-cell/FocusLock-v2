@@ -2,4 +2,5 @@
 <resources>
     <string name="settings_guard_accessibility_label">FocusLock Guard</string>
     <string name="settings_guard_accessibility_description">Protects FocusLock Accessibility settings, Samsung Device Care sleeping rules, and Appear-on-top permissions while Vault locks are armed.</string>
+    <string name="detox_notification_listener_label">FocusLock Detox Mute</string>
 </resources>
