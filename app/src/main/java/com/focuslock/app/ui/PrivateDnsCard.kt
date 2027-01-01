@@ -33,6 +33,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.focuslock.app.BrowserDnsPolicyManager
+import com.focuslock.app.ContentShieldManager
 import com.focuslock.app.CooldownManager
 import com.focuslock.app.ObservedPrivateDnsState
 import com.focuslock.app.PrivateDnsManager
@@ -62,7 +63,8 @@ private data class PrivateDnsCardSnapshot(
     val observed: ObservedPrivateDnsState = ObservedPrivateDnsState(PrivateDnsMode.OFF, null, false),
     val cardLockArmed: Boolean = false,
     val coreTimerArmed: Boolean = false,
-    val selectedDurationMs: Long = CooldownManager.DURATION_30S_MS
+    val selectedDurationMs: Long = CooldownManager.DURATION_30S_MS,
+    val captiveLeaseUntilMs: Long = 0L
 )
 
 private fun readPrivateDnsSnapshot(appContext: Context): PrivateDnsCardSnapshot {
@@ -80,14 +82,14 @@ private fun readPrivateDnsSnapshot(appContext: Context): PrivateDnsCardSnapshot 
         observed = observed,
         cardLockArmed = cardArmed,
         coreTimerArmed = coreArmed,
-        selectedDurationMs = rawDuration.coerceIn(1L, PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS)
+        selectedDurationMs = rawDuration.coerceIn(1L, PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS),
+        captiveLeaseUntilMs = ContentShieldManager.getActiveCaptiveLeaseUntilMs(appContext)
     )
 }
 
 /**
- * Private DNS (DoT) Tactical HUD card unified onto `ShieldCardTimerBar` (`LockFeatureCard` UX):
- * flipping Switch ON (or tapping APPLY) enforces strict DoT and locks with the selected duration;
- * flipping Switch OFF while locked triggers the inline unlock cooldown panel.
+ * Private DNS (DoT) Tactical HUD card unified onto `ShieldCardTimerBar` (`LockFeatureCard` UX)
+ * with embedded 5-minute `CAPTIVE PORTAL LEASE 5m` backed by `CaptiveLeaseStore`.
  */
 @Composable
 internal fun PrivateDnsDotCard(
@@ -127,22 +129,21 @@ internal fun PrivateDnsDotCard(
 
     DisposableEffect(lifecycleOwner, appContext) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                refreshTick.value += 1
-                refreshSnapshot()
-            }
+            if (event == Lifecycle.Event.ON_RESUME) { refreshTick.value += 1; refreshSnapshot() }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val lockUntil = snapState.value.policy.lockUntilMillis
-    LaunchedEffect(lockUntil) {
-        if (lockUntil == null) return@LaunchedEffect
+    val leaseUntil = snapState.value.captiveLeaseUntilMs
+    LaunchedEffect(lockUntil, leaseUntil) {
+        val target = maxOf(lockUntil ?: 0L, leaseUntil)
+        if (target <= 0L) return@LaunchedEffect
         while (true) {
             val now = System.currentTimeMillis()
             nowMsState.longValue = now
-            if (now >= lockUntil) {
+            if (now >= target) {
                 snapState.value = withContext(Dispatchers.IO) { readPrivateDnsSnapshot(appContext) }
                 break
             }
@@ -153,6 +154,7 @@ internal fun PrivateDnsDotCard(
     val snap = snapState.value
     val effectiveDo = isDeviceOwner && snap.observed.isDeviceOwner
     val remainingMs = lockUntil?.let { (it - nowMsState.longValue).coerceAtLeast(0L) } ?: 0L
+    val leaseRemMs = (leaseUntil - nowMsState.longValue).coerceAtLeast(0L)
     val isStrict = snap.policy.desiredMode == PrivateDnsMode.STRICT_HOST || snap.observed.mode == PrivateDnsMode.STRICT_HOST
     val isCardOrCoreLocked = ShieldCardLockMath.isEffectivelyLocked(snap.cardLockArmed, snap.coreTimerArmed)
     val isLockedBounded = effectiveDo && ((remainingMs > 0L && isStrict) || snap.cardLockArmed || (isStrict && isCardOrCoreLocked))
@@ -165,6 +167,7 @@ internal fun PrivateDnsDotCard(
     val accent = LocalTacticalPalette.current.accentFor(mood)
     val badge = when {
         !effectiveDo -> "NOT DEVICE OWNER"
+        leaseRemMs > 0L -> "LEASE · ${formatBoundedRemaining(leaseRemMs)}"
         isLockedBounded -> "LOCKED · BOUNDED"
         isStrict -> "STRICT"
         else -> "OPPORTUNISTIC"
@@ -172,29 +175,36 @@ internal fun PrivateDnsDotCard(
 
     fun applyStrictAndArm() {
         val host = hostInputState.value.trim()
-        busyState.value = true
-        feedbackState.value = null
+        busyState.value = true; feedbackState.value = null
         scope.launch(Dispatchers.IO) {
             val outcome = runCatching {
                 val dur = CooldownManager.getPreferredDurationMs(appContext, CooldownManager.LOCK_KEY_PRIVATE_DNS_CARD)
                     .coerceIn(1L, PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS)
                 val res = PrivateDnsManager.applyStrictHost(appContext, host, dur)
-                if (res.success) {
-                    armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_PRIVATE_DNS_CARD)
-                }
+                if (res.success) armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_PRIVATE_DNS_CARD)
                 res to readPrivateDnsSnapshot(appContext)
             }
             withContext(Dispatchers.Main) {
-                busyState.value = false
-                refreshTick.value += 1
+                busyState.value = false; refreshTick.value += 1
                 outcome.onSuccess { (r, refreshed) ->
-                    snapState.value = refreshed
-                    nowMsState.longValue = System.currentTimeMillis()
+                    snapState.value = refreshed; nowMsState.longValue = System.currentTimeMillis()
                     feedbackState.value = r.message to !r.success
                     if (r.success) (refreshed.policy.desiredHost ?: host).takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
-                }.onFailure { err ->
-                    feedbackState.value = (err.localizedMessage ?: "Private DNS apply failed.") to true
-                }
+                }.onFailure { feedbackState.value = (it.localizedMessage ?: "Private DNS apply failed.") to true }
+            }
+        }
+    }
+
+    fun runIo(fallback: String, block: () -> Pair<String, Boolean>) {
+        busyState.value = true; feedbackState.value = null
+        scope.launch(Dispatchers.IO) {
+            val outcome = runCatching { block() to readPrivateDnsSnapshot(appContext) }
+            withContext(Dispatchers.Main) {
+                busyState.value = false; refreshTick.value += 1
+                outcome.onSuccess { (msgPair, refreshed) ->
+                    snapState.value = refreshed; nowMsState.longValue = System.currentTimeMillis()
+                    feedbackState.value = msgPair
+                }.onFailure { feedbackState.value = (it.localizedMessage ?: fallback) to true }
             }
         }
     }
@@ -230,35 +240,16 @@ internal fun PrivateDnsDotCard(
                     checked = isStrict || snap.cardLockArmed,
                     enabled = effectiveDo && !busyState.value,
                     onCheckedChange = { nextEnabled ->
-                        if (nextEnabled) {
-                            applyStrictAndArm()
-                        } else {
-                            busyState.value = true
-                            feedbackState.value = null
-                            scope.launch(Dispatchers.IO) {
-                                val outcome = runCatching {
-                                    val msgPair = requestShieldCardUnlockOnIo(
-                                        appContext = appContext,
-                                        lockKey = CooldownManager.LOCK_KEY_PRIVATE_DNS_CARD,
-                                        isCoreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext),
-                                        label = "Private DNS"
-                                    ) {
-                                        val res = PrivateDnsManager.clearToOpportunistic(appContext, forceEmergencyClear = true)
-                                        res.message to !res.success
-                                    }
-                                    msgPair to readPrivateDnsSnapshot(appContext)
-                                }
-                                withContext(Dispatchers.Main) {
-                                    busyState.value = false
-                                    refreshTick.value += 1
-                                    outcome.onSuccess { (msgPair, refreshed) ->
-                                        snapState.value = refreshed
-                                        nowMsState.longValue = System.currentTimeMillis()
-                                        feedbackState.value = msgPair
-                                    }.onFailure { err ->
-                                        feedbackState.value = (err.localizedMessage ?: "Private DNS unlock failed.") to true
-                                    }
-                                }
+                        if (nextEnabled) applyStrictAndArm()
+                        else runIo("Private DNS unlock failed.") {
+                            requestShieldCardUnlockOnIo(
+                                appContext = appContext,
+                                lockKey = CooldownManager.LOCK_KEY_PRIVATE_DNS_CARD,
+                                isCoreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext),
+                                label = "Private DNS"
+                            ) {
+                                val res = PrivateDnsManager.clearToOpportunistic(appContext, forceEmergencyClear = true)
+                                res.message to !res.success
                             }
                         }
                     }
@@ -273,9 +264,7 @@ internal fun PrivateDnsDotCard(
                         accent = accent,
                         enabled = !busyState.value && !isLockedBounded,
                         modifier = Modifier.weight(1f)
-                    ) {
-                        if (!isLockedBounded) { hostInputState.value = host; feedbackState.value = null }
-                    }
+                    ) { if (!isLockedBounded) { hostInputState.value = host; feedbackState.value = null } }
                 }
             }
 
@@ -295,24 +284,24 @@ internal fun PrivateDnsDotCard(
                     if (!isLockedBounded) applyStrictAndArm()
                 }
                 ShieldActionButton(if (busyState.value) "WORKING..." else "RECONCILE", LocalTacticalPalette.current.accent, !busyState.value && effectiveDo, Modifier.weight(1f)) {
-                    busyState.value = true
-                    feedbackState.value = null
-                    scope.launch(Dispatchers.IO) {
-                        val outcome = runCatching {
-                            PrivateDnsManager.reconcile(appContext) to readPrivateDnsSnapshot(appContext)
-                        }
-                        withContext(Dispatchers.Main) {
-                            busyState.value = false
-                            outcome.onSuccess { (r, refreshed) ->
-                                snapState.value = refreshed
-                                nowMsState.longValue = System.currentTimeMillis()
-                                feedbackState.value = (if (r.tamperDetected) "TAMPER DRIFT REAPPLIED: ${r.message}" else r.message) to (!r.success || r.tamperDetected)
-                                if (r.success) (refreshed.policy.desiredHost ?: refreshed.observed.host)?.takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
-                            }.onFailure { err ->
-                                feedbackState.value = (err.localizedMessage ?: "Private DNS reconcile failed.") to true
-                            }
-                        }
+                    runIo("Private DNS reconcile failed.") {
+                        val r = PrivateDnsManager.reconcile(appContext)
+                        if (r.success) (r.appliedHost ?: r.observedHost)?.takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
+                        (if (r.tamperDetected) "TAMPER DRIFT REAPPLIED: ${r.message}" else r.message) to (!r.success || r.tamperDetected)
                     }
+                }
+            }
+
+            val leaseLabel = if (leaseRemMs > 0L) "CAPTIVE LEASE ACTIVE · ${formatBoundedRemaining(leaseRemMs)}" else "CAPTIVE PORTAL LEASE 5m"
+            ShieldActionButton(
+                label = leaseLabel,
+                accent = TacticalTokens.AccentReset,
+                enabled = !busyState.value && effectiveDo && isStrict && leaseRemMs <= 0L,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                runIo("Captive portal lease failed.") {
+                    ContentShieldManager.startCaptivePortalLease(appContext)
+                    "Captive portal lease (5m) started; auto-reverts to strict." to false
                 }
             }
 

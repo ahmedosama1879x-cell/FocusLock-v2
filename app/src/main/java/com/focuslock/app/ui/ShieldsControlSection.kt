@@ -15,13 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.*
-import com.focuslock.app.ContentShieldManager
-import com.focuslock.app.CooldownManager
-import com.focuslock.app.WatchdogPreferences
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,8 +35,9 @@ import java.util.Locale
 private val ShieldShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Tactical Pixel HUD Shields stack: Private DNS DoT,
- * Chrome History Accountability Lock, Chrome URL Blocklist, and Greyscale Lock.
+ * Tactical Pixel HUD Shields stack (VAULT 01):
+ * Private DNS (DoT) with Captive Portal Lease, 3-piece Browser & Search Puzzle
+ * (Chrome Policies, Website Blocks + Site QuickBlock, Explicit Search Block), and Greyscale Lock.
  */
 @Composable
 fun ShieldsControlSection(
@@ -53,43 +48,13 @@ fun ShieldsControlSection(
 ) {
     val appContext = remember(context) { context.applicationContext }
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        PrivateDnsDotCard(appContext = appContext, isDeviceOwner = isDeviceOwner, onPrivateDnsHostApplied = onPrivateDnsHostApplied)
-        HistoryAccountabilityCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
-        CustomUrlBlocklistCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
-        ZenGrayscaleCard(appContext = appContext)
-    }
-}
-
-@Composable
-fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
-    val scope = rememberCoroutineScope()
-    val tick = remember { mutableIntStateOf(0) }
-    val note = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    val key = CooldownManager.LOCK_KEY_CONTENT_SHIELD // M20 Timer Lock (upward-only)
-    val armed = remember(tick.intValue) { WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, key) }
-    fun io(block: () -> String) = scope.launch(Dispatchers.IO) {
-        val m = block()
-        withContext(Dispatchers.Main) {
-            note.value = m to false
-            tick.intValue++
-        }
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        ShieldCardHeader(
-            "BROWSER, SEARCH & DNS SHIELD (LEGACY — SPLITTING IN NEXT UPDATE)",
-            if (armed) "LOCKED" else "OFF",
-            TacticalTokens.AccentLocked,
-            lockedIcon = armed
+        PrivateDnsDotCard(
+            appContext = appContext,
+            isDeviceOwner = isDeviceOwner,
+            onPrivateDnsHostApplied = onPrivateDnsHostApplied
         )
-        ShieldActionButton("ARM SHIELD", TacticalTokens.AccentLocked, isDeviceOwner && !armed, Modifier.fillMaxWidth()) {
-            io { armShieldCardLockOnIo(appContext, key); ContentShieldManager.applyContentShield(appContext) }
-        }
-        ShieldActionButton("CAPTIVE PORTAL LEASE 5m", TacticalTokens.AccentLocked, isDeviceOwner && armed, Modifier.fillMaxWidth()) {
-            io { ContentShieldManager.startM20Pass(appContext, true); "Captive portal lease (5m) started; auto-reverts to strict." }
-        }
-        ShieldCardTimerBar(appContext, key, "CONTENT SHIELD", armed, isDeviceOwner, tick.intValue,
-            onConfirmUnlock = { ContentShieldManager.applyContentShield(appContext) to false }, onStateChanged = { tick.intValue++ })
-        ShieldFeedbackLine(note.value)
+        BrowserSearchPuzzleSection(appContext = appContext, isDeviceOwner = isDeviceOwner)
+        ZenGrayscaleCard(appContext = appContext)
     }
 }
 
@@ -128,7 +93,15 @@ internal fun ShieldCardHeader(
                 .padding(horizontal = 6.dp, vertical = 3.dp),
             contentAlignment = Alignment.Center
         ) {
-            Text(badge, color = badgeColor, fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
+            Text(
+                badge,
+                color = badgeColor,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }

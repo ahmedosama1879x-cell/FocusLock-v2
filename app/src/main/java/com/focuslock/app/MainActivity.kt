@@ -4512,9 +4512,9 @@ private fun LocksTab(
         tacticalShieldsArmedCount = withContext(Dispatchers.IO) {
             val dnsActive = systemPolicyStatus.isDnsLockArmed ||
                 PrivateDnsManager.readObservedState(appContext).mode == PrivateDnsMode.STRICT_HOST
-            val historyActive = BrowserDnsPolicyManager.isHistoryAccountabilityLockActive(appContext)
+            val puzzle = BrowserSearchPuzzleManager.getPosture(appContext)
             val zenActive = ZenRuleManager.isZenActive(appContext) || ZenRuleManager.isGrayscaleObservedOn(appContext)
-            listOf(dnsActive, historyActive, zenActive).count { it }
+            listOf(dnsActive, puzzle.policiesLocked, puzzle.sitesLocked, puzzle.searchLocked, zenActive).count { it }
         }
     }
 
@@ -4694,7 +4694,7 @@ private fun LocksTab(
 
         VaultAccordionSection(
             title = "01 // TACTICAL SHIELDS & ZEN",
-            badgeText = "$tacticalShieldsArmedCount/3",
+            badgeText = "$tacticalShieldsArmedCount/5",
             hasActiveLocks = tacticalShieldsArmedCount > 0,
             expanded = shieldsExpanded,
             onToggle = { shieldsExpanded = !shieldsExpanded }
@@ -4717,7 +4717,6 @@ private fun LocksTab(
                 renderCard(spec)
                 if (spec.lockKey == CooldownManager.LOCK_KEY_INSTALL) {
                     com.focuslock.app.ui.PlayStoreLockCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
-                    com.focuslock.app.ui.ContentShieldCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
                 }
             }
         }

@@ -55,6 +55,8 @@ object ScheduleManager {
                     .onFailure { Log.w(TAG, "reconcile[$reason]: chrome download policy reconcile failed", it) }
                 runCatching { PlayStoreLockManager.reconcile(appContext) }
                     .onFailure { Log.w(TAG, "reconcile[$reason]: play store lock reconcile failed", it) }
+                runCatching { BrowserSearchPuzzleManager.reconcile(appContext) }
+                    .onFailure { Log.w(TAG, "reconcile[$reason]: browser/search puzzle reconcile failed", it) }
             }
             runCatching { DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, reason) }
                 .onFailure { Log.w(TAG, "reconcile[$reason]: legacy dark-room suspension cleanup failed", it) }

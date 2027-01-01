@@ -110,6 +110,10 @@ object WatchdogPreferences {
     internal const val DE_KEY_PRIVATE_DNS_CARD_LOCK_ARMED = "private_dns_card_lock_armed"
     internal const val DE_KEY_CONTENT_SHIELD_LOCK_ARMED = "content_shield_lock_armed"
     internal const val DE_KEY_PLAY_STORE_LOCK_ARMED = "play_store_lock_armed"
+    internal const val DE_KEY_CHROME_POLICIES_LOCK_ARMED = "chrome_policies_lock_armed"
+    internal const val DE_KEY_WEBSITE_BLOCKS_LOCK_ARMED = "website_blocks_lock_armed"
+    internal const val DE_KEY_EXPLICIT_SEARCH_LOCK_ARMED = "explicit_search_lock_armed"
+    internal const val DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED = "website_blocks_permanent_enabled"
     internal const val DE_KEY_DARK_ROOM_GUARD_ENABLED = "dark_room_guard_enabled"
     internal const val DE_KEY_DARK_ROOM_CARD_LOCK_ARMED = "dark_room_card_lock_armed"
     internal const val DE_KEY_BINGE_VELOCITY_ENABLED = "binge_velocity_enabled"
@@ -1851,8 +1855,24 @@ object WatchdogPreferences {
         CooldownManager.LOCK_KEY_BINGE_VELOCITY -> DE_KEY_BINGE_VELOCITY_CARD_LOCK_ARMED
         CooldownManager.LOCK_KEY_CONTENT_SHIELD -> DE_KEY_CONTENT_SHIELD_LOCK_ARMED
         CooldownManager.LOCK_KEY_PLAY_STORE -> DE_KEY_PLAY_STORE_LOCK_ARMED
+        CooldownManager.LOCK_KEY_CHROME_POLICIES -> DE_KEY_CHROME_POLICIES_LOCK_ARMED
+        CooldownManager.LOCK_KEY_WEBSITE_BLOCKS -> DE_KEY_WEBSITE_BLOCKS_LOCK_ARMED
+        CooldownManager.LOCK_KEY_EXPLICIT_SEARCH -> DE_KEY_EXPLICIT_SEARCH_LOCK_ARMED
         else -> null
     }
+
+    fun isWebsiteBlocksPermanentEnabledDirectBoot(context: Context): Boolean {
+        val dePrefs = getDeviceProtectedContext(context.applicationContext)
+            .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+        return if (dePrefs.contains(DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED)) {
+            dePrefs.getBoolean(DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED, false)
+        } else {
+            isAdultGameHubsEnabledDirectBoot(context) || getCustomUrlBlocklistDirectBoot(context).isNotEmpty()
+        }
+    }
+
+    fun setWebsiteBlocksPermanentEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED, enabled, "websiteBlocksPermanent")
 
     fun setUsageAccessExemptUntilElapsedMsDirectBoot(context: Context, untilElapsedMs: Long): Boolean {
         val appContext = context.applicationContext

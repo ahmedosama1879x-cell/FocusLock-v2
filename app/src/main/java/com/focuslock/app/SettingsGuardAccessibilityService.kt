@@ -99,7 +99,8 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
             WatchdogPreferences.DE_KEY_RESET_TIMER_STATE_JSON,
             WatchdogPreferences.DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED,
             WatchdogPreferences.DE_KEY_USAGE_ACCESS_EXEMPT_UNTIL_ELAPSED_MS,
-            WatchdogPreferences.DE_KEY_CONTENT_SHIELD_LOCK_ARMED
+            WatchdogPreferences.DE_KEY_CONTENT_SHIELD_LOCK_ARMED,
+            WatchdogPreferences.DE_KEY_EXPLICIT_SEARCH_LOCK_ARMED
         )
 
         private val USAGE_ACCESS_SETTINGS_CLASS_MARKERS: List<String> = listOf(
@@ -631,6 +632,7 @@ class SettingsGuardAccessibilityService : AccessibilityService() {
         zenGrayscaleCardLockArmed = zenCardArmed
         usageAccessExemptUntilElapsedMs = usageExemptUntil
         cachedCoreTimerState = coreTimer
+        runCatching { ContentShieldManager.refreshArmedCache(applicationContext) }
 
         applyDynamicServiceInfo(force = forceUpdateServiceInfo)
 

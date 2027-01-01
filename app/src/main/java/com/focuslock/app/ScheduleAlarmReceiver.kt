@@ -42,6 +42,8 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                             PlayStoreLockManager.onUpdateWindowStartAlarm(appContext)
                         PlayStoreLockManager.ACTION_PLAY_UPDATE_WINDOW_END ->
                             PlayStoreLockManager.onUpdateWindowEndAlarm(appContext)
+                        SiteQuickBlockStore.ACTION_SITE_QUICKBLOCK_EXPIRE ->
+                            BrowserSearchPuzzleManager.onSiteQuickBlockExpireAlarm(appContext)
                         else ->
                             ScheduleManager.reconcileAndScheduleNext(appContext, "alarm")
                     }
