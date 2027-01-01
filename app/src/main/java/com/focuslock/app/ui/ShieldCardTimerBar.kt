@@ -34,7 +34,7 @@ import com.focuslock.app.CooldownManager
 import com.focuslock.app.CooldownPresetGrid
 import com.focuslock.app.PendingCooldown
 import com.focuslock.app.WatchdogPreferences
-import com.focuslock.app.domain.ShieldCardLockMath
+import com.focuslock.app.domain.DurationInputMath
 import com.focuslock.app.ui.theme.TacticalTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -150,129 +150,92 @@ internal fun ShieldCardTimerBar(
     val snap = snapState.value
     val isTimerLocked = isFeatureArmed || snap.isCardLockArmed || snap.pendingCooldown != null
     val presets = remember(lockKey) { CooldownManager.presetsForLockKey(lockKey) }
-    val presetDurations = remember(presets) { presets.map { it.durationMs } }
-    val dialSync = remember(isTimerLocked, snap.armedMs, snap.preferredMs, snap.pendingCooldown, presetDurations) {
-        ShieldCardLockMath.resolveTimerDialSyncState(
-            isLocked = isTimerLocked,
-            armedDurationMs = snap.armedMs,
-            preferredDurationMs = snap.preferredMs,
-            pendingCooldownDurationMs = snap.pendingCooldown?.durationMs,
-            availableSlotDurationsMs = presetDurations
-        )
-    }
-    val effectiveMs = dialSync.activeSlotDurationMs
-    val hasLongerSlot = dialSync.hasLongerSlot
+    val minDurationMs = remember(lockKey) { maxOf(CooldownManager.DURATION_30S_MS, CooldownManager.minimumDurationForLockKey(lockKey)) }
+    val maxDurationMs = CooldownManager.DURATION_7D_MS
+    val effectiveMs = DurationInputMath.resolveEffectiveLockedDurationMs(
+        isLocked = isTimerLocked, armedDurationMs = snap.armedMs,
+        preferredDurationMs = snap.preferredMs, pendingCooldownDurationMs = snap.pendingCooldown?.durationMs
+    )
+    val canExtendUpward = isTimerLocked && effectiveMs < maxDurationMs
     val controlsEnabled = enabled && !busyState.value
 
     fun runTimerMutation(block: () -> Pair<String, Boolean>) {
         busyState.value = true
         noteState.value = null
         scope.launch(Dispatchers.IO) {
-            val result = runCatching { block() }.getOrElse { err ->
-                (err.localizedMessage ?: "Timer Lock update failed.") to true
-            }
+            val result = runCatching { block() }.getOrElse { err -> (err.localizedMessage ?: "Timer Lock update failed.") to true }
             val refreshed = readShieldCardTimerSnapshot(appContext, lockKey)
             withContext(Dispatchers.Main) {
-                busyState.value = false
-                snapState.value = refreshed
-                remainingState.longValue = refreshed.remainingMs
-                noteState.value = result
-                onStateChanged()
+                busyState.value = false; snapState.value = refreshed; remainingState.longValue = refreshed.remainingMs
+                noteState.value = result; onStateChanged()
+            }
+        }
+    }
+
+    fun applyTimerDuration(nextMs: Long) {
+        val clampedMs = DurationInputMath.clampDurationMs(nextMs, minDurationMs, maxDurationMs)
+        runTimerMutation {
+            if (isTimerLocked) {
+                if (!WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, lockKey)) {
+                    WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
+                    CooldownManager.recordArmedDuration(appContext, lockKey, effectiveMs)
+                }
+                val r = CooldownManager.ratchetArmedDurationUp(appContext, lockKey, clampedMs)
+                if (r.success) {
+                    onRatchetExtended?.invoke(r.newDurationMs)
+                    "Timer Lock extended to ${DurationInputMath.formatDurationCompact(r.newDurationMs)} (upward only)." to false
+                } else {
+                    (r.errorMessage ?: "Ratchet rejected.") to true
+                }
+            } else {
+                CooldownManager.setPreferredDurationMs(appContext, lockKey, clampedMs)
+                "Selected ${DurationInputMath.formatDurationCompact(clampedMs)} Timer Lock." to false
             }
         }
     }
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(TimerBarShape)
-                .background(TacticalTokens.BgElevated)
-                .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, TimerBarShape)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().clip(TimerBarShape).background(TacticalTokens.BgElevated)
+                .border(TacticalTokens.BorderWidth, TacticalTokens.BorderHairline, TimerBarShape).padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                 if (isTimerLocked) {
                     Text(
-                        text = "Timer Lock · ${CooldownManager.formatDurationShort(effectiveMs)}",
-                        color = TacticalTokens.AccentReset,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+                        text = "Timer Lock · ${DurationInputMath.formatDurationCompact(effectiveMs)}",
+                        color = TacticalTokens.AccentReset, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
                     )
                     Text(
                         text = if (snap.pendingCooldown != null) "COOLING DOWN" else "UPWARD ONLY",
-                        color = if (hasLongerSlot) TacticalTokens.AccentReady else TacticalTokens.TextMuted,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        softWrap = false
+                        color = if (canExtendUpward) TacticalTokens.AccentReady else TacticalTokens.TextMuted,
+                        fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false
                     )
                 } else {
-                    Text(
-                        text = "Timer Lock",
-                        color = TacticalTokens.TextSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Text(
-                        text = "Selected: ${CooldownManager.formatDurationShort(snap.preferredMs)}",
-                        color = TacticalTokens.AccentShield,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                    Text("Timer Lock", color = TacticalTokens.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Text("Selected: ${DurationInputMath.formatDurationCompact(snap.preferredMs)}", color = TacticalTokens.AccentShield, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
                 }
             }
 
             CooldownPresetGrid(
-                presets = presets,
-                selectedDurationMs = effectiveMs,
-                enabled = controlsEnabled,
+                presets = presets, selectedDurationMs = effectiveMs, enabled = controlsEnabled,
                 lockedFloorDurationMs = if (isTimerLocked) effectiveMs else null,
-                onSelectDuration = { nextMs ->
-                    runTimerMutation {
-                        if (isTimerLocked) {
-                            if (!WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, lockKey)) {
-                                WatchdogPreferences.setShieldCardLockArmedDirectBoot(appContext, lockKey, true)
-                                CooldownManager.recordArmedDuration(appContext, lockKey, effectiveMs)
-                            }
-                            val r = CooldownManager.ratchetArmedDurationUp(appContext, lockKey, nextMs)
-                            if (r.success) {
-                                onRatchetExtended?.invoke(r.newDurationMs)
-                                "Timer Lock extended to ${CooldownManager.formatDurationShort(r.newDurationMs)} (upward only)." to false
-                            } else {
-                                (r.errorMessage ?: "Ratchet rejected.") to true
-                            }
-                        } else {
-                            CooldownManager.setPreferredDurationMs(appContext, lockKey, nextMs)
-                            "Selected ${CooldownManager.formatDurationShort(nextMs)} Timer Lock." to false
-                        }
-                    }
-                }
+                onSelectDuration = ::applyTimerDuration
             )
 
-            if (isTimerLocked && hasLongerSlot) {
-                Text(
-                    text = "Tap a longer slot to extend Timer Lock immediately (upward only).",
-                    color = TacticalTokens.AccentReady,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+            CustomDurationInputRow(
+                label = if (isTimerLocked) "EXTEND HH:MM" else "CUSTOM HH:MM",
+                durationMs = effectiveMs, minDurationMs = minDurationMs, maxDurationMs = maxDurationMs,
+                lockedFloorMs = if (isTimerLocked) effectiveMs else null,
+                actionLabel = if (isTimerLocked) "↑ EXTEND" else "SET",
+                enabled = controlsEnabled && (!isTimerLocked || canExtendUpward),
+                accent = if (isTimerLocked) TacticalTokens.AccentReset else TacticalTokens.AccentShield,
+                onApplyDurationMs = ::applyTimerDuration
+            )
+
+            if (canExtendUpward) {
+                Text("Tap a longer slot or enter HH:MM to extend Timer Lock (upward only).", color = TacticalTokens.AccentReady, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
             }
         }
 

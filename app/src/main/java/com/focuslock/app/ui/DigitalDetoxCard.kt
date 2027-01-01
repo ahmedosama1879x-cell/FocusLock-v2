@@ -43,6 +43,7 @@ import com.focuslock.app.DigitalDetoxStore
 import com.focuslock.app.InstalledAppItem
 import com.focuslock.app.QuickBlockManager
 import com.focuslock.app.domain.DigitalDetoxMath
+import com.focuslock.app.domain.DurationInputMath
 import com.focuslock.app.ui.components.PixelCrownSprite
 import com.focuslock.app.ui.components.PixelLockSprite
 import com.focuslock.app.ui.components.TacticalCard
@@ -146,9 +147,7 @@ fun DigitalDetoxCard(
 
     val mood = if (isActive) HudMood.LOCKED else HudMood.RESET
     val accent = LocalTacticalPalette.current.accentFor(mood)
-    val selectedPresetLabel = remember(selectedDurationMsState.longValue) {
-        DETOX_START_PRESETS.firstOrNull { it.durationMs == selectedDurationMsState.longValue }?.label ?: "1h"
-    }
+    val selectedPresetLabel = DurationInputMath.formatDurationCompact(selectedDurationMsState.longValue)
     val remainingMs = DigitalDetoxMath.remainingMs(session, nowWallMsState.longValue)
     val atMaxCap = remainingMs >= DigitalDetoxMath.MAX_DURATION_MS - 1_000L
 
@@ -263,6 +262,12 @@ fun DigitalDetoxCard(
                         }
                     }
                 }
+                CustomDurationInputRow(
+                    label = "CUSTOM (15m–24h)", durationMs = selectedDurationMsState.longValue,
+                    minDurationMs = DigitalDetoxMath.MIN_DURATION_MS, maxDurationMs = DigitalDetoxMath.MAX_DURATION_MS,
+                    enabled = !isApplyingState.value, accent = accent,
+                    onApplyDurationMs = { nextMs -> selectedDurationMsState.longValue = nextMs; feedbackState.value = null }
+                )
 
                 DetoxExpanderBar("WHITELIST APPS (${config.whitelistPackages.size} ALLOWED)", if (whitelistExpandedState.value) "HIDE" else "PICK", accent) {
                     whitelistExpandedState.value = !whitelistExpandedState.value

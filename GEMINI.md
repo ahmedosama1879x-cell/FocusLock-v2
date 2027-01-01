@@ -25,14 +25,22 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
   - `M8HardeningUi.kt` — WebView shield, assist/keyguard, OEM escape, One UI persistence checklist.
   - `ResetTimerUi.kt` — COCKPIT Monotonic Core Timer & box-breathing UI.
   - `ui/CockpitOverviewSection.kt` — Cockpit status overview & Quick Block launcher.
-  - `ui/QuickBlockSection.kt`, `ui/ShieldsControlSection.kt`, `ui/BehaviorGuardSection.kt`, & `ui/CircadianUsageListUi.kt` — Modular Tactical Pixel HUD sections (`ui/theme/TacticalTokens.kt`, `ui/components/TacticalChrome.kt`, `ui/components/PixelHudSprites.kt`).
-  - `ui/ShieldCardTimerBar.kt` — Unified per-card `CooldownManager` timer bar (`30s`–`7d`, upward-only) shared across Vault & Behavior Guard cards.
-  - `ui/PrivateDnsCard.kt`, `ui/HistoryAccountabilityCard.kt`, `ui/CustomUrlBlocklistCard.kt`, `ui/ZenGrayscaleCard.kt` (Greyscale Lock), `ui/DarkRoomGuardCard.kt`, `ui/DarkRoomExtrasUi.kt`, `ui/AkrasiaHorizonCard.kt`, & `ui/SelfUpdatePanel.kt` — Modular Tactical HUD cards.
+  - `ui/QuickBlockSection.kt`, `ui/QuickBlockActiveAppsListUi.kt`, `ui/ShieldsControlSection.kt`, `ui/BehaviorGuardSection.kt`, & `ui/CircadianUsageListUi.kt` — Modular Tactical Pixel HUD sections (`ui/theme/TacticalTokens.kt`, `ui/components/TacticalChrome.kt`, `ui/components/PixelHudSprites.kt`).
+  - `ui/ShieldCardTimerBar.kt` — Unified per-card `CooldownManager` timer bar (`30s`–`7d`, upward-only, preset grid + custom `HH:MM` input) shared across Vault, Shields, Detox Schedules, & Behavior Guard cards.
+  - `ui/CustomTimeInputRow.kt` & `ui/CustomDurationInputRow.kt` — M19B.1/M19B.2 reusable numeric `HH:MM` wall-clock schedule input and `HH:MM` timer duration input rows.
+  - `ui/AppGroupsSection.kt` — M19B.1 reusable named App Groups manager & 1-tap preset chips for QuickBlock and Digital Detox pickers.
+  - `ui/DigitalDetoxCard.kt`, `ui/DigitalDetoxActiveBodyUi.kt`, `ui/DigitalDetoxPickerUi.kt`, `ui/DigitalDetoxOverlayPartsUi.kt`, & `ui/DetoxSchedulesSection.kt` — M19A/M19B/M19B.2 Digital Detox Whitelist Phone Lockdown card (presets + custom `HH:MM` duration), active session body, whitelist/notification pickers, ambient overlay parts, & recurring weekly Detox schedules section.
+  - `ui/BrowserSearchPuzzleSection.kt`, `ui/ChromePoliciesLockCard.kt`, `ui/WebsiteBlocksLockCard.kt`, `ui/ExplicitSearchBlockCard.kt`, `ui/SiteQuickBlockSubSection.kt`, `ui/PlayStoreLockCard.kt`, & `ui/PrivateDnsCard.kt` — M20–M20.3c Content Shield, Browser & Search 3-piece puzzle, Site QuickBlock, Google Play Store Lock (hide-only + 15m lift), & unlimited Private DNS DoT presets cards.
+  - `ui/ZenGrayscaleCard.kt` (Greyscale Lock), `ui/DarkRoomGuardCard.kt`, `ui/DarkRoomExtrasUi.kt`, `ui/AkrasiaHorizonCard.kt`, & `ui/SelfUpdatePanel.kt` — Modular Tactical HUD cards.
 - **Policy & Core Logic:**
-  - `SystemPolicyManager.kt` — DPM restrictions, companion shield, assist/keyguard, OEM escape locks, split install/uninstall/sideload locks.
-  - `AppStoreLockManager.kt` — Legacy app-store lock restoration & Play Store unhide safety helper (card dropped in M18B).
-  - `BrowserDnsPolicyManager.kt` — `browser_lock`, `chrome_policy_lock` v2, History Accountability Lock, Custom URL Blocklist, Chrome download policy, Private DNS (`dns_lock`).
-  - `PrivateDnsManager.kt` — API 35 Device Owner Private DNS DoT manager (`PrivateDnsPolicyMath`).
+  - `SystemPolicyManager.kt` — DPM restrictions, companion shield, assist/keyguard, OEM escape locks, split install/uninstall/sideload locks, `setUserControlDisabledPackages` union (including `com.android.vending` protection).
+  - `AppStoreLockManager.kt` — Legacy app-store lock restoration & Play Store unhide safety helper.
+  - `PlayStoreLockManager.kt` & `PlayUpdateWindowStore.kt` — M20.3a OS-level Google Play Store hide-only lock, 15-minute temporary pass alarm, & hidden weekly `02:30–04:30 AM` auto-update window (zero `ConnectivityManager`).
+  - `BrowserDnsPolicyManager.kt` & `BrowserSearchPuzzleManager.kt` — `browser_lock`, `chrome_policy_lock` v2, M20.3b Browser & Search 3-piece puzzle (Chrome Policies, Website Blocks, Explicit Search Block), Site QuickBlock integration, & Private DNS (`dns_lock`).
+  - `ContentShieldManager.kt`, `ContentShieldA11y.kt`, & `SiteQuickBlockStore.kt` — M20–M20.3c Content Shield orchestrator, debounced multilingual accessibility lexicon guard (Arabic Rasm + English), & Direct-Boot Site QuickBlock store.
+  - `DigitalDetoxManager.kt`, `DigitalDetoxStore.kt`, `DigitalDetoxLauncherHelper.kt`, `DigitalDetoxOverlayActivity.kt`, & `DetoxAccessibilityCacheHelper.kt` — M19A Digital Detox Zero-Mercy Whitelist Lockdown runtime, Direct-Boot store, pinned Home overlay activity, & zero-I/O accessibility cache helper.
+  - `DetoxScheduleStore.kt`, `DetoxScheduleReconciler.kt`, & `AppGroupStore.kt` — M19B/M19B.1 Direct-Boot `AtomicFile` recurring weekly Detox schedule store, `setAlarmClock` reconciler, & Direct-Boot named App Groups store.
+  - `PrivateDnsManager.kt` — API 35 Device Owner Private DNS DoT manager with unlimited DoT presets (`PrivateDnsPolicyMath`).
   - `ZenRuleManager.kt` — Direct Samsung Colour Correction Greyscale (`Settings.Secure` daltonizer `mode 0`) + legacy Zen teardown manager (`ZenRulePolicyMath`).
   - `DarkRoomGuardManager.kt`, `DarkRoomGuardStore.kt`, & `DarkRoomEnforcementHelper.kt` — M18D 3-layer Dark-Room Guard runtime manager (`STK33512`, screen-ON-only), Direct-Boot store (`focuslock_watchdog_de`), 10s heads-up warning (2s light-to-cancel only — no free cancel), 1h upward-only Greyscale Timer Lock, optional 15m QuickBlock routing (`QuickBlockManager.activateExternalQuickBlock`), legacy M18C standalone suspension cleanup, Timer Lock add-only apps & tightening-only sub-toggles, and bounded self-calibration.
   - `UsageBehaviorMonitor.kt` — Live `PACKAGE_USAGE_STATS` monitor feeding `BingeVelocityMath`, `04:30 AM` `CircadianUsageEventsMath` top-apps usage, and incremental live foreground package resolution.
@@ -43,16 +51,20 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
   - `WebViewPolicySyncManager.kt` — Managed WebView URL/DoH restrictions across installed apps.
   - `WatchdogPreferences.kt` — Direct-Boot (`focuslock_watchdog_de`) persistent state & preferences.
   - `CooldownManager.kt` — Lock states, upward-only ratchets, cooldown timers, bidirectional interlocks, per-card Timer Locks.
-  - `EmergencyRecoveryManager.kt` — Offline Crockford Base32 recovery vault & reverse-order teardown (including QuickBlock & Dark-Room cleanup).
+  - `EmergencyRecoveryManager.kt` — Offline Crockford Base32 recovery vault & reverse-order teardown (including QuickBlock, Digital Detox, Content Shield, Play Store, & Dark-Room cleanup).
   - `AppSuspensionManager.kt` — App suspension/hiding with `com.sec.android.*` safety filter.
-- **Pure Kotlin Domain (`domain/` — zero `android.*` imports, verified via `scripts/run_domain_tests.sh`):**
-  - `domain/AppStoreLockMath.kt` — Explicit known app-store classification & ownership-safe release math (`AppStoreLockMathTest.kt`).
+- **Pure Kotlin Domain (`domain/` & `domain/shield/` — zero `android.*` imports, verified via `scripts/run_domain_tests.sh`):**
+  - `domain/AppGroupMath.kt` — M19B.1 named App Group validation/codec & `HH:MM` wall-clock schedule time parsing (`AppGroupMathTest.kt`).
+  - `domain/DurationInputMath.kt` — M19B.2 `HH:MM` numeric timer duration parsing, clamping, compact formatting, and upward-only boundary validation (`DurationInputMathTest.kt`).
+  - `domain/DigitalDetoxMath.kt`, `domain/DigitalDetoxLauncherMath.kt`, `domain/DetoxGuardFastPathMath.kt`, & `domain/DetoxScheduleMath.kt` — M19A/M19B Digital Detox whitelist union-of-locks, additive extend, Home overlay fast-path, & recurring weekly schedule math (`DigitalDetoxMathTest.kt`, `DetoxGuardFastPathMathTest.kt`, `DetoxScheduleMathTest.kt`).
+  - `domain/PlayStoreLockMath.kt` & `domain/AppStoreLockMath.kt` — M20.3a Play Store hide-only lock / 15m lift / weekly auto-update window & legacy app-store classification math (`PlayStoreLockTest.kt`, `AppStoreLockMathTest.kt`).
+  - `domain/shield/` (`ArabicRasmMatcher.kt`, `ChromeManagedPolicySpec.kt`, `ChromeRestrictionsComposer.kt`, `ExplicitLexiconMatcher.kt`, `GoogleSearchAndPlayGuard.kt`, `PrivateDnsGuardPolicy.kt`, `ShieldPresetPacks.kt`, `ShieldUnionGuard.kt`, `SiteQuickBlockMath.kt`, `WhatsAppSurfaceGuard.kt`) — M20–M20.3c Content Shield, multilingual lexicon matcher, dev-safe bypass packs, Chrome managed policies, Site QuickBlock, & union-of-locks guard math (`domain/shield/*Test.kt`).
   - `domain/CircadianUsageEventsMath.kt` — Exact `04:30 AM` logical-day `UsageEvents` foreground duration reconstructor, open-session clamping, overlap deduplication, and `Xh Ym` formatting (`CircadianUsageEventsMathTest.kt`).
   - `domain/CooldownMath.kt` — Pure duration, ratchet, additive deadline extend, and cooldown math (`CooldownMathTest.kt`).
   - `domain/RecoveryMath.kt` — Pure recovery code & lockout math (`RecoveryMathTest.kt`).
   - `domain/ScheduleMath.kt` & `domain/ScheduleCodec.kt` — Schedule window evaluation & wire codec (`ScheduleMathTest.kt`, `ScheduleCodecTest.kt`).
   - `domain/ResetTimerMath.kt` — Reset timer & 4-4-4-4 box-breathing cue math (`ResetTimerMathTest.kt`).
-  - `domain/QuickBlockMath.kt`, `domain/QuickBlockSessionCodec.kt`, & `domain/QuickBlockReconcileMath.kt` — Upward-only external merge, truly additive extend Quick Block engine, wire codec, denylist, & reconcile math (`QuickBlockMathTest.kt`, `QuickBlockReconcileMathTest.kt`).
+  - `domain/QuickBlockMath.kt`, `domain/QuickBlockPerAppMath.kt`, `domain/QuickBlockSessionCodec.kt`, & `domain/QuickBlockReconcileMath.kt` — Upward-only external merge, per-app & truly additive extend Quick Block engine, wire codec, denylist, & reconcile math (`QuickBlockMathTest.kt`, `QuickBlockReconcileMathTest.kt`).
   - `domain/DarkRoomGuardMath.kt` & `domain/DarkRoomLegacyTiltMath.kt` — M18D 3-layer Dark-Room Guard state machine (distraction-app gate, 20s dwell + 10s warning with 2s light-to-cancel, `22:00–06:00` night window, Timer Lock add-only apps & tightening-only sub-toggle guards, upward-only 1h Greyscale Timer Lock) & legacy tilt/lux evaluators (`DarkRoomGuardMathTest.kt`).
   - `domain/DarkRoomCalibrationMath.kt` — Bounded on-device self-calibration (30-entry ring buffer, 7d `>= 3` / `> 40%` over `5+` false-alarm trigger, immutable clamps `dwell [15, 45]s`, `enterLux [1.0, 4.0]`, `exitLux [enter+3.0, 12.0]`, no auto-apply, deterministic rollback & Galaxy A14 defaults reset) (`DarkRoomCalibrationMathTest.kt`).
   - `domain/GoogleAppGuardMath.kt` — History Accountability, Gemini-safe Google App guard, & Colour Correction screen matching (`GoogleAppGuardMathTest.kt`).
@@ -66,9 +78,10 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
   - `domain/AkrasiaRuleMath.kt` — Asymmetric 7-day rule-loosening horizon & 1-per-7-day emergency override token math (`AkrasiaRuleMathTest.kt`).
   - `domain/BingeVelocityMath.kt` — Rolling-window binge-velocity circuit breaker & cooldown/grayscale recommendation math (`BingeVelocityMathTest.kt`).
 - **Services & Receivers:**
-  - `SettingsGuardAccessibilityService.kt` — Anti-race Settings/Device Care, Colour Correction, & overlay guard (with 60s Usage Access exemption).
+  - `SettingsGuardAccessibilityService.kt` — Anti-race Settings/Device Care, Colour Correction, Digital Detox overlay redirect, Content Shield lexicon guard, & overlay guard (with 60s Usage Access exemption).
+  - `DetoxNotificationListenerService.kt` — M19A Digital Detox custom notification mute listener (always exempting Calls, Alarms, FocusLock, SystemUI).
   - `AccessibilityWatchdogService.kt` — Accessibility self-healing watchdog.
-  - `ScheduleAlarmReceiver.kt` — Direct-Boot schedule transition, QuickBlock expiry (`ACTION_QUICK_BLOCK_EXPIRE`), & legacy M18C Dark-Room cleanup alarm receiver.
+  - `ScheduleAlarmReceiver.kt` — Direct-Boot schedule transition, QuickBlock expiry (`ACTION_QUICK_BLOCK_EXPIRE`), Digital Detox & Detox Schedule alarms, Play Store 15m lift / weekly update alarms, & legacy M18C Dark-Room cleanup alarm receiver.
   - `BootReceiver.kt` — Direct-Boot & boot-completed policy re-enforcement.
   - `DeviceOwnerReceiver.kt` — `DeviceAdminReceiver` entry point.
 
@@ -97,6 +110,10 @@ All main sources live under `app/src/main/java/com/focuslock/app/` and JVM tests
    - All `QuickBlockManager` operations (`startOrExtendQuickBlock`, `activateExternalQuickBlock`, `extendActiveQuickBlock`, `reconcileActiveQuickBlocks`, `emergencyClearAll`) route exclusively through `applyDpmSuspensionOnly` (never `setPackageSuspended`).
    - `MainActivity.reconcileSuspendLocksOnIo` and `SuspendControlsUi` exclude QuickBlock-only (and active schedule-only) packages from `userSuspendedPackages` backfill, `CooldownManager` manual keys, bulk manual cooldowns, and `MANUAL | SUSPENDED` badges so Dark-Room 15m and QuickBlock sessions live strictly in QuickBlock and auto-unblock with zero manual tap.
    - Four redundant auto-unblock triggers guarantee `00:00` release: explicit `AlarmManager` (`ACTION_QUICK_BLOCK_EXPIRE` -> `ScheduleAlarmReceiver`), zero-I/O cached `nextQuickBlockExpiryMs` check in `SettingsGuardAccessibilityService` (screen-ON / window events / handler timer), live `QuickBlockSection` countdown expiry, and lifecycle reconciliation (`MainActivity.onResume`, boot, `ScheduleManager`).
+10. **M19A / M20–M20.3c / M19B / M19B.1 / M19B.2 Invariants:**
+   - **Digital Detox (M19A/M19B):** Strict Union-of-Locks (`ManualShield || QuickBlock || Schedule || DetoxNonWhitelisted`), Zero-Mercy bounded sessions (`15m`–`24h`, additive extend only, mid-session remove-only whitelist), recurring weekly schedules persisted via Direct-Boot `AtomicFile` (`DetoxScheduleStore`) and reconciled with `setAlarmClock` (`DetoxScheduleReconciler`).
+   - **Content Shield & Play Store Lock (M20–M20.3c):** Zero `ConnectivityManager`, zero `VpnService`, hide-only `com.android.vending` with 15m pass alarm + hidden weekly `02:30–04:30 AM` auto-update window, unlimited DoT presets, dev-safe bypass packs, and debounced multilingual lexicon matching.
+   - **Custom Numeric Inputs & App Groups (M19B.1/M19B.2):** `CustomTimeInputRow` (`00:00`–`23:59` wall-clock) and `CustomDurationInputRow` + `DurationInputMath` (`HH:MM` timer durations) always preserve 1-tap preset chips, clamp to caller min/max bounds, and strictly enforce upward-only Timer Lock extension (`30s`–`7d`, never shortening an active lock).
 
 ## 4. Workflow & Scoped Docs Routing Table
 - **Locate-then-read:** Use `rg -n` and bounded `sed -n` slices (<= 100 lines) instead of full-file reads on large files.
