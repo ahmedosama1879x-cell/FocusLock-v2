@@ -13,7 +13,6 @@ import android.os.UserManager
 import android.util.Log
 import com.focuslock.app.domain.PlayStoreLockMath
 import com.focuslock.app.domain.PlayStoreLockMath.PlayStoreEnforcementPlan
-import com.focuslock.app.domain.shield.ShieldUnionGuard
 import java.time.ZonedDateTime
 
 data class PlayStoreLockUiState(
@@ -92,25 +91,36 @@ object PlayStoreLockManager {
 
     fun emergencyClearAll(context: Context) = synchronized(reconcileLock) {
         val c = context.applicationContext
-        clearLegacyInstallLockFlags(c)
         WatchdogPreferences.setShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_PLAY_STORE, false)
         PlayUpdateWindowStore.clearActiveWindow(c)
         cancelAlarm(c, ACTION_PLAY_UPDATE_WINDOW_START, REQUEST_CODE_WINDOW_START)
         cancelAlarm(c, ACTION_PLAY_UPDATE_WINDOW_END, REQUEST_CODE_WINDOW_END)
-        applyPlan(c, PlayStoreLockMath.enforcementPlan(lockArmed = false, inAutoUpdateWindow = false))
+        val globalInstallArmed = WatchdogPreferences.isInstallLockEnabledDirectBoot(c)
+        applyPlan(
+            c,
+            PlayStoreLockMath.enforcementPlan(
+                lockArmed = false,
+                inAutoUpdateWindow = false,
+                globalInstallLockArmed = globalInstallArmed
+            )
+        )
     }
 
     private fun reconcileInternal(context: Context, triggeredByStartAlarm: Boolean): String =
         synchronized(reconcileLock) {
-            migrateAndClearLegacyInstallLock(context)
             val locked = isLockArmed(context)
+            val globalInstallArmed = WatchdogPreferences.isInstallLockEnabledDirectBoot(context)
             if (!locked) {
                 PlayUpdateWindowStore.clearActiveWindow(context)
                 cancelAlarm(context, ACTION_PLAY_UPDATE_WINDOW_START, REQUEST_CODE_WINDOW_START)
                 cancelAlarm(context, ACTION_PLAY_UPDATE_WINDOW_END, REQUEST_CODE_WINDOW_END)
-                val plan = PlayStoreLockMath.enforcementPlan(lockArmed = false, inAutoUpdateWindow = false)
+                val plan = PlayStoreLockMath.enforcementPlan(
+                    lockArmed = false,
+                    inAutoUpdateWindow = false,
+                    globalInstallLockArmed = globalInstallArmed
+                )
                 applyPlan(context, plan)
-                return "Play Store & Install Lock OFF."
+                return "Google Play Lock OFF."
             }
 
             val current = PlayUpdateWindowStore.readOrCreate(context)
@@ -127,30 +137,19 @@ object PlayStoreLockManager {
             val nowMs = now.toInstant().toEpochMilli()
             val inWindow = eval.updatedState.autoUpdateWindowEnabled &&
                 PlayStoreLockMath.isWindowActive(nowMs, eval.updatedState.windowActiveUntilEpochMs)
-            val plan = PlayStoreLockMath.enforcementPlan(lockArmed = true, inAutoUpdateWindow = inWindow)
+            val plan = PlayStoreLockMath.enforcementPlan(
+                lockArmed = true,
+                inAutoUpdateWindow = inWindow,
+                globalInstallLockArmed = globalInstallArmed
+            )
             applyPlan(context, plan)
 
             return if (inWindow) {
-                "Play Store auto-update window active (sideloading remains blocked)."
+                "Google Play auto-update window active."
             } else {
-                "Play Store & Install Lock enforced."
+                "Google Play Lock enforced."
             }
         }
-
-    private fun migrateAndClearLegacyInstallLock(context: Context) {
-        val legacyPref = WatchdogPreferences.isInstallLockEnabledDirectBoot(context)
-        val legacyCard = WatchdogPreferences.isShieldCardLockArmedDirectBoot(context, CooldownManager.LOCK_KEY_INSTALL)
-        if (!legacyPref && !legacyCard) return
-        if (!isLockArmed(context)) {
-            WatchdogPreferences.setShieldCardLockArmedDirectBoot(context, CooldownManager.LOCK_KEY_PLAY_STORE, true)
-        }
-        clearLegacyInstallLockFlags(context)
-    }
-
-    private fun clearLegacyInstallLockFlags(context: Context) {
-        WatchdogPreferences.setInstallLockEnabledDirectBoot(context, false)
-        WatchdogPreferences.setShieldCardLockArmedDirectBoot(context, CooldownManager.LOCK_KEY_INSTALL, false)
-    }
 
     private fun applyPlan(context: Context, plan: PlayStoreEnforcementPlan) {
         if (!AppSuspensionManager.isDeviceOwner(context)) return
@@ -158,7 +157,7 @@ object PlayStoreLockManager {
         val admin = AppSuspensionManager.getAdminComponent(context)
 
         applyPlayStoreHiddenState(dpm, admin, plan.hidePlayStore)
-        applyInstallRestrictions(context, dpm, admin, plan)
+        applyTemporaryInstallAppsWindow(dpm, admin, plan)
     }
 
     private fun applyPlayStoreHiddenState(
@@ -180,35 +179,20 @@ object PlayStoreLockManager {
         }
     }
 
-    private fun applyInstallRestrictions(
-        context: Context,
+    private fun applyTemporaryInstallAppsWindow(
         dpm: DevicePolicyManager,
         admin: ComponentName,
         plan: PlayStoreEnforcementPlan
     ) {
-        val unknownSourcesLock = WatchdogPreferences.isUnknownSourcesLockEnabledDirectBoot(context) ||
-            WatchdogPreferences.isShieldCardLockArmedDirectBoot(context, CooldownManager.LOCK_KEY_UNKNOWN_SOURCES)
-
         runCatching {
-            if (plan.disallowInstallApps) {
-                dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-            } else {
-                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-            }
-
-            if (plan.disallowUnknownSources) {
-                dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY)
-                }
-            } else if (ShieldUnionGuard.canClear(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES, false, false, unknownSourcesLock)) {
-                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY)
-                }
+            when {
+                plan.temporarilyLiftInstallApps ->
+                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
+                plan.restoreInstallApps ->
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
             }
         }.onFailure { err ->
-            Log.w(TAG, "Install restriction update failed", err)
+            Log.w(TAG, "Temporary install-apps window update failed", err)
         }
     }
 

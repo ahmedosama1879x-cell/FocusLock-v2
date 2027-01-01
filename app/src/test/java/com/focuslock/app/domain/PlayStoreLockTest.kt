@@ -145,10 +145,14 @@ class PlayStoreLockTest {
         )
         assertTrue(inWindowNow)
 
-        val loosenPlan = PlayStoreLockMath.enforcementPlan(lockArmed = true, inAutoUpdateWindow = inWindowNow)
+        val loosenPlan = PlayStoreLockMath.enforcementPlan(
+            lockArmed = true,
+            inAutoUpdateWindow = inWindowNow,
+            globalInstallLockArmed = true
+        )
         assertFalse(loosenPlan.hidePlayStore)
-        assertFalse(loosenPlan.disallowInstallApps)
-        assertTrue(loosenPlan.disallowUnknownSources)
+        assertTrue(loosenPlan.temporarilyLiftInstallApps)
+        assertFalse(loosenPlan.restoreInstallApps)
 
         val after0445 = PlayStoreLockMath.evaluateWindow(
             state = opened.updatedState,
@@ -160,21 +164,35 @@ class PlayStoreLockTest {
         assertEquals(0L, after0445.updatedState.windowActiveUntilEpochMs)
         assertNotNull(after0445.nextStartAlarmEpochMs)
 
-        val relockedPlan = PlayStoreLockMath.enforcementPlan(
+        val relockedWithGlobalInstall = PlayStoreLockMath.enforcementPlan(
             lockArmed = true,
             inAutoUpdateWindow = PlayStoreLockMath.isWindowActive(
                 at0445.toInstant().toEpochMilli(),
                 after0445.updatedState.windowActiveUntilEpochMs
-            )
+            ),
+            globalInstallLockArmed = true
         )
-        assertTrue(relockedPlan.hidePlayStore)
-        assertTrue(relockedPlan.disallowInstallApps)
-        assertTrue(relockedPlan.disallowUnknownSources)
+        assertTrue(relockedWithGlobalInstall.hidePlayStore)
+        assertFalse(relockedWithGlobalInstall.temporarilyLiftInstallApps)
+        assertTrue(relockedWithGlobalInstall.restoreInstallApps)
 
-        val unlockedPlan = PlayStoreLockMath.enforcementPlan(lockArmed = false, inAutoUpdateWindow = false)
+        val relockedWithoutGlobalInstall = PlayStoreLockMath.enforcementPlan(
+            lockArmed = true,
+            inAutoUpdateWindow = false,
+            globalInstallLockArmed = false
+        )
+        assertTrue(relockedWithoutGlobalInstall.hidePlayStore)
+        assertFalse(relockedWithoutGlobalInstall.temporarilyLiftInstallApps)
+        assertFalse(relockedWithoutGlobalInstall.restoreInstallApps)
+
+        val unlockedPlan = PlayStoreLockMath.enforcementPlan(
+            lockArmed = false,
+            inAutoUpdateWindow = false,
+            globalInstallLockArmed = true
+        )
         assertFalse(unlockedPlan.hidePlayStore)
-        assertFalse(unlockedPlan.disallowInstallApps)
-        assertFalse(unlockedPlan.disallowUnknownSources)
+        assertFalse(unlockedPlan.temporarilyLiftInstallApps)
+        assertTrue(unlockedPlan.restoreInstallApps)
     }
 
     @Test

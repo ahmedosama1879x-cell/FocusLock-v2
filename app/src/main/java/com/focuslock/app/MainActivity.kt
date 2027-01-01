@@ -4487,7 +4487,7 @@ private fun LocksTab(
         )
     }
     val installSideloadSpecs = remember(lockSpecs) {
-        lockSpecs.filter { it.lockKey in installSideloadKeys && it.lockKey != CooldownManager.LOCK_KEY_INSTALL }
+        lockSpecs.filter { it.lockKey in installSideloadKeys }
     }
     val coreSpecs = remember(lockSpecs) {
         lockSpecs.filter {
@@ -4713,10 +4713,12 @@ private fun LocksTab(
             expanded = installExpanded,
             onToggle = { installExpanded = !installExpanded }
         ) {
-            com.focuslock.app.ui.PlayStoreLockCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
-            com.focuslock.app.ui.ContentShieldCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
             for (spec in installSideloadSpecs) {
                 renderCard(spec)
+                if (spec.lockKey == CooldownManager.LOCK_KEY_INSTALL) {
+                    com.focuslock.app.ui.PlayStoreLockCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
+                    com.focuslock.app.ui.ContentShieldCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
+                }
             }
         }
 

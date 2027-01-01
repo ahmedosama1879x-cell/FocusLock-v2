@@ -138,10 +138,10 @@ private fun PlayStoreLockCardContent(
     }
 
     TacticalCard(mood = mood, contentPadding = PaddingValues(12.dp), modifier = Modifier.fillMaxWidth()) {
-        ShieldCardHeader("PLAY STORE & INSTALL LOCK", badge, accent, lockedIcon = isLocked)
+        ShieldCardHeader("GOOGLE PLAY LOCK", badge, accent, lockedIcon = isLocked)
         PlayLockToggleRow(
-            title = "OS-Level Play Store & Install Lock",
-            subtitle = "Hides Play Store and blocks app installs & APK sideloading at OS level.",
+            title = "OS-Level Google Play Lock",
+            subtitle = "Hides Google Play Store at OS level without touching Global Install Lock.",
             checked = isLocked,
             enabled = isDeviceOwner && !busy,
             onCheckedChange = { wantLock ->
@@ -154,23 +154,16 @@ private fun PlayStoreLockCardContent(
                             appContext = appContext,
                             lockKey = CooldownManager.LOCK_KEY_PLAY_STORE,
                             isCoreTimerArmed = current.isCoreTimerArmed,
-                            label = "Play Store & Install Lock",
+                            label = "Google Play Lock",
                             onImmediateDisarm = { PlayStoreLockManager.reconcile(appContext) to false }
                         )
                     }
                 }
             }
         )
-        if (isLocked) {
-            Text(
-                text = "Self-Updater: Verified FocusLock updates remain available via FocusLock Self-Updater while Self-Update Lock is OFF.",
-                color = TacticalTokens.TextSecondary,
-                fontSize = 10.sp
-            )
-        }
         PlayLockToggleRow(
             title = "Weekly Auto-Update Window",
-            subtitle = "04:30-04:45 AM on a hidden random day. Allows Play updates while keeping APK sideloading blocked.",
+            subtitle = "04:30-04:45 AM on a hidden random day. Unhides Play Store and temporarily lifts install lock for 15m.",
             checked = current.autoUpdateWindowEnabled,
             enabled = isDeviceOwner && !busy,
             onCheckedChange = { enabled ->
@@ -180,7 +173,7 @@ private fun PlayStoreLockCardContent(
         ShieldCardTimerBar(
             appContext = appContext,
             lockKey = CooldownManager.LOCK_KEY_PLAY_STORE,
-            labelPrefix = "PLAY STORE LOCK",
+            labelPrefix = "GOOGLE PLAY LOCK",
             isFeatureArmed = isLocked,
             enabled = isDeviceOwner && !busy,
             refreshSignal = refreshTick,

@@ -32,8 +32,8 @@ object PlayStoreLockMath {
 
     data class PlayStoreEnforcementPlan(
         val hidePlayStore: Boolean,
-        val disallowInstallApps: Boolean,
-        val disallowUnknownSources: Boolean,
+        val temporarilyLiftInstallApps: Boolean,
+        val restoreInstallApps: Boolean,
         val inAutoUpdateWindow: Boolean
     )
 
@@ -92,29 +92,35 @@ object PlayStoreLockMath {
     }
 
     /**
-     * Resolves the enforcement plan for Play Store & Install Lock:
-     * - Unlocked: unhide Play Store, clear DISALLOW_INSTALL_APPS and unknown-sources restrictions.
-     * - Locked + in auto-update window (04:30-04:45 AM): unhide Play Store and clear
-     *   DISALLOW_INSTALL_APPS so background updates run, while keeping unknown-sources restrictions set.
-     * - Locked (normal): hide Play Store and enforce both install and unknown-sources restrictions.
+     * Resolves the enforcement plan for Google Play Lock:
+     * - Google Play Lock ONLY owns hiding/unhiding `com.android.vending` via `setApplicationHidden`.
+     * - Global Install Lock remains the sole owner of `DISALLOW_INSTALL_APPS` and
+     *   `DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY`.
+     * - During the 04:30-04:45 AM weekly auto-update window, Google Play Lock unhides Play Store
+     *   and temporarily lifts `DISALLOW_INSTALL_APPS` for 15 minutes; at 04:45 AM (or outside the
+     *   window), it restores `DISALLOW_INSTALL_APPS` if Global Install Lock is armed.
      */
-    fun enforcementPlan(lockArmed: Boolean, inAutoUpdateWindow: Boolean): PlayStoreEnforcementPlan = when {
+    fun enforcementPlan(
+        lockArmed: Boolean,
+        inAutoUpdateWindow: Boolean,
+        globalInstallLockArmed: Boolean = false
+    ): PlayStoreEnforcementPlan = when {
         !lockArmed -> PlayStoreEnforcementPlan(
             hidePlayStore = false,
-            disallowInstallApps = false,
-            disallowUnknownSources = false,
+            temporarilyLiftInstallApps = false,
+            restoreInstallApps = globalInstallLockArmed,
             inAutoUpdateWindow = false
         )
         inAutoUpdateWindow -> PlayStoreEnforcementPlan(
             hidePlayStore = false,
-            disallowInstallApps = false,
-            disallowUnknownSources = true,
+            temporarilyLiftInstallApps = true,
+            restoreInstallApps = false,
             inAutoUpdateWindow = true
         )
         else -> PlayStoreEnforcementPlan(
             hidePlayStore = true,
-            disallowInstallApps = true,
-            disallowUnknownSources = true,
+            temporarilyLiftInstallApps = false,
+            restoreInstallApps = globalInstallLockArmed,
             inAutoUpdateWindow = false
         )
     }
