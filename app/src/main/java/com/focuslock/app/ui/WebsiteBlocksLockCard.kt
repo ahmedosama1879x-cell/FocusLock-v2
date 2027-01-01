@@ -36,6 +36,7 @@ import com.focuslock.app.CooldownManager
 import com.focuslock.app.WatchdogPreferences
 import com.focuslock.app.domain.ShieldCardLockMath
 import com.focuslock.app.domain.UrlBlocklistMath
+import com.focuslock.app.domain.shield.ShieldPresetPacks
 import com.focuslock.app.ui.components.TacticalCard
 import com.focuslock.app.ui.theme.HudMood
 import com.focuslock.app.ui.theme.LocalTacticalPalette
@@ -46,7 +47,7 @@ import kotlinx.coroutines.withContext
 
 private val SiteRowShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
-/** Piece 2 — Website Blocks Lock (`LOCK_KEY_WEBSITE_BLOCKS`): Permanent blocks + Temporary Site QuickBlock. */
+/** Piece 2 — Website Blocks Lock (`LOCK_KEY_WEBSITE_BLOCKS`): Permanent blocks + Preset Packs + Temporary Site QuickBlock. */
 @Composable
 internal fun WebsiteBlocksLockCard(
     appContext: Context,
@@ -125,7 +126,7 @@ private fun PermanentBlocksSection(
     val lockReason = ShieldCardLockMath.lockReasonLabel(cardLocked, posture.isCoreTimerArmed)
     PermanentToggleRow(
         title = "PERMANENT WEBSITE BLOCKS",
-        subtitle = if (posture.permanentBlocksEnabled && isPermLocked) "Toggle OFF to start unlock cooldown ($lockReason)." else "Enforces Adult-Game Hubs & custom permanent domains in Chrome.",
+        subtitle = if (posture.permanentBlocksEnabled && isPermLocked) "Toggle OFF to start unlock cooldown ($lockReason)." else "Enforces preset packs & custom permanent domains in Chrome.",
         checked = posture.permanentBlocksEnabled,
         locked = posture.permanentBlocksEnabled && isPermLocked,
         enabled = enabled
@@ -137,7 +138,35 @@ private fun PermanentBlocksSection(
         checked = posture.adultGameHubsEnabled,
         locked = posture.adultGameHubsEnabled && isPermLocked,
         enabled = enabled
-    ) { next -> runIo("Preset update failed.", false) { toggleHubsOnIo(appContext, next) } }
+    ) { next ->
+        runIo("Preset update failed.", false) {
+            togglePresetOnIo(appContext, next, "Adult-Game Hubs") { BrowserSearchPuzzleManager.setAdultGameHubsPreset(appContext, next) }
+        }
+    }
+
+    PermanentToggleRow(
+        title = "PROXY & TRANSLATE BYPASS",
+        subtitle = "Blocks ${ShieldPresetPacks.PROXY_TRANSLATE_BYPASS_DOMAINS.size} web proxies + translate.goog (dev & Translate safe).",
+        checked = posture.proxyTranslateBypassEnabled,
+        locked = posture.proxyTranslateBypassEnabled && isPermLocked,
+        enabled = enabled
+    ) { next ->
+        runIo("Preset update failed.", false) {
+            togglePresetOnIo(appContext, next, "Proxy & Translate Bypass") { BrowserSearchPuzzleManager.setProxyTranslateBypassPreset(appContext, next) }
+        }
+    }
+
+    PermanentToggleRow(
+        title = "AI ADULT HUBS PRESET",
+        subtitle = "Blocks ${ShieldPresetPacks.AI_ADULT_HUB_DOMAINS.size} NSFW AI-adult & undress hubs (Gemini/ChatGPT/Claude safe).",
+        checked = posture.aiAdultHubsEnabled,
+        locked = posture.aiAdultHubsEnabled && isPermLocked,
+        enabled = enabled
+    ) { next ->
+        runIo("Preset update failed.", false) {
+            togglePresetOnIo(appContext, next, "AI Adult Hubs") { BrowserSearchPuzzleManager.setAiAdultHubsPreset(appContext, next) }
+        }
+    }
 
     PermanentDomainInputRow(inputValue, accent, enabled, onInputChange) {
         val check = UrlBlocklistMath.normalizeAndValidateEntry(inputValue)
@@ -163,17 +192,22 @@ private fun togglePermanentOnIo(appContext: Context, next: Boolean): Pair<String
     ) { BrowserSearchPuzzleManager.setPermanentBlocksEnabled(appContext, false) }
 }
 
-private fun toggleHubsOnIo(appContext: Context, next: Boolean): Pair<String, Boolean> {
+private fun togglePresetOnIo(
+    appContext: Context,
+    next: Boolean,
+    label: String,
+    applyPreset: () -> Pair<String, Boolean>
+): Pair<String, Boolean> {
     if (next) {
-        val res = BrowserSearchPuzzleManager.setAdultGameHubsPreset(appContext, true)
+        val res = applyPreset()
         if (res.second) return res
         val dur = armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_WEBSITE_BLOCKS)
-        return "Adult-Game Hubs locked (${CooldownManager.formatDurationShort(dur)})." to false
+        return "$label locked (${CooldownManager.formatDurationShort(dur)})." to false
     }
     return requestShieldCardUnlockOnIo(
         appContext, CooldownManager.LOCK_KEY_WEBSITE_BLOCKS,
         WatchdogPreferences.isCoreTimerArmedDirectBoot(appContext), "Website Blocks"
-    ) { BrowserSearchPuzzleManager.setAdultGameHubsPreset(appContext, false) }
+    ) { applyPreset() }
 }
 
 private fun addPermanentDomainOnIo(appContext: Context, raw: String): Pair<String, Boolean> {

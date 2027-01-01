@@ -98,6 +98,8 @@ object WatchdogPreferences {
     internal const val DE_KEY_GRAYSCALE_ENABLED = "grayscale_shield_enabled"
     internal const val DE_KEY_ZEN_SHIELD_ENABLED = "zen_shield_enabled"
     internal const val DE_KEY_ADULT_GAME_HUBS_ENABLED = "adult_game_hubs_enabled"
+    internal const val DE_KEY_PROXY_TRANSLATE_BYPASS_ENABLED = "proxy_translate_bypass_enabled"
+    internal const val DE_KEY_AI_ADULT_HUBS_ENABLED = "ai_adult_hubs_enabled"
     internal const val DE_KEY_CUSTOM_URL_BLOCKLIST_JSON = "custom_url_blocklist_json"
     internal const val DE_KEY_SELF_UNINSTALL_LOCK_ENABLED = "self_uninstall_lock_enabled"
     internal const val DE_KEY_SELF_UPDATE_LOCK_ENABLED = "self_update_lock_enabled"
@@ -1694,6 +1696,18 @@ object WatchdogPreferences {
     fun setAdultGameHubsEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
         writeBooleanDirectBoot(context, DE_KEY_ADULT_GAME_HUBS_ENABLED, enabled, "adultGameHubsEnabled")
 
+    fun isProxyTranslateBypassEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_PROXY_TRANSLATE_BYPASS_ENABLED, defaultValue = false)
+
+    fun setProxyTranslateBypassEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_PROXY_TRANSLATE_BYPASS_ENABLED, enabled, "proxyTranslateBypassEnabled")
+
+    fun isAiAdultHubsEnabledDirectBoot(context: Context): Boolean =
+        readBooleanDirectBoot(context, DE_KEY_AI_ADULT_HUBS_ENABLED, defaultValue = false)
+
+    fun setAiAdultHubsEnabledDirectBoot(context: Context, enabled: Boolean): Boolean =
+        writeBooleanDirectBoot(context, DE_KEY_AI_ADULT_HUBS_ENABLED, enabled, "aiAdultHubsEnabled")
+
     fun getCustomUrlBlocklistDirectBoot(context: Context): List<String> {
         val appContext = context.applicationContext
         val raw = synchronized(prefsLock) {
@@ -1739,6 +1753,8 @@ object WatchdogPreferences {
                 .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
             val committed = dePrefs.edit()
                 .putBoolean(DE_KEY_ADULT_GAME_HUBS_ENABLED, false)
+                .putBoolean(DE_KEY_PROXY_TRANSLATE_BYPASS_ENABLED, false)
+                .putBoolean(DE_KEY_AI_ADULT_HUBS_ENABLED, false)
                 .remove(DE_KEY_CUSTOM_URL_BLOCKLIST_JSON)
                 .commit()
             if (!committed) {
@@ -1867,7 +1883,10 @@ object WatchdogPreferences {
         return if (dePrefs.contains(DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED)) {
             dePrefs.getBoolean(DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED, false)
         } else {
-            isAdultGameHubsEnabledDirectBoot(context) || getCustomUrlBlocklistDirectBoot(context).isNotEmpty()
+            isAdultGameHubsEnabledDirectBoot(context) ||
+                isProxyTranslateBypassEnabledDirectBoot(context) ||
+                isAiAdultHubsEnabledDirectBoot(context) ||
+                getCustomUrlBlocklistDirectBoot(context).isNotEmpty()
         }
     }
 

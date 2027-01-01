@@ -75,7 +75,9 @@ object ChromeRestrictionsComposer {
         val permanentDomains: List<String> = emptyList(),
         val quickBlockEntries: Map<String, Long> = emptyMap(),
         val nowMs: Long = 0L,
-        val maxBlocklistEntries: Int = MAX_BLOCKLIST_ENTRIES
+        val maxBlocklistEntries: Int = MAX_BLOCKLIST_ENTRIES,
+        val proxyTranslateBypassEnabled: Boolean = false,
+        val aiAdultHubsEnabled: Boolean = false
     )
 
     data class ComposedRestrictions(
@@ -93,7 +95,8 @@ object ChromeRestrictionsComposer {
      * Priority order for `URLBlocklist` (strictly capped at `<= 1,000`):
      * 1. Piece 1 bypass URLs (when `chromePoliciesArmed == true`)
      * 2. Active non-expired Temporary Site QuickBlock domains (`endEpochMs > nowMs`)
-     * 3. Permanent Website Blocks (when `permanentBlocksEnabled == true`: Adult-Game Hubs if enabled + custom entries)
+     * 3. Custom permanent domains (when `permanentBlocksEnabled == true`)
+     * 4. Enabled preset packs (Adult-Game Hubs, Proxy/Translate Bypass, AI Adult Hubs)
      */
     fun compose(input: Input): ComposedRestrictions {
         val cap = input.maxBlocklistEntries.coerceIn(0, MAX_BLOCKLIST_ENTRIES)
@@ -117,12 +120,18 @@ object ChromeRestrictionsComposer {
             appendUnique(domain)
         }
         if (input.permanentBlocksEnabled) {
-            if (input.adultGameHubsEnabled) {
-                for (hub in UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS) appendUnique(hub)
-            }
             for (entry in input.permanentDomains) {
                 val normalized = UrlBlocklistMath.normalizeAndValidateEntry(entry).normalized ?: continue
                 appendUnique(normalized)
+            }
+            if (input.adultGameHubsEnabled) {
+                for (hub in UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS) appendUnique(hub)
+            }
+            if (input.proxyTranslateBypassEnabled) {
+                for (d in ShieldPresetPacks.PROXY_TRANSLATE_BYPASS_DOMAINS) appendUnique(d)
+            }
+            if (input.aiAdultHubsEnabled) {
+                for (d in ShieldPresetPacks.AI_ADULT_HUB_DOMAINS) appendUnique(d)
             }
         }
 

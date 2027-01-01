@@ -8,6 +8,7 @@ object ChromeManagedPolicySpec {
     const val KEY_YOUTUBE_RESTRICT = "ForceYouTubeRestrict"
     const val KEY_INCOGNITO = "IncognitoModeAvailability"
     const val KEY_DOH_MODE = "DnsOverHttpsMode"
+    const val KEY_BUILTIN_DNS_CLIENT = "BuiltInDnsClientEnabled"
     const val KEY_DEV_TOOLS = "DeveloperToolsAvailability"
     const val MAX_BLOCKLIST_ENTRIES = 1_000
 
@@ -45,7 +46,8 @@ object ChromeManagedPolicySpec {
         KEY_YOUTUBE_RESTRICT to 2,
         KEY_DEV_TOOLS to 2,
         KEY_INCOGNITO to 1,
-        KEY_DOH_MODE to "off"
+        KEY_DOH_MODE to "off",
+        KEY_BUILTIN_DNS_CLIENT to false
     )
 
     fun parseJsonStringArray(json: String?): List<String> {

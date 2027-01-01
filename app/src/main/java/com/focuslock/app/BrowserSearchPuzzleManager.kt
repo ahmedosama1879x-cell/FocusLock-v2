@@ -11,6 +11,7 @@ import com.focuslock.app.domain.ShieldCardLockMath
 import com.focuslock.app.domain.ShieldMutationDecision
 import com.focuslock.app.domain.UrlBlocklistMath
 import com.focuslock.app.domain.shield.ChromeRestrictionsComposer
+import com.focuslock.app.domain.shield.ShieldPresetPacks
 import com.focuslock.app.domain.shield.ShieldUnionGuard
 
 data class BrowserSearchPosture(
@@ -19,6 +20,8 @@ data class BrowserSearchPosture(
     val searchLocked: Boolean = false,
     val permanentBlocksEnabled: Boolean = false,
     val adultGameHubsEnabled: Boolean = false,
+    val proxyTranslateBypassEnabled: Boolean = false,
+    val aiAdultHubsEnabled: Boolean = false,
     val permanentDomains: List<String> = emptyList(),
     val activeQuickBlocks: Map<String, Long> = emptyMap(),
     val isCoreTimerArmed: Boolean = false
@@ -26,16 +29,19 @@ data class BrowserSearchPosture(
     val activeSiteRuleCount: Int
         get() {
             val permanentCount = if (permanentBlocksEnabled) {
-                permanentDomains.size + if (adultGameHubsEnabled) UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size else 0
+                permanentDomains.size +
+                    (if (adultGameHubsEnabled) UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size else 0) +
+                    (if (proxyTranslateBypassEnabled) ShieldPresetPacks.PROXY_TRANSLATE_BYPASS_DOMAINS.size else 0) +
+                    (if (aiAdultHubsEnabled) ShieldPresetPacks.AI_ADULT_HUB_DOMAINS.size else 0)
             } else 0
             return permanentCount + activeQuickBlocks.size
         }
 }
 
 /**
- * Single coordinator for the M20.3b Browser & Search Puzzle:
+ * Single coordinator for the M20.3c Browser & Search Puzzle:
  * - Piece 1: Chrome Policies Lock (`LOCK_KEY_CHROME_POLICIES`)
- * - Piece 2: Website Blocks Lock (`LOCK_KEY_WEBSITE_BLOCKS`: Permanent + Site QuickBlock)
+ * - Piece 2: Website Blocks Lock (`LOCK_KEY_WEBSITE_BLOCKS`: Permanent + Preset Packs + Site QuickBlock)
  * - Piece 3: Explicit Search Block (`LOCK_KEY_EXPLICIT_SEARCH`)
  *
  * Uses [ChromeRestrictionsComposer] so modifying any piece never clobbers sibling pieces.
@@ -55,18 +61,16 @@ object BrowserSearchPuzzleManager {
         val searchLocked = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
             c, CooldownManager.LOCK_KEY_EXPLICIT_SEARCH
         )
-        val permanentEnabled = WatchdogPreferences.isWebsiteBlocksPermanentEnabledDirectBoot(c)
-        val hubsEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(c)
-        val customDomains = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(c)
         val quickBlocks = SiteQuickBlockStore.readActive(c, nowMs)
-        val sitesLocked = sitesCardLocked || quickBlocks.isNotEmpty()
         return BrowserSearchPosture(
             policiesLocked = policiesLocked,
-            sitesLocked = sitesLocked,
+            sitesLocked = sitesCardLocked || quickBlocks.isNotEmpty(),
             searchLocked = searchLocked,
-            permanentBlocksEnabled = permanentEnabled,
-            adultGameHubsEnabled = hubsEnabled,
-            permanentDomains = customDomains,
+            permanentBlocksEnabled = WatchdogPreferences.isWebsiteBlocksPermanentEnabledDirectBoot(c),
+            adultGameHubsEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(c),
+            proxyTranslateBypassEnabled = WatchdogPreferences.isProxyTranslateBypassEnabledDirectBoot(c),
+            aiAdultHubsEnabled = WatchdogPreferences.isAiAdultHubsEnabledDirectBoot(c),
+            permanentDomains = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(c),
             activeQuickBlocks = quickBlocks,
             isCoreTimerArmed = WatchdogPreferences.isCoreTimerArmedDirectBoot(c)
         )
@@ -82,22 +86,18 @@ object BrowserSearchPuzzleManager {
         val dpm = c.getSystemService(DevicePolicyManager::class.java)
             ?: return "DevicePolicyManager unavailable." to true
         val admin = AppSuspensionManager.getAdminComponent(c)
-        val policiesArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
-            c, CooldownManager.LOCK_KEY_CHROME_POLICIES
-        )
-        val permanentEnabled = WatchdogPreferences.isWebsiteBlocksPermanentEnabledDirectBoot(c)
-        val hubsEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(c)
-        val permanentDomains = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(c)
-        val activeQuickBlocks = SiteQuickBlockStore.readActive(c, nowMs)
-
         val composed = ChromeRestrictionsComposer.compose(
             ChromeRestrictionsComposer.Input(
-                chromePoliciesArmed = policiesArmed,
-                permanentBlocksEnabled = permanentEnabled,
-                adultGameHubsEnabled = hubsEnabled,
-                permanentDomains = permanentDomains,
-                quickBlockEntries = activeQuickBlocks,
-                nowMs = nowMs
+                chromePoliciesArmed = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
+                    c, CooldownManager.LOCK_KEY_CHROME_POLICIES
+                ),
+                permanentBlocksEnabled = WatchdogPreferences.isWebsiteBlocksPermanentEnabledDirectBoot(c),
+                adultGameHubsEnabled = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(c),
+                permanentDomains = WatchdogPreferences.getCustomUrlBlocklistDirectBoot(c),
+                quickBlockEntries = SiteQuickBlockStore.readActive(c, nowMs),
+                nowMs = nowMs,
+                proxyTranslateBypassEnabled = WatchdogPreferences.isProxyTranslateBypassEnabledDirectBoot(c),
+                aiAdultHubsEnabled = WatchdogPreferences.isAiAdultHubsEnabledDirectBoot(c)
             )
         )
         clearAppsControlIfSafe(c, dpm, admin)
@@ -121,6 +121,8 @@ object BrowserSearchPuzzleManager {
         WatchdogPreferences.setWebsiteBlocksPermanentEnabledDirectBoot(c, enabled)
         if (!enabled && forceEmergencyClear) {
             WatchdogPreferences.setAdultGameHubsEnabledDirectBoot(c, false)
+            WatchdogPreferences.setProxyTranslateBypassEnabledDirectBoot(c, false)
+            WatchdogPreferences.setAiAdultHubsEnabledDirectBoot(c, false)
         }
         val (_, isErr) = applyChromeRestrictions(c)
         if (isErr) return "Failed updating Chrome URLBlocklist." to true
@@ -128,29 +130,46 @@ object BrowserSearchPuzzleManager {
         return label to false
     }
 
-    fun setAdultGameHubsPreset(
+    fun setAdultGameHubsPreset(context: Context, enabled: Boolean, forceEmergencyClear: Boolean = false) =
+        setPresetPackEnabled(
+            context, enabled, forceEmergencyClear, "Adult-Game Hubs", UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size,
+            WatchdogPreferences::isAdultGameHubsEnabledDirectBoot, WatchdogPreferences::setAdultGameHubsEnabledDirectBoot
+        )
+
+    fun setProxyTranslateBypassPreset(context: Context, enabled: Boolean, forceEmergencyClear: Boolean = false) =
+        setPresetPackEnabled(
+            context, enabled, forceEmergencyClear, "Proxy & Translate Bypass", ShieldPresetPacks.PROXY_TRANSLATE_BYPASS_DOMAINS.size,
+            WatchdogPreferences::isProxyTranslateBypassEnabledDirectBoot, WatchdogPreferences::setProxyTranslateBypassEnabledDirectBoot
+        )
+
+    fun setAiAdultHubsPreset(context: Context, enabled: Boolean, forceEmergencyClear: Boolean = false) =
+        setPresetPackEnabled(
+            context, enabled, forceEmergencyClear, "AI Adult Hubs", ShieldPresetPacks.AI_ADULT_HUB_DOMAINS.size,
+            WatchdogPreferences::isAiAdultHubsEnabledDirectBoot, WatchdogPreferences::setAiAdultHubsEnabledDirectBoot
+        )
+
+    private fun setPresetPackEnabled(
         context: Context,
         enabled: Boolean,
-        forceEmergencyClear: Boolean = false
+        forceEmergencyClear: Boolean,
+        label: String,
+        domainCount: Int,
+        readCurrent: (Context) -> Boolean,
+        writeNext: (Context, Boolean) -> Boolean
     ): Pair<String, Boolean> = synchronized(applyLock) {
         val c = context.applicationContext
-        val current = WatchdogPreferences.isAdultGameHubsEnabledDirectBoot(c)
         val locked = WatchdogPreferences.isShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_WEBSITE_BLOCKS)
         val core = WatchdogPreferences.isCoreTimerArmedDirectBoot(c)
-        if (ShieldCardLockMath.evaluateToggle(current, enabled, locked, core, forceEmergencyClear) ==
+        if (ShieldCardLockMath.evaluateToggle(readCurrent(c), enabled, locked, core, forceEmergencyClear) ==
             ShieldMutationDecision.REJECT_LOCKED
         ) {
-            return "Adult-Game Hubs preset is locked (${ShieldCardLockMath.lockReasonLabel(locked, core)})." to true
+            return "$label preset is locked (${ShieldCardLockMath.lockReasonLabel(locked, core)})." to true
         }
-        WatchdogPreferences.setAdultGameHubsEnabledDirectBoot(c, enabled)
+        writeNext(c, enabled)
         if (enabled) WatchdogPreferences.setWebsiteBlocksPermanentEnabledDirectBoot(c, true)
         val (_, isErr) = applyChromeRestrictions(c)
-        if (isErr) return "Failed pushing Adult-Game Hubs to Chrome." to true
-        val msg = if (enabled) {
-            "Adult-Game Hubs ON (${UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.size} domains)."
-        } else {
-            "Adult-Game Hubs OFF."
-        }
+        if (isErr) return "Failed pushing $label to Chrome." to true
+        val msg = if (enabled) "$label ON ($domainCount domains)." else "$label OFF."
         return msg to false
     }
 
@@ -236,9 +255,10 @@ object BrowserSearchPuzzleManager {
         WatchdogPreferences.setShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_EXPLICIT_SEARCH, false)
         WatchdogPreferences.setWebsiteBlocksPermanentEnabledDirectBoot(c, false)
         WatchdogPreferences.setAdultGameHubsEnabledDirectBoot(c, false)
+        WatchdogPreferences.setProxyTranslateBypassEnabledDirectBoot(c, false)
+        WatchdogPreferences.setAiAdultHubsEnabledDirectBoot(c, false)
         WatchdogPreferences.setCustomUrlBlocklistDirectBoot(c, emptyList())
         SiteQuickBlockStore.clearAll(c)
-        ContentShieldManager.clearCaptiveLeaseForEmergency(c)
         ContentShieldManager.refreshArmedCache(c)
         applyChromeRestrictions(c)
         CooldownManager.notifyLockStateChanged()

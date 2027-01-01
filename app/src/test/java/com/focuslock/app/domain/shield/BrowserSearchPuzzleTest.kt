@@ -81,17 +81,17 @@ class BrowserSearchPuzzleTest {
         assertTrue("example.com" in c7.urlBlocklistEntries)
         assertFalse("expired.org" in c7.urlBlocklistEntries)
 
-        // 8. P1=ON, Perm=ON, QB=active -> priority order: bypass -> active QB -> hubs/permanent (deduped)
+        // 8. P1=ON, Perm=ON, QB=active -> priority order: bypass -> active QB -> custom permanent -> presets (deduped)
         val c8 = ChromeRestrictionsComposer.compose(
             ChromeRestrictionsComposer.Input(true, true, true, perm, activeQb, now)
         )
         assertVerifiedPiece1Policies(c8.policies)
         val idxBypass = c8.urlBlocklistEntries.indexOf("myactivity.google.com")
         val idxQb = c8.urlBlocklistEntries.indexOf("reddit.com")
-        val idxHub = c8.urlBlocklistEntries.indexOf(UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.first())
         val idxPerm = c8.urlBlocklistEntries.indexOf("example.com")
+        val idxHub = c8.urlBlocklistEntries.indexOf(UrlBlocklistMath.ADULT_GAME_HUB_DOMAINS.first())
         assertTrue(idxBypass in 0 until idxQb)
-        assertTrue(idxQb < idxHub && idxHub < idxPerm)
+        assertTrue(idxQb < idxPerm && idxPerm < idxHub)
         assertEquals(1, c8.urlBlocklistEntries.count { it == "reddit.com" })
     }
 
@@ -106,7 +106,9 @@ class BrowserSearchPuzzleTest {
                 adultGameHubsEnabled = true,
                 permanentDomains = hugePermanent,
                 quickBlockEntries = activeQb,
-                nowMs = now
+                nowMs = now,
+                proxyTranslateBypassEnabled = true,
+                aiAdultHubsEnabled = true
             )
         )
         assertEquals(ChromeRestrictionsComposer.MAX_BLOCKLIST_ENTRIES, composed.urlBlocklistEntries.size)
@@ -117,6 +119,58 @@ class BrowserSearchPuzzleTest {
         assertTrue("play.google.com" in parsed)
         assertTrue("urgent-block.org" in parsed)
         assertTrue(composed.policies.keys.none { it in ChromeRestrictionsComposer.FORBIDDEN_KEYS })
+    }
+
+    @Test
+    fun presetPacksUnionUnderCapAndNeverBlockDeveloperOrStudyDomains() {
+        val composed = ChromeRestrictionsComposer.compose(
+            ChromeRestrictionsComposer.Input(
+                chromePoliciesArmed = true,
+                permanentBlocksEnabled = true,
+                adultGameHubsEnabled = true,
+                permanentDomains = listOf("custom-block.example"),
+                quickBlockEntries = mapOf("qb-block.org" to now + 60_000L),
+                nowMs = now,
+                proxyTranslateBypassEnabled = true,
+                aiAdultHubsEnabled = true
+            )
+        )
+        assertTrue(composed.urlBlocklistEntries.size <= ChromeRestrictionsComposer.MAX_BLOCKLIST_ENTRIES)
+        assertEquals(false, composed.policies["BuiltInDnsClientEnabled"])
+        assertEquals(false, ChromeManagedPolicySpec.toMap(null)["BuiltInDnsClientEnabled"])
+
+        val entries = composed.urlBlocklistEntries
+        assertTrue("translate.goog" in entries)
+        assertTrue("croxyproxy.com" in entries)
+        assertTrue("spicychat.ai" in entries)
+        assertTrue(entries.indexOf("custom-block.example") < entries.indexOf("translate.goog"))
+        assertTrue(entries.indexOf("qb-block.org") < entries.indexOf("custom-block.example"))
+
+        val allPresetDomains = (
+            ShieldPresetPacks.PROXY_TRANSLATE_BYPASS_DOMAINS +
+                ShieldPresetPacks.AI_ADULT_HUB_DOMAINS
+            ).map { it.lowercase() }.toSet()
+        for (safe in ShieldPresetPacks.DEVELOPER_SAFE_EXCLUSIONS) {
+            assertFalse("Preset packs must never block $safe", safe in allPresetDomains)
+            assertFalse("Composed blocklist must never block $safe", safe in entries)
+        }
+    }
+
+    @Test
+    fun captivePortalLeaseRemovedAndUnlimitedDotPresetsPresent() {
+        fun locate(rel: String): File = listOf(File("app/$rel"), File(rel)).first { it.isFile }
+        val dnsCardSrc = locate("src/main/java/com/focuslock/app/ui/PrivateDnsCard.kt").readText(Charsets.UTF_8)
+        assertFalse(dnsCardSrc.contains("CAPTIVE PORTAL LEASE"))
+        assertFalse(dnsCardSrc.contains("startCaptivePortalLease"))
+        assertTrue(dnsCardSrc.contains("family-filter-dns.cleanbrowsing.org"))
+        assertTrue(dnsCardSrc.contains("family.freedns.controld.com"))
+        assertTrue(dnsCardSrc.contains("CleanBrowsing Family"))
+        assertTrue(dnsCardSrc.contains("AdGuard Family"))
+        assertTrue(dnsCardSrc.contains("Control D Family"))
+
+        val shieldMgrSrc = locate("src/main/java/com/focuslock/app/ContentShieldManager.kt").readText(Charsets.UTF_8)
+        assertFalse(shieldMgrSrc.contains("startCaptivePortalLease"))
+        assertFalse(shieldMgrSrc.contains("CaptiveLeaseStore"))
     }
 
     @Test

@@ -132,7 +132,7 @@ private fun ExplicitSearchToggleRow(
                 text = when {
                     !isDeviceOwner -> "Device Owner inactive"
                     armed -> "LOCKED ON · $lockReason"
-                    else -> "Arabic/English Search & GSA Guard"
+                    else -> "English / Arabic / Arabizi Search Guard"
                 },
                 color = if (armed) TacticalTokens.AccentLocked else TacticalTokens.TextPrimary,
                 fontSize = 11.sp,
@@ -143,9 +143,9 @@ private fun ExplicitSearchToggleRow(
             )
             Text(
                 text = if (armed) {
-                    "Toggle OFF to start unlock cooldown ($lockReason). Gemini & NotebookLM stay safe."
+                    "Toggle OFF to start unlock cooldown ($lockReason). Gemini, NotebookLM & Settings stay safe."
                 } else {
-                    "Blocks Arabic/English rasm search evasion in Chrome & Google Search browsing (Gemini & NotebookLM whitelisted)."
+                    "Blocks explicit English, Arabic & Arabizi search queries in Chrome & Google Search (Gemini, NotebookLM & Settings whitelisted)."
                 },
                 color = TacticalTokens.TextSecondary,
                 fontSize = 10.sp,

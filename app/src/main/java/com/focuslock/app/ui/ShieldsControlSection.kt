@@ -36,7 +36,7 @@ private val ShieldShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
  * Tactical Pixel HUD Shields stack (VAULT 01):
- * Private DNS (DoT) with Captive Portal Lease, 3-piece Browser & Search Puzzle
+ * Private DNS (DoT) with unlimited family presets, 3-piece Browser & Search Puzzle
  * (Chrome Policies, Website Blocks + Site QuickBlock, Explicit Search Block), and Greyscale Lock.
  */
 @Composable

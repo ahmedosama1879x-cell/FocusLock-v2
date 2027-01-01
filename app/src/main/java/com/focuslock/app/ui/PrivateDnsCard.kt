@@ -33,7 +33,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.focuslock.app.BrowserDnsPolicyManager
-import com.focuslock.app.ContentShieldManager
 import com.focuslock.app.CooldownManager
 import com.focuslock.app.ObservedPrivateDnsState
 import com.focuslock.app.PrivateDnsManager
@@ -52,9 +51,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private val DNS_HOST_PRESETS = listOf(
-    "AdGuard" to BrowserDnsPolicyManager.DNS_HOST_ADGUARD_FAMILY,
-    "Cloudflare" to BrowserDnsPolicyManager.DNS_HOST_CLOUDFLARE_FAMILY,
-    "CleanBrowsing" to "family-filter-dns.cleanbrowsing.org"
+    "CleanBrowsing Family" to "family-filter-dns.cleanbrowsing.org",
+    "AdGuard Family" to BrowserDnsPolicyManager.DNS_HOST_ADGUARD_FAMILY,
+    "Control D Family" to "family.freedns.controld.com"
 )
 private val PrivateDnsShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
@@ -63,8 +62,7 @@ private data class PrivateDnsCardSnapshot(
     val observed: ObservedPrivateDnsState = ObservedPrivateDnsState(PrivateDnsMode.OFF, null, false),
     val cardLockArmed: Boolean = false,
     val coreTimerArmed: Boolean = false,
-    val selectedDurationMs: Long = CooldownManager.DURATION_30S_MS,
-    val captiveLeaseUntilMs: Long = 0L
+    val selectedDurationMs: Long = CooldownManager.DURATION_30S_MS
 )
 
 private fun readPrivateDnsSnapshot(appContext: Context): PrivateDnsCardSnapshot {
@@ -82,14 +80,13 @@ private fun readPrivateDnsSnapshot(appContext: Context): PrivateDnsCardSnapshot 
         observed = observed,
         cardLockArmed = cardArmed,
         coreTimerArmed = coreArmed,
-        selectedDurationMs = rawDuration.coerceIn(1L, PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS),
-        captiveLeaseUntilMs = ContentShieldManager.getActiveCaptiveLeaseUntilMs(appContext)
+        selectedDurationMs = rawDuration.coerceIn(1L, PrivateDnsPolicyMath.MAX_LOCK_DURATION_MILLIS)
     )
 }
 
 /**
  * Private DNS (DoT) Tactical HUD card unified onto `ShieldCardTimerBar` (`LockFeatureCard` UX)
- * with embedded 5-minute `CAPTIVE PORTAL LEASE 5m` backed by `CaptiveLeaseStore`.
+ * with unlimited DoT family resolver quick-fill presets.
  */
 @Composable
 internal fun PrivateDnsDotCard(
@@ -136,9 +133,8 @@ internal fun PrivateDnsDotCard(
     }
 
     val lockUntil = snapState.value.policy.lockUntilMillis
-    val leaseUntil = snapState.value.captiveLeaseUntilMs
-    LaunchedEffect(lockUntil, leaseUntil) {
-        val target = maxOf(lockUntil ?: 0L, leaseUntil)
+    LaunchedEffect(lockUntil) {
+        val target = lockUntil ?: 0L
         if (target <= 0L) return@LaunchedEffect
         while (true) {
             val now = System.currentTimeMillis()
@@ -154,7 +150,6 @@ internal fun PrivateDnsDotCard(
     val snap = snapState.value
     val effectiveDo = isDeviceOwner && snap.observed.isDeviceOwner
     val remainingMs = lockUntil?.let { (it - nowMsState.longValue).coerceAtLeast(0L) } ?: 0L
-    val leaseRemMs = (leaseUntil - nowMsState.longValue).coerceAtLeast(0L)
     val isStrict = snap.policy.desiredMode == PrivateDnsMode.STRICT_HOST || snap.observed.mode == PrivateDnsMode.STRICT_HOST
     val isCardOrCoreLocked = ShieldCardLockMath.isEffectivelyLocked(snap.cardLockArmed, snap.coreTimerArmed)
     val isLockedBounded = effectiveDo && ((remainingMs > 0L && isStrict) || snap.cardLockArmed || (isStrict && isCardOrCoreLocked))
@@ -167,7 +162,6 @@ internal fun PrivateDnsDotCard(
     val accent = LocalTacticalPalette.current.accentFor(mood)
     val badge = when {
         !effectiveDo -> "NOT DEVICE OWNER"
-        leaseRemMs > 0L -> "LEASE · ${formatBoundedRemaining(leaseRemMs)}"
         isLockedBounded -> "LOCKED · BOUNDED"
         isStrict -> "STRICT"
         else -> "OPPORTUNISTIC"
@@ -289,19 +283,6 @@ internal fun PrivateDnsDotCard(
                         if (r.success) (r.appliedHost ?: r.observedHost)?.takeIf { it.isNotBlank() }?.let(onPrivateDnsHostApplied)
                         (if (r.tamperDetected) "TAMPER DRIFT REAPPLIED: ${r.message}" else r.message) to (!r.success || r.tamperDetected)
                     }
-                }
-            }
-
-            val leaseLabel = if (leaseRemMs > 0L) "CAPTIVE LEASE ACTIVE · ${formatBoundedRemaining(leaseRemMs)}" else "CAPTIVE PORTAL LEASE 5m"
-            ShieldActionButton(
-                label = leaseLabel,
-                accent = TacticalTokens.AccentReset,
-                enabled = !busyState.value && effectiveDo && isStrict && leaseRemMs <= 0L,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                runIo("Captive portal lease failed.") {
-                    ContentShieldManager.startCaptivePortalLease(appContext)
-                    "Captive portal lease (5m) started; auto-reverts to strict." to false
                 }
             }
 
