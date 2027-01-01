@@ -19,8 +19,9 @@ import androidx.compose.runtime.*
 import com.focuslock.app.ContentShieldManager
 import com.focuslock.app.CooldownManager
 import com.focuslock.app.WatchdogPreferences
-import com.focuslock.app.domain.shield.GoogleSearchAndPlayGuard
-import kotlinx.coroutines.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,7 +41,7 @@ import java.util.Locale
 private val ShieldShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Tactical Pixel HUD Shields stack: Private DNS DoT (unified ShieldCardTimerBar),
+ * Tactical Pixel HUD Shields stack: Play Store & Install Lock, Private DNS DoT,
  * Chrome History Accountability Lock, Chrome URL Blocklist, and Greyscale Lock.
  */
 @Composable
@@ -52,6 +53,7 @@ fun ShieldsControlSection(
 ) {
     val appContext = remember(context) { context.applicationContext }
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        PlayStoreLockCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         PrivateDnsDotCard(appContext = appContext, isDeviceOwner = isDeviceOwner, onPrivateDnsHostApplied = onPrivateDnsHostApplied)
         HistoryAccountabilityCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         CustomUrlBlocklistCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
@@ -64,34 +66,14 @@ internal fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
     val scope = rememberCoroutineScope()
     val tick = remember { mutableIntStateOf(0) }
     val note = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    val nowMs = remember { mutableLongStateOf(System.currentTimeMillis()) }
     val key = CooldownManager.LOCK_KEY_CONTENT_SHIELD // M20 Timer Lock (upward-only)
     val armed = remember(tick.intValue) { WatchdogPreferences.isShieldCardLockArmedDirectBoot(appContext, key) }
-    val playUntil = remember(tick.intValue) { ContentShieldManager.playUpdateWindowEndMs(appContext) }
-    val playRemainingMs = GoogleSearchAndPlayGuard.remainingUpdateWindowMs(nowMs.longValue, playUntil)
-    LaunchedEffect(playUntil) {
-        if (playUntil <= 0L) return@LaunchedEffect
-        while (System.currentTimeMillis() < playUntil) {
-            nowMs.longValue = System.currentTimeMillis()
-            delay(1_000L)
-        }
-        nowMs.longValue = System.currentTimeMillis()
-        withContext(Dispatchers.IO) { ContentShieldManager.onPassExpireAlarm(appContext) }
-        note.value = "Play Store Update Window expired; re-locked." to false
-        tick.intValue++
-    }
     fun io(block: () -> String) = scope.launch(Dispatchers.IO) {
         val m = block()
         withContext(Dispatchers.Main) {
-            nowMs.longValue = System.currentTimeMillis()
             note.value = m to false
             tick.intValue++
         }
-    }
-    val playLabel = if (playRemainingMs > 0L) {
-        "PLAY PASS ${GoogleSearchAndPlayGuard.formatCountdown(playRemainingMs)} · RE-LOCK NOW"
-    } else {
-        "PLAY UPDATE WINDOW 15m"
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         ShieldCardHeader("M20 CONTENT SHIELD", if (armed) "LOCKED" else "OFF", TacticalTokens.AccentLocked, lockedIcon = armed)
@@ -100,12 +82,6 @@ internal fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
         }
         ShieldActionButton("CAPTIVE PORTAL LEASE 5m", TacticalTokens.AccentLocked, isDeviceOwner && armed, Modifier.fillMaxWidth()) {
             io { ContentShieldManager.startM20Pass(appContext, true); "Captive portal lease (5m) started; auto-reverts to strict." }
-        }
-        ShieldActionButton(playLabel, TacticalTokens.AccentLocked, isDeviceOwner && armed, Modifier.fillMaxWidth()) {
-            io {
-                if (playRemainingMs > 0L) ContentShieldManager.relockPlayUpdateWindow(appContext)
-                else { ContentShieldManager.startM20Pass(appContext, false); "Play Store Update Window (15m) started; tap to re-lock early." }
-            }
         }
         ShieldCardTimerBar(appContext, key, "CONTENT SHIELD", armed, isDeviceOwner, tick.intValue,
             onConfirmUnlock = { ContentShieldManager.applyContentShield(appContext) to false }, onStateChanged = { tick.intValue++ })

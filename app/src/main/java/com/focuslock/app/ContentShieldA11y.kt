@@ -37,7 +37,7 @@ internal object ContentShieldA11y {
     @Volatile private var lastWaClass: String? = null
 
     fun evaluate(
-        c: Context, pkg: String, event: AccessibilityEvent, playUntilMs: Long,
+        c: Context, pkg: String, event: AccessibilityEvent,
         onDeferredBack: () -> Unit, root: () -> AccessibilityNodeInfo?
     ): Boolean {
         val type = event.eventType
@@ -51,7 +51,7 @@ internal object ContentShieldA11y {
             ChromeManagedPolicySpec.CHROME_PACKAGE ->
                 type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && chromeSearchPage(root)
             else -> type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                GoogleSearchAndPlayGuard.classify(pkg, event.className?.toString(), true, System.currentTimeMillis(), playUntilMs) !=
+                GoogleSearchAndPlayGuard.classify(pkg, event.className?.toString()) !=
                 GoogleSearchAndPlayGuard.Action.NONE
         }
     }

@@ -2,11 +2,10 @@ package com.focuslock.app.domain.shield
 
 import java.net.URLDecoder
 
-/** Pure-JVM Activity/window classifier for Google Search app and Play Store (M20). */
+/** Pure-JVM Activity/window classifier for Google Search app (M20.3a: Play Store bounce removed). */
 object GoogleSearchAndPlayGuard {
     const val GSA_PACKAGE = "com.google.android.googlequicksearchbox"
     const val PLAY_PACKAGE = "com.android.vending"
-    const val UPDATE_WINDOW_MS = 15 * 60_000L
 
     /** Gemini / NotebookLM are never bounced. */
     private val GEMINI_WHITELIST = listOf("robin", "bard", "gemini", "opaactivity", "tailwind", "notebooklm")
@@ -15,45 +14,22 @@ object GoogleSearchAndPlayGuard {
         "LensActivity", "DiscoverActivity"
     )
 
-    /** Verified foreground browsing/install Activities of Play Store; everything else is default-ALLOW. */
-    val PLAY_BOUNCE_ACTIVITIES: Set<String> = setOf(
-        "AssetBrowserActivity", "MainActivity", "MainActivityPrivate", "InlineAppDetailsDialog",
-        "InlineAppDetailsDialogPrivate", "MarketDeepLinkHandlerActivity", "ShowAppInfoActivity",
-        "InlineConsumptionAppInstallerActivity", "KidsDeepLinkHandlerActivity", "PlayCoreAcquisitionActivity",
-        "DeeplinkInstallsAlias", "HsdpAlias", "TransparentMainActivityPrivate", "PublicReviewsActivity",
-        "WriteReviewActivity", "ScreenshotsActivityV2", "FullscreenYoutubeActivity", "OfflineGamesActivity",
-        "MultiInstallActivity", "PeerAppSharingInstallActivity", "CubesActivity", "MimeTypeActivity"
-    )
-
     enum class Action { NONE, BACK }
 
-    fun updateWindowExpiry(nowMs: Long): Long = nowMs + UPDATE_WINDOW_MS
-
-    fun isUpdateWindowActive(nowMs: Long, untilMs: Long): Boolean =
-        untilMs > nowMs && untilMs - nowMs <= UPDATE_WINDOW_MS
-
-    fun remainingUpdateWindowMs(nowMs: Long, untilMs: Long): Long =
-        if (isUpdateWindowActive(nowMs, untilMs)) untilMs - nowMs else 0L
-
-    fun formatCountdown(remainingMs: Long): String {
-        val totalSec = (remainingMs.coerceAtLeast(0L) + 999L) / 1_000L
-        return "%02d:%02d".format(totalSec / 60L, totalSec % 60L)
-    }
-
-    /** Early re-lock sentinel (clears the timed pass immediately). */
-    fun relockWindowDeadline(): Long = 0L
-
-    /** DISALLOW_INSTALL_APPS / DISALLOW_INSTALL_UNKNOWN_SOURCES apply while frozen and outside the window. */
-    fun playRestrictionsActive(freezeActive: Boolean, nowMs: Long, updateUntilMs: Long): Boolean =
-        freezeActive && !isUpdateWindowActive(nowMs, updateUntilMs)
-
+    /**
+     * Classifies Accessibility window transitions.
+     * Play Store (`com.android.vending`) is enforced strictly at OS level by PlayStoreLockManager
+     * and is never bounced via Accessibility.
+     */
     fun classify(
-        packageName: String?, className: String?, playFreezeActive: Boolean, nowMs: Long, updateUntilMs: Long
+        packageName: String?,
+        className: String?,
+        playFreezeActive: Boolean = false,
+        nowMs: Long = 0L,
+        updateUntilMs: Long = 0L
     ): Action = when (packageName) {
         GSA_PACKAGE -> classifyGsa(className)
-        PLAY_PACKAGE -> if (playRestrictionsActive(playFreezeActive, nowMs, updateUntilMs) &&
-            simpleName(className) in PLAY_BOUNCE_ACTIVITIES) Action.BACK else Action.NONE
-        else -> Action.NONE // includes com.google.android.apps.bard and NotebookLM: never touched
+        else -> Action.NONE // includes com.android.vending, com.google.android.apps.bard, NotebookLM
     }
 
     private fun simpleName(className: String?): String? = className?.substringAfterLast('.')?.substringAfterLast('$')

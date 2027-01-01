@@ -38,6 +38,10 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                             DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "legacy_alarm_expire")
                         ContentShieldManager.ACTION_CONTENT_SHIELD_PASS_EXPIRE ->
                             ContentShieldManager.onPassExpireAlarm(appContext)
+                        PlayStoreLockManager.ACTION_PLAY_UPDATE_WINDOW_START ->
+                            PlayStoreLockManager.onUpdateWindowStartAlarm(appContext)
+                        PlayStoreLockManager.ACTION_PLAY_UPDATE_WINDOW_END ->
+                            PlayStoreLockManager.onUpdateWindowEndAlarm(appContext)
                         else ->
                             ScheduleManager.reconcileAndScheduleNext(appContext, "alarm")
                     }

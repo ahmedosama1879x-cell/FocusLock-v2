@@ -32,17 +32,10 @@ class M20ContentShieldTest {
         assertFalse(PrivateDnsGuardPolicy.isPassActive(now, now + 700_000L))
     }
 
-    @Test fun playUpdateWindowExpires() {
-        val now = 5_000L
-        val until = GoogleSearchAndPlayGuard.updateWindowExpiry(now)
-        assertEquals(now + 900_000L, until)
-        assertTrue(GoogleSearchAndPlayGuard.playRestrictionsActive(true, now, 0L))
-        assertFalse(GoogleSearchAndPlayGuard.playRestrictionsActive(true, now + 1, until))
-        assertTrue(GoogleSearchAndPlayGuard.playRestrictionsActive(true, until, until))
-        assertFalse(GoogleSearchAndPlayGuard.playRestrictionsActive(false, now, 0L))
+    @Test fun playStoreNoLongerBouncedViaAccessibility() {
         val p = GoogleSearchAndPlayGuard.PLAY_PACKAGE
-        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, "MainActivity", true, now, 0L)) // M20.2: surgical Activity map
-        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, "MainActivity", true, now + 1, until))
+        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, "MainActivity", true, 5_000L, 0L))
+        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, "AssetBrowserActivity", true, 5_000L, 0L))
     }
 
     @Test fun whatsAppBlocksStatusChannelsMetaAiOnly() {
@@ -143,17 +136,17 @@ class M20ContentShieldTest {
         assertEquals(null, GoogleSearchAndPlayGuard.extractGoogleSearchQuery("google.com/search?q=%E0%A4%A"))
     }
 
-    @Test fun playStoreSurgicalActivityMap() {
+    @Test fun playStoreNeverBouncedViaAccessibilityActivities() {
         val p = GoogleSearchAndPlayGuard.PLAY_PACKAGE
         fun c(cls: String) = GoogleSearchAndPlayGuard.classify(p, cls, true, 0L, 0L)
-        listOf("com.google.android.finsky.activities.AssetBrowserActivity", "com.android.vending.MainActivity").forEach {
-            assertEquals(it, GoogleSearchAndPlayGuard.Action.BACK, c(it))
-        }
-        listOf("android.app.AlertDialog", "android.widget.FrameLayout", "com.google.android.finsky.BlockingUpdateFlowActivity",
-            "com.google.android.finsky.PlayProtectDialogsActivity").forEach {
+        listOf(
+            "com.google.android.finsky.activities.AssetBrowserActivity",
+            "com.android.vending.MainActivity",
+            "android.app.AlertDialog",
+            "com.google.android.finsky.BlockingUpdateFlowActivity"
+        ).forEach {
             assertEquals(it, GoogleSearchAndPlayGuard.Action.NONE, c(it))
         }
-        assertEquals(22, GoogleSearchAndPlayGuard.PLAY_BOUNCE_ACTIVITIES.size)
     }
 
     @Test fun googleSearchBoxM202Map() {
@@ -205,37 +198,10 @@ class M20ContentShieldTest {
         assertTrue(ShieldUnionGuard.canClearAppsControl(false)); assertFalse(ShieldUnionGuard.canClearAppsControl(true))
     }
 
-    @Test fun playPassAllowsAssetBrowserWhileActiveAndBouncesAfterExpiry() {
-        val now = 1_000_000L
-        val until = GoogleSearchAndPlayGuard.updateWindowExpiry(now)
-        val p = GoogleSearchAndPlayGuard.PLAY_PACKAGE
-        val cls = "com.google.android.finsky.activities.AssetBrowserActivity"
-        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, cls, true, now, until))
-        assertEquals(GoogleSearchAndPlayGuard.Action.NONE, GoogleSearchAndPlayGuard.classify(p, cls, true, until - 1L, until))
-        assertEquals("15:00", GoogleSearchAndPlayGuard.formatCountdown(GoogleSearchAndPlayGuard.remainingUpdateWindowMs(now, until)))
-        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, cls, true, until, until))
-        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, cls, true, until + 1L, until))
-        assertEquals(0L, GoogleSearchAndPlayGuard.remainingUpdateWindowMs(until, until))
-    }
-
-    @Test fun playPassEarlyRelockClearsDeadlineImmediately() {
-        val now = 2_000_000L
-        val cleared = GoogleSearchAndPlayGuard.relockWindowDeadline()
-        val p = GoogleSearchAndPlayGuard.PLAY_PACKAGE
-        val cls = "com.google.android.finsky.activities.AssetBrowserActivity"
-        assertEquals(0L, cleared)
-        assertFalse(GoogleSearchAndPlayGuard.isUpdateWindowActive(now, cleared))
-        assertEquals(0L, GoogleSearchAndPlayGuard.remainingUpdateWindowMs(now, cleared))
-        assertEquals(GoogleSearchAndPlayGuard.Action.BACK, GoogleSearchAndPlayGuard.classify(p, cls, true, now, cleared))
-    }
-
-    @Test fun chromeGoogleSearchAndWhatsAppStayEnforcedDuringPlayPass() {
-        val now = 3_000_000L
-        val until = GoogleSearchAndPlayGuard.updateWindowExpiry(now)
-        assertTrue(GoogleSearchAndPlayGuard.isUpdateWindowActive(now, until))
+    @Test fun chromeGoogleSearchAndWhatsAppStayEnforced() {
         assertEquals(
             GoogleSearchAndPlayGuard.Action.BACK,
-            GoogleSearchAndPlayGuard.classify(GoogleSearchAndPlayGuard.GSA_PACKAGE, "x.SearchActivity", true, now, until)
+            GoogleSearchAndPlayGuard.classify(GoogleSearchAndPlayGuard.GSA_PACKAGE, "x.SearchActivity")
         )
         assertEquals(
             WhatsAppSurfaceGuard.Action.BACK,

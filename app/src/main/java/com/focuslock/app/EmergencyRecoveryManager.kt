@@ -781,6 +781,9 @@ object EmergencyRecoveryManager {
             DigitalDetoxManager.emergencyClearAll(appContext)
         }
         runCatching {
+            PlayStoreLockManager.emergencyClearAll(appContext)
+        }
+        runCatching {
             UsageBehaviorMonitor.setBingeVelocityArmed(appContext, enabled = false, forceEmergencyClear = true)
         }
         runCatching {
