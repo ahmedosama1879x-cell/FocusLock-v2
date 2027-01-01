@@ -171,7 +171,7 @@ private fun AppGroupsExpandedBody(
 
 /** Compact 1-tap row of saved App Group chips for Schedules and Digital Detox pickers. */
 @Composable
-internal fun AppGroupQuickApplyRow(enabled: Boolean, accent: Color, onApplyGroup: (AppGroup) -> Unit, modifier: Modifier = Modifier) {
+internal fun AppGroupQuickApplyRow(enabled: Boolean, accent: Color, modifier: Modifier = Modifier, onApplyGroup: (AppGroup) -> Unit) {
     val appContext = LocalContext.current.applicationContext
     val storeVer = AppGroupStore.stateVersion.collectAsState()
     val groups = remember { mutableStateOf<List<AppGroup>>(emptyList()) }
