@@ -32,6 +32,7 @@ object PlayStoreLockMath {
 
     data class PlayStoreEnforcementPlan(
         val hidePlayStore: Boolean,
+        val protectPlayStoreUserControl: Boolean,
         val temporarilyLiftInstallApps: Boolean,
         val restoreInstallApps: Boolean,
         val inAutoUpdateWindow: Boolean
@@ -139,22 +140,44 @@ object PlayStoreLockMath {
     ): PlayStoreEnforcementPlan = when {
         !lockArmed -> PlayStoreEnforcementPlan(
             hidePlayStore = false,
+            protectPlayStoreUserControl = false,
             temporarilyLiftInstallApps = false,
             restoreInstallApps = globalInstallLockArmed,
             inAutoUpdateWindow = false
         )
         inAutoUpdateWindow -> PlayStoreEnforcementPlan(
             hidePlayStore = false,
+            protectPlayStoreUserControl = false,
             temporarilyLiftInstallApps = true,
             restoreInstallApps = false,
             inAutoUpdateWindow = true
         )
         else -> PlayStoreEnforcementPlan(
             hidePlayStore = true,
+            protectPlayStoreUserControl = true,
             temporarilyLiftInstallApps = false,
             restoreInstallApps = globalInstallLockArmed,
             inAutoUpdateWindow = false
         )
+    }
+
+    /**
+     * Computes the updated `setUserControlDisabledPackages` list without ever dropping
+     * [selfPackage] or any other existing entries.
+     */
+    fun computeUserControlDisabledPackages(
+        existing: Collection<String>,
+        selfPackage: String,
+        protectPlayStore: Boolean
+    ): List<String> {
+        val updated = LinkedHashSet<String>(existing)
+        updated.add(selfPackage)
+        if (protectPlayStore) {
+            updated.add(PLAY_STORE_PACKAGE)
+        } else {
+            updated.remove(PLAY_STORE_PACKAGE)
+        }
+        return updated.toList()
     }
 
     /**

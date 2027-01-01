@@ -198,6 +198,7 @@ internal fun ShieldActionButton(
 @Composable
 internal fun ShieldFeedbackLine(feedback: Pair<String, Boolean>?) {
     feedback?.let { (msg, isErr) ->
+        if (msg.isBlank()) return@let
         Text(
             msg,
             color = if (isErr) TacticalTokens.AccentLocked else TacticalTokens.AccentReady,

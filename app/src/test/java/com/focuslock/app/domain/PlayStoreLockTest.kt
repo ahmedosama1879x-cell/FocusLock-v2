@@ -285,4 +285,37 @@ class PlayStoreLockTest {
         assertEquals("SecurityException: not device owner", failedException.errorDetail)
         assertEquals("SecurityException: not device owner", failedException.message)
     }
+
+    @Test
+    fun userControlDisabledPackagesPreservesSelfAndOtherEntries() {
+        val selfPkg = "com.focuslock.app"
+        val otherPkg = "com.example.other"
+
+        val lockedPlan = PlayStoreLockMath.enforcementPlan(lockArmed = true, inAutoUpdateWindow = false)
+        assertTrue(lockedPlan.protectPlayStoreUserControl)
+
+        val windowPlan = PlayStoreLockMath.enforcementPlan(lockArmed = true, inAutoUpdateWindow = true)
+        assertFalse(windowPlan.protectPlayStoreUserControl)
+
+        val unlockedPlan = PlayStoreLockMath.enforcementPlan(lockArmed = false, inAutoUpdateWindow = false)
+        assertFalse(unlockedPlan.protectPlayStoreUserControl)
+
+        val protectedList = PlayStoreLockMath.computeUserControlDisabledPackages(
+            existing = listOf(otherPkg),
+            selfPackage = selfPkg,
+            protectPlayStore = true
+        )
+        assertTrue(selfPkg in protectedList)
+        assertTrue(otherPkg in protectedList)
+        assertTrue(PlayStoreLockMath.PLAY_STORE_PACKAGE in protectedList)
+
+        val unprotectedList = PlayStoreLockMath.computeUserControlDisabledPackages(
+            existing = protectedList,
+            selfPackage = selfPkg,
+            protectPlayStore = false
+        )
+        assertTrue(selfPkg in unprotectedList)
+        assertTrue(otherPkg in unprotectedList)
+        assertFalse(PlayStoreLockMath.PLAY_STORE_PACKAGE in unprotectedList)
+    }
 }

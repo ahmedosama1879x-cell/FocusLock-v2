@@ -103,6 +103,7 @@ fun PlayStoreLockCard(appContext: Context, isDeviceOwner: Boolean) {
         busy = busyState.value,
         refreshTick = refreshTick.intValue,
         feedback = feedbackState.value,
+        onFeedback = { feedbackState.value = it },
         onMutate = ::runMutation,
         onRefresh = {
             refreshTick.intValue += 1
@@ -119,6 +120,7 @@ private fun PlayStoreLockCardContent(
     busy: Boolean,
     refreshTick: Int,
     feedback: Pair<String, Boolean>?,
+    onFeedback: (Pair<String, Boolean>) -> Unit,
     onMutate: (() -> Pair<String, Boolean>) -> Unit,
     onRefresh: () -> Unit
 ) {
@@ -183,7 +185,8 @@ private fun PlayStoreLockCardContent(
             refreshSignal = refreshTick,
             onConfirmUnlock = {
                 val res = PlayStoreLockManager.reconcileDetailed(appContext)
-                (res.errorDetail ?: res.message) to !res.applied
+                onFeedback((res.errorDetail ?: res.message) to !res.applied)
+                "" to false
             },
             onStateChanged = onRefresh
         )

@@ -174,9 +174,37 @@ object PlayStoreLockManager {
             )
         val admin = AppSuspensionManager.getAdminComponent(context)
 
+        if (!plan.protectPlayStoreUserControl) {
+            syncPlayStoreUserControlLock(context, dpm, admin, protect = false)
+        }
         val result = applyPlayStoreHiddenState(dpm, admin, plan.hidePlayStore, lockArmed, plan.inAutoUpdateWindow)
+        if (plan.protectPlayStoreUserControl) {
+            syncPlayStoreUserControlLock(context, dpm, admin, protect = true)
+        }
         applyTemporaryInstallAppsWindow(dpm, admin, plan)
         return result
+    }
+
+    private fun syncPlayStoreUserControlLock(
+        context: Context,
+        dpm: DevicePolicyManager,
+        admin: ComponentName,
+        protect: Boolean
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val current = dpm.getUserControlDisabledPackages(admin).orEmpty()
+            val updated = PlayStoreLockMath.computeUserControlDisabledPackages(
+                existing = current,
+                selfPackage = context.packageName,
+                protectPlayStore = protect
+            )
+            if (updated.toSet() != current.toSet()) {
+                dpm.setUserControlDisabledPackages(admin, updated)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "User-control lock sync failed (protect=$protect)", err)
+        }
     }
 
     private fun applyPlayStoreHiddenState(
