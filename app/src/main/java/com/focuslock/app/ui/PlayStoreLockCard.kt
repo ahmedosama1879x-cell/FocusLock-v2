@@ -167,7 +167,7 @@ private fun PlayStoreLockCardContent(
         )
         PlayLockToggleRow(
             title = "Weekly Auto-Update Window",
-            subtitle = "04:30-04:45 AM on a hidden random day. Unhides Play Store and temporarily lifts install lock for 15m.",
+            subtitle = "02:30–04:30 AM on a hidden random night. Unhides Play Store and temporarily lifts install lock for 2h.",
             checked = current.autoUpdateWindowEnabled,
             enabled = isDeviceOwner && !busy,
             onCheckedChange = { enabled ->

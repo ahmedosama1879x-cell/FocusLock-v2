@@ -6,13 +6,13 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.UserManager
+import android.provider.Settings
 import android.util.Log
 import com.focuslock.app.domain.PlayStoreLockMath
 import com.focuslock.app.domain.PlayStoreLockMath.PlayStoreEnforcementPlan
+import java.net.NetworkInterface
 import java.time.ZonedDateTime
 
 data class PlayStoreLockUiState(
@@ -130,7 +130,7 @@ object PlayStoreLockManager {
 
         val current = PlayUpdateWindowStore.readOrCreate(context)
         val now = ZonedDateTime.now()
-        val online = isValidatedInternetConnected(context)
+        val online = if (triggeredByStartAlarm) isLikelyOnlineZeroPerm(context) else false
         val eval = PlayStoreLockMath.evaluateWindow(current, now, online, triggeredByStartAlarm)
         if (eval.stateChanged) {
             PlayUpdateWindowStore.write(context, eval.updatedState)
@@ -247,12 +247,29 @@ object PlayStoreLockManager {
         }
     }
 
-    private fun isValidatedInternetConnected(context: Context): Boolean {
-        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    private fun isLikelyOnlineZeroPerm(context: Context): Boolean {
+        val cr = context.contentResolver
+        val airplaneOn = runCatching {
+            Settings.Global.getInt(cr, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
+        }.getOrDefault(false)
+        if (airplaneOn) return false
+
+        return runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching false
+            var upWithAddr = false
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isLoopback && iface.isUp && iface.inetAddresses.hasMoreElements()) {
+                    upWithAddr = true
+                    break
+                }
+            }
+            upWithAddr
+        }.getOrElse {
+            runCatching {
+                Settings.Global.getInt(cr, Settings.Global.WIFI_ON, 1) != 0
+            }.getOrDefault(true)
+        }
     }
 
     private fun syncAlarm(context: Context, action: String, requestCode: Int, triggerAtEpochMs: Long?) {

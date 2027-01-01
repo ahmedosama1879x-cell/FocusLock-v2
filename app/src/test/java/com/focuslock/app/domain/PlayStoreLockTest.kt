@@ -48,7 +48,7 @@ class PlayStoreLockTest {
         val targetDow = PlayStoreLockMath.computeHiddenDayOfWeek(seed, weekYear, week, 0)
         val nonSundayDow = if (targetDow == 7) 3 else targetDow
         val triggerDate = PlayStoreLockMath.dateForIsoWeek(weekYear, week, nonSundayDow)
-        val triggerTime = triggerDate.atTime(4, 30).atZone(zone)
+        val triggerTime = triggerDate.atTime(2, 30).atZone(zone)
 
         val initial = PlayUpdateWindowState(secretSeed = seed, autoUpdateWindowEnabled = true)
         val result = PlayStoreLockMath.evaluateWindow(
@@ -68,15 +68,15 @@ class PlayStoreLockTest {
         val scheduledDate = Instant.ofEpochMilli(result.nextStartAlarmEpochMs!!).atZone(zone).toLocalDate()
         assertEquals(PlayStoreLockMath.isoWeekKey(triggerDate), PlayStoreLockMath.isoWeekKey(scheduledDate))
         assertTrue(scheduledDate.isAfter(triggerDate))
-        assertEquals(4, Instant.ofEpochMilli(result.nextStartAlarmEpochMs!!).atZone(zone).hour)
+        assertEquals(2, Instant.ofEpochMilli(result.nextStartAlarmEpochMs!!).atZone(zone).hour)
         assertEquals(30, Instant.ofEpochMilli(result.nextStartAlarmEpochMs!!).atZone(zone).minute)
     }
 
     @Test
-    fun sundayOfflineTriggerRollsToNextNightAt0430() {
+    fun sundayOfflineTriggerRollsToNextNightAt0230() {
         val seed = 112233445566L
         val sunday = PlayStoreLockMath.dateForIsoWeek(2027, 2, 7)
-        val triggerTime = sunday.atTime(4, 30).atZone(zone)
+        val triggerTime = sunday.atTime(2, 30).atZone(zone)
 
         val result = PlayStoreLockMath.evaluateWindow(
             state = PlayUpdateWindowState(secretSeed = seed, autoUpdateWindowEnabled = true),
@@ -92,7 +92,7 @@ class PlayStoreLockTest {
 
         val nextStart = Instant.ofEpochMilli(result.nextStartAlarmEpochMs!!).atZone(zone)
         assertEquals(sunday.plusDays(1), nextStart.toLocalDate())
-        assertEquals(4, nextStart.hour)
+        assertEquals(2, nextStart.hour)
         assertEquals(30, nextStart.minute)
     }
 
@@ -120,15 +120,15 @@ class PlayStoreLockTest {
     }
 
     @Test
-    fun onlineLoosenWindowEnforcementAndFullRelockAt0445() {
+    fun onlineLoosenWindowEnforcementAndFullRelockAt0430() {
         val seed = 777888999L
         val day = PlayStoreLockMath.dateForIsoWeek(2027, 4, 2)
+        val at0230 = day.atTime(2, 30).atZone(zone)
         val at0430 = day.atTime(4, 30).atZone(zone)
-        val at0445 = day.atTime(4, 45).atZone(zone)
 
         val opened = PlayStoreLockMath.evaluateWindow(
             state = PlayUpdateWindowState(secretSeed = seed, retryCount = 2, autoUpdateWindowEnabled = true),
-            now = at0430,
+            now = at0230,
             isOnline = true,
             triggeredByStartAlarm = true
         )
@@ -136,11 +136,11 @@ class PlayStoreLockTest {
         assertTrue(opened.windowOpenedNow)
         assertEquals(PlayStoreLockMath.isoWeekKey(day), opened.updatedState.completedIsoWeekKey)
         assertEquals(0, opened.updatedState.retryCount)
-        assertEquals(at0445.toInstant().toEpochMilli(), opened.updatedState.windowActiveUntilEpochMs)
-        assertEquals(at0445.toInstant().toEpochMilli(), opened.nextEndAlarmEpochMs)
+        assertEquals(at0430.toInstant().toEpochMilli(), opened.updatedState.windowActiveUntilEpochMs)
+        assertEquals(at0430.toInstant().toEpochMilli(), opened.nextEndAlarmEpochMs)
 
         val inWindowNow = PlayStoreLockMath.isWindowActive(
-            at0430.plusMinutes(5).toInstant().toEpochMilli(),
+            at0230.plusMinutes(45).toInstant().toEpochMilli(),
             opened.updatedState.windowActiveUntilEpochMs
         )
         assertTrue(inWindowNow)
@@ -154,21 +154,21 @@ class PlayStoreLockTest {
         assertTrue(loosenPlan.temporarilyLiftInstallApps)
         assertFalse(loosenPlan.restoreInstallApps)
 
-        val after0445 = PlayStoreLockMath.evaluateWindow(
+        val after0430 = PlayStoreLockMath.evaluateWindow(
             state = opened.updatedState,
-            now = at0445,
+            now = at0430,
             isOnline = true,
             triggeredByStartAlarm = false
         )
-        assertFalse(after0445.windowOpenedNow)
-        assertEquals(0L, after0445.updatedState.windowActiveUntilEpochMs)
-        assertNotNull(after0445.nextStartAlarmEpochMs)
+        assertFalse(after0430.windowOpenedNow)
+        assertEquals(0L, after0430.updatedState.windowActiveUntilEpochMs)
+        assertNotNull(after0430.nextStartAlarmEpochMs)
 
         val relockedWithGlobalInstall = PlayStoreLockMath.enforcementPlan(
             lockArmed = true,
             inAutoUpdateWindow = PlayStoreLockMath.isWindowActive(
-                at0445.toInstant().toEpochMilli(),
-                after0445.updatedState.windowActiveUntilEpochMs
+                at0430.toInstant().toEpochMilli(),
+                after0430.updatedState.windowActiveUntilEpochMs
             ),
             globalInstallLockArmed = true
         )
@@ -234,8 +234,9 @@ class PlayStoreLockTest {
         assertEquals("2026-W53", PlayStoreLockMath.isoWeekKey(dec31))
         assertEquals("2026-W53", PlayStoreLockMath.isoWeekKey(jan1))
         assertEquals("2027-W01", PlayStoreLockMath.isoWeekKey(LocalDate.of(2027, 1, 4)))
-        assertTrue(ZonedDateTime.of(2027, 1, 4, 4, 30, 0, 0, zone).let(PlayStoreLockMath::isInsideDailyWindow))
-        assertFalse(ZonedDateTime.of(2027, 1, 4, 4, 45, 0, 0, zone).let(PlayStoreLockMath::isInsideDailyWindow))
+        assertTrue(ZonedDateTime.of(2027, 1, 4, 2, 30, 0, 0, zone).let(PlayStoreLockMath::isInsideDailyWindow))
+        assertTrue(ZonedDateTime.of(2027, 1, 4, 4, 29, 59, 0, zone).let(PlayStoreLockMath::isInsideDailyWindow))
+        assertFalse(ZonedDateTime.of(2027, 1, 4, 4, 30, 0, 0, zone).let(PlayStoreLockMath::isInsideDailyWindow))
     }
 
     @Test

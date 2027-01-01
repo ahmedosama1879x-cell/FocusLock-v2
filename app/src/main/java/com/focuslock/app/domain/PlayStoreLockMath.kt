@@ -8,19 +8,19 @@ import java.time.temporal.WeekFields
 import java.util.Locale
 
 /**
- * Pure-JVM domain math for Play Store & Install Lock (M20.3a):
- * - Deterministic hidden weekly 04:30-04:45 AM auto-update day selection
+ * Pure-JVM domain math for Google Play Lock (M20.3a):
+ * - Deterministic hidden weekly 02:30-04:30 AM (2h) auto-update night selection
  * - Self-healing offline / missed-boot retry scheduling
- * - OS-level enforcement planning (suspend + install restrictions + sideload invariant)
+ * - OS-level enforcement planning (setApplicationHidden + temporary 2h DISALLOW_INSTALL_APPS lift)
  */
 object PlayStoreLockMath {
 
     const val PLAY_STORE_PACKAGE = "com.android.vending"
-    const val WINDOW_START_HOUR = 4
+    const val WINDOW_START_HOUR = 2
     const val WINDOW_START_MINUTE = 30
     const val WINDOW_END_HOUR = 4
-    const val WINDOW_END_MINUTE = 45
-    const val WINDOW_DURATION_MS = 15L * 60_000L
+    const val WINDOW_END_MINUTE = 30
+    const val WINDOW_DURATION_MS = 120L * 60_000L
 
     data class PlayUpdateWindowState(
         val secretSeed: Long,
