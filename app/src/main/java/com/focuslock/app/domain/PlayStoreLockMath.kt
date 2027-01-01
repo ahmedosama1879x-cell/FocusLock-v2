@@ -31,7 +31,7 @@ object PlayStoreLockMath {
     )
 
     data class PlayStoreEnforcementPlan(
-        val suspendPlayStore: Boolean,
+        val hidePlayStore: Boolean,
         val disallowInstallApps: Boolean,
         val disallowUnknownSources: Boolean,
         val inAutoUpdateWindow: Boolean
@@ -93,26 +93,26 @@ object PlayStoreLockMath {
 
     /**
      * Resolves the enforcement plan for Play Store & Install Lock:
-     * - Unlocked: unsuspend Play Store, clear DISALLOW_INSTALL_APPS and DISALLOW_INSTALL_UNKNOWN_SOURCES.
-     * - Locked + in auto-update window (04:30-04:45 AM): unsuspend Play Store and clear
-     *   DISALLOW_INSTALL_APPS so background updates run, while keeping DISALLOW_INSTALL_UNKNOWN_SOURCES set.
-     * - Locked (normal): suspend Play Store and enforce both install restrictions.
+     * - Unlocked: unhide Play Store, clear DISALLOW_INSTALL_APPS and unknown-sources restrictions.
+     * - Locked + in auto-update window (04:30-04:45 AM): unhide Play Store and clear
+     *   DISALLOW_INSTALL_APPS so background updates run, while keeping unknown-sources restrictions set.
+     * - Locked (normal): hide Play Store and enforce both install and unknown-sources restrictions.
      */
     fun enforcementPlan(lockArmed: Boolean, inAutoUpdateWindow: Boolean): PlayStoreEnforcementPlan = when {
         !lockArmed -> PlayStoreEnforcementPlan(
-            suspendPlayStore = false,
+            hidePlayStore = false,
             disallowInstallApps = false,
             disallowUnknownSources = false,
             inAutoUpdateWindow = false
         )
         inAutoUpdateWindow -> PlayStoreEnforcementPlan(
-            suspendPlayStore = false,
+            hidePlayStore = false,
             disallowInstallApps = false,
             disallowUnknownSources = true,
             inAutoUpdateWindow = true
         )
         else -> PlayStoreEnforcementPlan(
-            suspendPlayStore = true,
+            hidePlayStore = true,
             disallowInstallApps = true,
             disallowUnknownSources = true,
             inAutoUpdateWindow = false

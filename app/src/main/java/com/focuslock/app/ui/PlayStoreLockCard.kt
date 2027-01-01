@@ -49,7 +49,7 @@ private val PlayCardShape = RoundedCornerShape(TacticalTokens.CardRadius)
  * - Weekly Auto-Update Window toggle (04:30-04:45 AM, hidden random day — never reveals weekday)
  */
 @Composable
-internal fun PlayStoreLockCard(appContext: Context, isDeviceOwner: Boolean) {
+fun PlayStoreLockCard(appContext: Context, isDeviceOwner: Boolean) {
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState = remember { mutableStateOf(PlayStoreLockUiState()) }
@@ -141,7 +141,7 @@ private fun PlayStoreLockCardContent(
         ShieldCardHeader("PLAY STORE & INSTALL LOCK", badge, accent, lockedIcon = isLocked)
         PlayLockToggleRow(
             title = "OS-Level Play Store & Install Lock",
-            subtitle = "Suspends Play Store and blocks app installs & APK sideloading at OS level.",
+            subtitle = "Hides Play Store and blocks app installs & APK sideloading at OS level.",
             checked = isLocked,
             enabled = isDeviceOwner && !busy,
             onCheckedChange = { wantLock ->
@@ -161,6 +161,13 @@ private fun PlayStoreLockCardContent(
                 }
             }
         )
+        if (isLocked) {
+            Text(
+                text = "Self-Updater: Verified FocusLock updates remain available via FocusLock Self-Updater while Self-Update Lock is OFF.",
+                color = TacticalTokens.TextSecondary,
+                fontSize = 10.sp
+            )
+        }
         PlayLockToggleRow(
             title = "Weekly Auto-Update Window",
             subtitle = "04:30-04:45 AM on a hidden random day. Allows Play updates while keeping APK sideloading blocked.",

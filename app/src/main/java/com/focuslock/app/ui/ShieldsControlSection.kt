@@ -41,7 +41,7 @@ import java.util.Locale
 private val ShieldShape = RoundedCornerShape(TacticalTokens.CardRadius)
 
 /**
- * Tactical Pixel HUD Shields stack: Play Store & Install Lock, Private DNS DoT,
+ * Tactical Pixel HUD Shields stack: Private DNS DoT,
  * Chrome History Accountability Lock, Chrome URL Blocklist, and Greyscale Lock.
  */
 @Composable
@@ -53,7 +53,6 @@ fun ShieldsControlSection(
 ) {
     val appContext = remember(context) { context.applicationContext }
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        PlayStoreLockCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         PrivateDnsDotCard(appContext = appContext, isDeviceOwner = isDeviceOwner, onPrivateDnsHostApplied = onPrivateDnsHostApplied)
         HistoryAccountabilityCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
         CustomUrlBlocklistCard(appContext = appContext, isDeviceOwner = isDeviceOwner)
@@ -62,7 +61,7 @@ fun ShieldsControlSection(
 }
 
 @Composable
-internal fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
+fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
     val scope = rememberCoroutineScope()
     val tick = remember { mutableIntStateOf(0) }
     val note = remember { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -76,7 +75,12 @@ internal fun ContentShieldCard(appContext: Context, isDeviceOwner: Boolean) {
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        ShieldCardHeader("M20 CONTENT SHIELD", if (armed) "LOCKED" else "OFF", TacticalTokens.AccentLocked, lockedIcon = armed)
+        ShieldCardHeader(
+            "BROWSER, SEARCH & DNS SHIELD (LEGACY — SPLITTING IN NEXT UPDATE)",
+            if (armed) "LOCKED" else "OFF",
+            TacticalTokens.AccentLocked,
+            lockedIcon = armed
+        )
         ShieldActionButton("ARM SHIELD", TacticalTokens.AccentLocked, isDeviceOwner && !armed, Modifier.fillMaxWidth()) {
             io { armShieldCardLockOnIo(appContext, key); ContentShieldManager.applyContentShield(appContext) }
         }

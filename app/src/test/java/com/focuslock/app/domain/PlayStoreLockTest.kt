@@ -146,7 +146,7 @@ class PlayStoreLockTest {
         assertTrue(inWindowNow)
 
         val loosenPlan = PlayStoreLockMath.enforcementPlan(lockArmed = true, inAutoUpdateWindow = inWindowNow)
-        assertFalse(loosenPlan.suspendPlayStore)
+        assertFalse(loosenPlan.hidePlayStore)
         assertFalse(loosenPlan.disallowInstallApps)
         assertTrue(loosenPlan.disallowUnknownSources)
 
@@ -167,12 +167,12 @@ class PlayStoreLockTest {
                 after0445.updatedState.windowActiveUntilEpochMs
             )
         )
-        assertTrue(relockedPlan.suspendPlayStore)
+        assertTrue(relockedPlan.hidePlayStore)
         assertTrue(relockedPlan.disallowInstallApps)
         assertTrue(relockedPlan.disallowUnknownSources)
 
         val unlockedPlan = PlayStoreLockMath.enforcementPlan(lockArmed = false, inAutoUpdateWindow = false)
-        assertFalse(unlockedPlan.suspendPlayStore)
+        assertFalse(unlockedPlan.hidePlayStore)
         assertFalse(unlockedPlan.disallowInstallApps)
         assertFalse(unlockedPlan.disallowUnknownSources)
     }

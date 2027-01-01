@@ -27,9 +27,9 @@ data class PlayStoreLockUiState(
  * Single source of truth for OS-level Play Store & Install Lock (M20.3a).
  *
  * Invariants:
- * - NEVER calls `setApplicationHidden` on `com.android.vending`.
+ * - Uses `dpm.setApplicationHidden` on `com.android.vending` (AOSP rejects `setPackagesSuspended`).
  * - NEVER touches `com.google.android.gms`.
- * - Always checks `isPackageSuspended` before calling `setPackagesSuspended`.
+ * - Always checks `isApplicationHidden` before calling `setApplicationHidden`.
  * - Never reveals or logs the hidden weekly auto-update weekday or scheduled timestamp.
  */
 object PlayStoreLockManager {
@@ -92,6 +92,7 @@ object PlayStoreLockManager {
 
     fun emergencyClearAll(context: Context) = synchronized(reconcileLock) {
         val c = context.applicationContext
+        clearLegacyInstallLockFlags(c)
         WatchdogPreferences.setShieldCardLockArmedDirectBoot(c, CooldownManager.LOCK_KEY_PLAY_STORE, false)
         PlayUpdateWindowStore.clearActiveWindow(c)
         cancelAlarm(c, ACTION_PLAY_UPDATE_WINDOW_START, REQUEST_CODE_WINDOW_START)
@@ -101,6 +102,7 @@ object PlayStoreLockManager {
 
     private fun reconcileInternal(context: Context, triggeredByStartAlarm: Boolean): String =
         synchronized(reconcileLock) {
+            migrateAndClearLegacyInstallLock(context)
             val locked = isLockArmed(context)
             if (!locked) {
                 PlayUpdateWindowStore.clearActiveWindow(context)
@@ -135,31 +137,46 @@ object PlayStoreLockManager {
             }
         }
 
+    private fun migrateAndClearLegacyInstallLock(context: Context) {
+        val legacyPref = WatchdogPreferences.isInstallLockEnabledDirectBoot(context)
+        val legacyCard = WatchdogPreferences.isShieldCardLockArmedDirectBoot(context, CooldownManager.LOCK_KEY_INSTALL)
+        if (!legacyPref && !legacyCard) return
+        if (!isLockArmed(context)) {
+            WatchdogPreferences.setShieldCardLockArmedDirectBoot(context, CooldownManager.LOCK_KEY_PLAY_STORE, true)
+        }
+        clearLegacyInstallLockFlags(context)
+    }
+
+    private fun clearLegacyInstallLockFlags(context: Context) {
+        WatchdogPreferences.setInstallLockEnabledDirectBoot(context, false)
+        WatchdogPreferences.setShieldCardLockArmedDirectBoot(context, CooldownManager.LOCK_KEY_INSTALL, false)
+    }
+
     private fun applyPlan(context: Context, plan: PlayStoreEnforcementPlan) {
         if (!AppSuspensionManager.isDeviceOwner(context)) return
         val dpm = context.getSystemService(DevicePolicyManager::class.java) ?: return
         val admin = AppSuspensionManager.getAdminComponent(context)
 
-        applyPlayStoreSuspension(dpm, admin, plan.suspendPlayStore)
+        applyPlayStoreHiddenState(dpm, admin, plan.hidePlayStore)
         applyInstallRestrictions(context, dpm, admin, plan)
     }
 
-    private fun applyPlayStoreSuspension(
+    private fun applyPlayStoreHiddenState(
         dpm: DevicePolicyManager,
         admin: ComponentName,
-        shouldSuspend: Boolean
+        shouldHide: Boolean
     ) {
         runCatching {
-            val currentlySuspended = runCatching {
-                dpm.isPackageSuspended(admin, PLAY_PACKAGE)
-            }.getOrDefault(!shouldSuspend)
-            if (currentlySuspended == shouldSuspend) return
-            val failed = dpm.setPackagesSuspended(admin, arrayOf(PLAY_PACKAGE), shouldSuspend)
-            if (failed != null && failed.isNotEmpty()) {
-                Log.w(TAG, "setPackagesSuspended(suspend=$shouldSuspend) reported failure count=${failed.size}")
+            val currentlyHidden = runCatching {
+                dpm.isApplicationHidden(admin, PLAY_PACKAGE)
+            }.getOrDefault(!shouldHide)
+            if (currentlyHidden == shouldHide) return
+            val applied = dpm.setApplicationHidden(admin, PLAY_PACKAGE, shouldHide)
+            if (!applied) {
+                Log.w(TAG, "setApplicationHidden(hidden=$shouldHide) returned false")
             }
         }.onFailure { err ->
-            Log.w(TAG, "Play Store suspend state update failed", err)
+            Log.w(TAG, "Play Store hidden state update failed", err)
         }
     }
 
@@ -169,24 +186,26 @@ object PlayStoreLockManager {
         admin: ComponentName,
         plan: PlayStoreEnforcementPlan
     ) {
-        val legacyInstallLock = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
-            context, CooldownManager.LOCK_KEY_INSTALL
-        )
-        val legacyUnknownSourcesLock = WatchdogPreferences.isShieldCardLockArmedDirectBoot(
-            context, CooldownManager.LOCK_KEY_UNKNOWN_SOURCES
-        )
+        val unknownSourcesLock = WatchdogPreferences.isUnknownSourcesLockEnabledDirectBoot(context) ||
+            WatchdogPreferences.isShieldCardLockArmedDirectBoot(context, CooldownManager.LOCK_KEY_UNKNOWN_SOURCES)
 
         runCatching {
             if (plan.disallowInstallApps) {
                 dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-            } else if (ShieldUnionGuard.canClear(UserManager.DISALLOW_INSTALL_APPS, false, legacyInstallLock, legacyUnknownSourcesLock)) {
+            } else {
                 dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
             }
 
             if (plan.disallowUnknownSources) {
                 dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
-            } else if (ShieldUnionGuard.canClear(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES, false, legacyInstallLock, legacyUnknownSourcesLock)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY)
+                }
+            } else if (ShieldUnionGuard.canClear(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES, false, false, unknownSourcesLock)) {
                 dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY)
+                }
             }
         }.onFailure { err ->
             Log.w(TAG, "Install restriction update failed", err)
