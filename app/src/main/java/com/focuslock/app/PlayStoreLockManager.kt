@@ -87,6 +87,9 @@ object PlayStoreLockManager {
     }
 
     fun reconcile(context: Context): String =
+        reconcileInternal(context.applicationContext, triggeredByStartAlarm = false).message
+
+    fun reconcileDetailed(context: Context): PlayStoreLockMath.PlayStoreApplyResult =
         reconcileInternal(context.applicationContext, triggeredByStartAlarm = false)
 
     fun emergencyClearAll(context: Context) = synchronized(reconcileLock) {
@@ -102,80 +105,128 @@ object PlayStoreLockManager {
                 lockArmed = false,
                 inAutoUpdateWindow = false,
                 globalInstallLockArmed = globalInstallArmed
-            )
+            ),
+            lockArmed = false
         )
     }
 
-    private fun reconcileInternal(context: Context, triggeredByStartAlarm: Boolean): String =
-        synchronized(reconcileLock) {
-            val locked = isLockArmed(context)
-            val globalInstallArmed = WatchdogPreferences.isInstallLockEnabledDirectBoot(context)
-            if (!locked) {
-                PlayUpdateWindowStore.clearActiveWindow(context)
-                cancelAlarm(context, ACTION_PLAY_UPDATE_WINDOW_START, REQUEST_CODE_WINDOW_START)
-                cancelAlarm(context, ACTION_PLAY_UPDATE_WINDOW_END, REQUEST_CODE_WINDOW_END)
-                val plan = PlayStoreLockMath.enforcementPlan(
-                    lockArmed = false,
-                    inAutoUpdateWindow = false,
-                    globalInstallLockArmed = globalInstallArmed
-                )
-                applyPlan(context, plan)
-                return "Google Play Lock OFF."
-            }
-
-            val current = PlayUpdateWindowStore.readOrCreate(context)
-            val now = ZonedDateTime.now()
-            val online = isValidatedInternetConnected(context)
-            val eval = PlayStoreLockMath.evaluateWindow(current, now, online, triggeredByStartAlarm)
-            if (eval.stateChanged) {
-                PlayUpdateWindowStore.write(context, eval.updatedState)
-            }
-
-            syncAlarm(context, ACTION_PLAY_UPDATE_WINDOW_START, REQUEST_CODE_WINDOW_START, eval.nextStartAlarmEpochMs)
-            syncAlarm(context, ACTION_PLAY_UPDATE_WINDOW_END, REQUEST_CODE_WINDOW_END, eval.nextEndAlarmEpochMs)
-
-            val nowMs = now.toInstant().toEpochMilli()
-            val inWindow = eval.updatedState.autoUpdateWindowEnabled &&
-                PlayStoreLockMath.isWindowActive(nowMs, eval.updatedState.windowActiveUntilEpochMs)
+    private fun reconcileInternal(
+        context: Context,
+        triggeredByStartAlarm: Boolean
+    ): PlayStoreLockMath.PlayStoreApplyResult = synchronized(reconcileLock) {
+        val locked = isLockArmed(context)
+        val globalInstallArmed = WatchdogPreferences.isInstallLockEnabledDirectBoot(context)
+        if (!locked) {
+            PlayUpdateWindowStore.clearActiveWindow(context)
+            cancelAlarm(context, ACTION_PLAY_UPDATE_WINDOW_START, REQUEST_CODE_WINDOW_START)
+            cancelAlarm(context, ACTION_PLAY_UPDATE_WINDOW_END, REQUEST_CODE_WINDOW_END)
             val plan = PlayStoreLockMath.enforcementPlan(
-                lockArmed = true,
-                inAutoUpdateWindow = inWindow,
+                lockArmed = false,
+                inAutoUpdateWindow = false,
                 globalInstallLockArmed = globalInstallArmed
             )
-            applyPlan(context, plan)
-
-            return if (inWindow) {
-                "Google Play auto-update window active."
-            } else {
-                "Google Play Lock enforced."
-            }
+            return applyPlan(context, plan, lockArmed = false)
         }
 
-    private fun applyPlan(context: Context, plan: PlayStoreEnforcementPlan) {
-        if (!AppSuspensionManager.isDeviceOwner(context)) return
-        val dpm = context.getSystemService(DevicePolicyManager::class.java) ?: return
+        val current = PlayUpdateWindowStore.readOrCreate(context)
+        val now = ZonedDateTime.now()
+        val online = isValidatedInternetConnected(context)
+        val eval = PlayStoreLockMath.evaluateWindow(current, now, online, triggeredByStartAlarm)
+        if (eval.stateChanged) {
+            PlayUpdateWindowStore.write(context, eval.updatedState)
+        }
+
+        syncAlarm(context, ACTION_PLAY_UPDATE_WINDOW_START, REQUEST_CODE_WINDOW_START, eval.nextStartAlarmEpochMs)
+        syncAlarm(context, ACTION_PLAY_UPDATE_WINDOW_END, REQUEST_CODE_WINDOW_END, eval.nextEndAlarmEpochMs)
+
+        val nowMs = now.toInstant().toEpochMilli()
+        val inWindow = eval.updatedState.autoUpdateWindowEnabled &&
+            PlayStoreLockMath.isWindowActive(nowMs, eval.updatedState.windowActiveUntilEpochMs)
+        val plan = PlayStoreLockMath.enforcementPlan(
+            lockArmed = true,
+            inAutoUpdateWindow = inWindow,
+            globalInstallLockArmed = globalInstallArmed
+        )
+        return applyPlan(context, plan, lockArmed = true)
+    }
+
+    private fun applyPlan(
+        context: Context,
+        plan: PlayStoreEnforcementPlan,
+        lockArmed: Boolean
+    ): PlayStoreLockMath.PlayStoreApplyResult {
+        if (!AppSuspensionManager.isDeviceOwner(context)) {
+            return PlayStoreLockMath.buildApplyResult(
+                lockArmed = lockArmed,
+                inAutoUpdateWindow = plan.inAutoUpdateWindow,
+                applied = false,
+                hiddenNow = false,
+                errorDetail = "Not Device Owner; cannot update Play Store hidden state."
+            )
+        }
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
+            ?: return PlayStoreLockMath.buildApplyResult(
+                lockArmed = lockArmed,
+                inAutoUpdateWindow = plan.inAutoUpdateWindow,
+                applied = false,
+                hiddenNow = false,
+                errorDetail = "DevicePolicyManager unavailable."
+            )
         val admin = AppSuspensionManager.getAdminComponent(context)
 
-        applyPlayStoreHiddenState(dpm, admin, plan.hidePlayStore)
+        val result = applyPlayStoreHiddenState(dpm, admin, plan.hidePlayStore, lockArmed, plan.inAutoUpdateWindow)
         applyTemporaryInstallAppsWindow(dpm, admin, plan)
+        return result
     }
 
     private fun applyPlayStoreHiddenState(
         dpm: DevicePolicyManager,
         admin: ComponentName,
-        shouldHide: Boolean
-    ) {
-        runCatching {
-            val currentlyHidden = runCatching {
-                dpm.isApplicationHidden(admin, PLAY_PACKAGE)
-            }.getOrDefault(!shouldHide)
-            if (currentlyHidden == shouldHide) return
-            val applied = dpm.setApplicationHidden(admin, PLAY_PACKAGE, shouldHide)
-            if (!applied) {
+        shouldHide: Boolean,
+        lockArmed: Boolean,
+        inAutoUpdateWindow: Boolean
+    ): PlayStoreLockMath.PlayStoreApplyResult {
+        val currentlyHidden = runCatching {
+            dpm.isApplicationHidden(admin, PLAY_PACKAGE)
+        }.getOrDefault(false)
+        if (currentlyHidden == shouldHide) {
+            return PlayStoreLockMath.buildApplyResult(
+                lockArmed = lockArmed,
+                inAutoUpdateWindow = inAutoUpdateWindow,
+                applied = true,
+                hiddenNow = currentlyHidden
+            )
+        }
+        return try {
+            val ok = dpm.setApplicationHidden(admin, PLAY_PACKAGE, shouldHide)
+            val afterHidden = runCatching { dpm.isApplicationHidden(admin, PLAY_PACKAGE) }.getOrDefault(ok && shouldHide)
+            if (!ok) {
                 Log.w(TAG, "setApplicationHidden(hidden=$shouldHide) returned false")
+                PlayStoreLockMath.buildApplyResult(
+                    lockArmed = lockArmed,
+                    inAutoUpdateWindow = inAutoUpdateWindow,
+                    applied = false,
+                    hiddenNow = afterHidden,
+                    errorDetail = "setApplicationHidden($PLAY_PACKAGE, $shouldHide) returned false."
+                )
+            } else {
+                PlayStoreLockMath.buildApplyResult(
+                    lockArmed = lockArmed,
+                    inAutoUpdateWindow = inAutoUpdateWindow,
+                    applied = true,
+                    hiddenNow = afterHidden
+                )
             }
-        }.onFailure { err ->
+        } catch (err: Throwable) {
             Log.w(TAG, "Play Store hidden state update failed", err)
+            val detail = "${err.javaClass.simpleName}: ${err.localizedMessage ?: "setApplicationHidden failed"}"
+            PlayStoreLockMath.buildApplyResult(
+                lockArmed = lockArmed,
+                inAutoUpdateWindow = inAutoUpdateWindow,
+                applied = false,
+                hiddenNow = currentlyHidden,
+                errorDetail = detail
+            )
         }
     }
 

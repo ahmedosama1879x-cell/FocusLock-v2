@@ -237,4 +237,51 @@ class PlayStoreLockTest {
         assertTrue(ZonedDateTime.of(2027, 1, 4, 4, 30, 0, 0, zone).let(PlayStoreLockMath::isInsideDailyWindow))
         assertFalse(ZonedDateTime.of(2027, 1, 4, 4, 45, 0, 0, zone).let(PlayStoreLockMath::isInsideDailyWindow))
     }
+
+    @Test
+    fun toggleOnOffAndFailureReportingResult() {
+        val toggledOn = PlayStoreLockMath.buildApplyResult(
+            lockArmed = true,
+            inAutoUpdateWindow = false,
+            applied = true,
+            hiddenNow = true
+        )
+        assertTrue(toggledOn.applied)
+        assertTrue(toggledOn.hiddenNow)
+        assertEquals("Play Store HIDDEN", toggledOn.message)
+        assertNull(toggledOn.errorDetail)
+
+        val toggledOff = PlayStoreLockMath.buildApplyResult(
+            lockArmed = false,
+            inAutoUpdateWindow = false,
+            applied = true,
+            hiddenNow = false
+        )
+        assertTrue(toggledOff.applied)
+        assertFalse(toggledOff.hiddenNow)
+        assertEquals("Google Play Lock OFF.", toggledOff.message)
+        assertNull(toggledOff.errorDetail)
+
+        val failedFalse = PlayStoreLockMath.buildApplyResult(
+            lockArmed = true,
+            inAutoUpdateWindow = false,
+            applied = false,
+            hiddenNow = false
+        )
+        assertFalse(failedFalse.applied)
+        assertFalse(failedFalse.hiddenNow)
+        assertNotNull(failedFalse.errorDetail)
+        assertTrue(failedFalse.errorDetail!!.contains("com.android.vending"))
+
+        val failedException = PlayStoreLockMath.buildApplyResult(
+            lockArmed = true,
+            inAutoUpdateWindow = false,
+            applied = false,
+            hiddenNow = false,
+            errorDetail = "SecurityException: not device owner"
+        )
+        assertFalse(failedException.applied)
+        assertEquals("SecurityException: not device owner", failedException.errorDetail)
+        assertEquals("SecurityException: not device owner", failedException.message)
+    }
 }

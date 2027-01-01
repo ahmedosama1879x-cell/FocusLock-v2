@@ -109,6 +109,7 @@ object WatchdogPreferences {
     internal const val DE_KEY_ZEN_GRAYSCALE_CARD_LOCK_ARMED = "zen_grayscale_card_lock_armed"
     internal const val DE_KEY_PRIVATE_DNS_CARD_LOCK_ARMED = "private_dns_card_lock_armed"
     internal const val DE_KEY_CONTENT_SHIELD_LOCK_ARMED = "content_shield_lock_armed"
+    internal const val DE_KEY_PLAY_STORE_LOCK_ARMED = "play_store_lock_armed"
     internal const val DE_KEY_DARK_ROOM_GUARD_ENABLED = "dark_room_guard_enabled"
     internal const val DE_KEY_DARK_ROOM_CARD_LOCK_ARMED = "dark_room_card_lock_armed"
     internal const val DE_KEY_BINGE_VELOCITY_ENABLED = "binge_velocity_enabled"
@@ -1849,6 +1850,7 @@ object WatchdogPreferences {
         CooldownManager.LOCK_KEY_DARK_ROOM_GUARD -> DE_KEY_DARK_ROOM_CARD_LOCK_ARMED
         CooldownManager.LOCK_KEY_BINGE_VELOCITY -> DE_KEY_BINGE_VELOCITY_CARD_LOCK_ARMED
         CooldownManager.LOCK_KEY_CONTENT_SHIELD -> DE_KEY_CONTENT_SHIELD_LOCK_ARMED
+        CooldownManager.LOCK_KEY_PLAY_STORE -> DE_KEY_PLAY_STORE_LOCK_ARMED
         else -> null
     }
 

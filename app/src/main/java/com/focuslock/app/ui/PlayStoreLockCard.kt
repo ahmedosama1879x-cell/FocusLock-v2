@@ -133,7 +133,7 @@ private fun PlayStoreLockCardContent(
     val badge = when {
         !isDeviceOwner -> "NOT DEVICE OWNER"
         current.isInAutoUpdateWindow -> "AUTO-UPDATE WINDOW"
-        isLocked -> "LOCKED"
+        isLocked -> "PLAY STORE HIDDEN"
         else -> "OFF"
     }
 
@@ -148,14 +148,18 @@ private fun PlayStoreLockCardContent(
                 onMutate {
                     if (wantLock) {
                         armShieldCardLockOnIo(appContext, CooldownManager.LOCK_KEY_PLAY_STORE)
-                        PlayStoreLockManager.reconcile(appContext) to false
+                        val res = PlayStoreLockManager.reconcileDetailed(appContext)
+                        (res.errorDetail ?: res.message) to !res.applied
                     } else {
                         requestShieldCardUnlockOnIo(
                             appContext = appContext,
                             lockKey = CooldownManager.LOCK_KEY_PLAY_STORE,
                             isCoreTimerArmed = current.isCoreTimerArmed,
                             label = "Google Play Lock",
-                            onImmediateDisarm = { PlayStoreLockManager.reconcile(appContext) to false }
+                            onImmediateDisarm = {
+                                val res = PlayStoreLockManager.reconcileDetailed(appContext)
+                                (res.errorDetail ?: res.message) to !res.applied
+                            }
                         )
                     }
                 }
@@ -177,7 +181,10 @@ private fun PlayStoreLockCardContent(
             isFeatureArmed = isLocked,
             enabled = isDeviceOwner && !busy,
             refreshSignal = refreshTick,
-            onConfirmUnlock = { PlayStoreLockManager.reconcile(appContext) to false },
+            onConfirmUnlock = {
+                val res = PlayStoreLockManager.reconcileDetailed(appContext)
+                (res.errorDetail ?: res.message) to !res.applied
+            },
             onStateChanged = onRefresh
         )
         ShieldFeedbackLine(feedback)

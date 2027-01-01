@@ -37,6 +37,38 @@ object PlayStoreLockMath {
         val inAutoUpdateWindow: Boolean
     )
 
+    data class PlayStoreApplyResult(
+        val applied: Boolean,
+        val hiddenNow: Boolean,
+        val message: String,
+        val errorDetail: String? = null
+    )
+
+    fun buildApplyResult(
+        lockArmed: Boolean,
+        inAutoUpdateWindow: Boolean,
+        applied: Boolean,
+        hiddenNow: Boolean,
+        errorDetail: String? = null
+    ): PlayStoreApplyResult {
+        if (!applied || errorDetail != null) {
+            val detail = errorDetail ?: "setApplicationHidden returned false for $PLAY_STORE_PACKAGE."
+            return PlayStoreApplyResult(
+                applied = false,
+                hiddenNow = hiddenNow,
+                message = detail,
+                errorDetail = detail
+            )
+        }
+        val msg = when {
+            !lockArmed -> "Google Play Lock OFF."
+            inAutoUpdateWindow -> "Google Play auto-update window active."
+            hiddenNow -> "Play Store HIDDEN"
+            else -> "Google Play Lock enforced."
+        }
+        return PlayStoreApplyResult(applied = true, hiddenNow = hiddenNow, message = msg, errorDetail = null)
+    }
+
     data class WindowEvaluationResult(
         val updatedState: PlayUpdateWindowState,
         val stateChanged: Boolean,
