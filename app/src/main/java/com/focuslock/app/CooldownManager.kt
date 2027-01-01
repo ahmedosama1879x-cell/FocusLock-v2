@@ -87,6 +87,7 @@ object CooldownManager {
     const val LOCK_KEY_CHROME_POLICIES = "chrome_policies_lock"
     const val LOCK_KEY_WEBSITE_BLOCKS = "website_blocks_lock"
     const val LOCK_KEY_EXPLICIT_SEARCH = "explicit_search_lock"
+    const val LOCK_KEY_DETOX_SCHEDULES = "detox_schedules_lock"
 
     val SHIELD_CARD_LOCK_KEYS: Set<String> = setOf(
         LOCK_KEY_HISTORY_ACCOUNTABILITY,
@@ -99,7 +100,8 @@ object CooldownManager {
         LOCK_KEY_PLAY_STORE,
         LOCK_KEY_CHROME_POLICIES,
         LOCK_KEY_WEBSITE_BLOCKS,
-        LOCK_KEY_EXPLICIT_SEARCH
+        LOCK_KEY_EXPLICIT_SEARCH,
+        LOCK_KEY_DETOX_SCHEDULES
     )
 
     fun isShieldCardLockKey(lockKey: String): Boolean = SHIELD_CARD_LOCK_KEYS.contains(lockKey)

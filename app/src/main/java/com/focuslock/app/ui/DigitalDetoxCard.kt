@@ -327,6 +327,13 @@ fun DigitalDetoxCard(
                 }
             }
 
+            DetoxSchedulesSection(
+                appContext = appContext,
+                isDeviceOwner = isDeviceOwner,
+                accent = accent,
+                onSchedulesChanged = onDetoxReconciled
+            )
+
             feedbackState.value?.let { msg ->
                 Text(msg, color = if (feedbackErrorState.value) TacticalTokens.AccentLocked else TacticalTokens.AccentReady, fontSize = 11.sp, fontFamily = FontFamily.Monospace, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }

@@ -110,41 +110,9 @@ object DigitalDetoxManager {
             if (!AppSuspensionManager.isDeviceOwner(appContext)) {
                 return DigitalDetoxActionResult(false, existing, message = "FocusLock is not set as Device Owner.")
             }
-
-            val locks = DigitalDetoxStore.collectLockSources(appContext)
-            val cleanWhitelist = DigitalDetoxMath.computeEffectiveWhitelistDockPackages(
-                whitelist, locks.manualSuspendedPackages, locks.quickBlockActivePackages, locks.scheduleActivePackages
-            )
             val cleanNotifs = allowedNotifPackages.mapNotNullTo(LinkedHashSet()) { it.trim().takeIf { s -> s.isNotEmpty() } }
-            val clampedDurationMs = DigitalDetoxMath.clampInitialDurationMs(durationMs)
-            val endMs = nowMs + clampedDurationMs
-            val nextSession = DigitalDetoxSessionState(
-                active = true, startTimeMs = nowMs, endTimeMs = endMs,
-                whitelistPackages = cleanWhitelist, allowedNotificationPackages = cleanNotifs,
-                muteNotificationsEnabled = muteEnabled, mutedNotificationCount = 0
-            )
-
-            val installedUser = DigitalDetoxStore.collectLaunchableUserPackages(appContext)
-            val protected = DigitalDetoxStore.collectDynamicProtectedPackages(appContext)
-            val targets = DigitalDetoxMath.computeDetoxTargetsToSuspend(installedUser, protected, cleanWhitelist)
-            val batch = AppSuspensionManager.applyDpmSuspensionOnly(appContext, targets, suspended = true)
-            val appliedPackages = LinkedHashSet<String>(DigitalDetoxStore.readAppliedPackages(appContext)).apply {
-                addAll(batch.succeededPackages)
-            }
-
-            val prevCfg = DigitalDetoxStore.readConfig(appContext)
-            DigitalDetoxStore.writeConfig(appContext, prevCfg.copy(cleanWhitelist, cleanNotifs, muteEnabled))
-            DigitalDetoxStore.writeSessionAndApplied(appContext, nextSession, appliedPackages)
-            DigitalDetoxStore.syncExpiryAlarm(appContext, endMs)
-            DigitalDetoxLauncherHelper.activateTemporaryDetoxLauncher(appContext)
-            DigitalDetoxStore.notifyStateChanged()
-
-            Log.i(TAG, "startDetoxSession: durationMs=$clampedDurationMs, whitelist=${cleanWhitelist.size}, suspended=${batch.succeededPackages.size}, failed=${batch.failedPackages.size}, mute=$muteEnabled")
-            return DigitalDetoxActionResult(
-                applied = true, session = nextSession,
-                suspendedCount = batch.succeededPackages.size, failedCount = batch.failedPackages.size,
-                message = "Digital Detox active (${batch.succeededPackages.size} apps locked, ${cleanWhitelist.size} whitelisted)."
-            )
+            val endMs = nowMs + DigitalDetoxMath.clampInitialDurationMs(durationMs)
+            return activateSessionLocked(appContext, nowMs, endMs, whitelist, cleanNotifs, muteEnabled, saveConfig = true)
         }
     }
 
@@ -271,9 +239,74 @@ object DigitalDetoxManager {
         }
     }
 
+    internal fun ensureScheduledDetoxActive(
+        context: Context,
+        targetEndMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): DigitalDetoxActionResult {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            val cappedEndMs = minOf(targetEndMs, nowMs + DigitalDetoxMath.MAX_DURATION_MS)
+            val existing = DigitalDetoxStore.readSessionState(appContext)
+            if (cappedEndMs <= nowMs) return DigitalDetoxActionResult(false, existing, message = "Scheduled window already ended.")
+            if (!AppSuspensionManager.isDeviceOwner(appContext)) return DigitalDetoxActionResult(false, existing, message = "FocusLock is not set as Device Owner.")
+            if (DigitalDetoxMath.isActiveAt(existing, nowMs)) {
+                val mergedEndMs = maxOf(existing.endTimeMs, cappedEndMs)
+                val updated = if (mergedEndMs != existing.endTimeMs) existing.copy(endTimeMs = mergedEndMs) else existing
+                if (updated != existing) DigitalDetoxStore.writeSessionState(appContext, updated)
+                if (!DigitalDetoxLauncherHelper.isDetoxHomePinActive(appContext)) DigitalDetoxLauncherHelper.reassertTemporaryDetoxLauncher(appContext)
+                DigitalDetoxStore.syncExpiryAlarm(appContext, updated.endTimeMs)
+                DigitalDetoxStore.notifyStateChanged()
+                return DigitalDetoxActionResult(true, updated, message = "Scheduled Digital Detox active.")
+            }
+            val cfg = DigitalDetoxStore.readConfig(appContext)
+            return activateSessionLocked(appContext, nowMs, cappedEndMs, cfg.whitelistPackages, cfg.allowedNotificationPackages, cfg.muteNotificationsEnabled, false)
+        }
+    }
+
+    private fun activateSessionLocked(
+        appContext: Context, nowMs: Long, endMs: Long, whitelist: Set<String>,
+        allowedNotifs: Set<String>, muteEnabled: Boolean, saveConfig: Boolean
+    ): DigitalDetoxActionResult {
+        val locks = DigitalDetoxStore.collectLockSources(appContext)
+        val cleanWhitelist = DigitalDetoxMath.computeEffectiveWhitelistDockPackages(
+            whitelist, locks.manualSuspendedPackages, locks.quickBlockActivePackages, locks.scheduleActivePackages
+        )
+        val nextSession = DigitalDetoxSessionState(true, nowMs, endMs, cleanWhitelist, allowedNotifs, muteEnabled, 0)
+        val targets = DigitalDetoxMath.computeDetoxTargetsToSuspend(
+            DigitalDetoxStore.collectLaunchableUserPackages(appContext),
+            DigitalDetoxStore.collectDynamicProtectedPackages(appContext), cleanWhitelist
+        )
+        val batch = AppSuspensionManager.applyDpmSuspensionOnly(appContext, targets, suspended = true)
+        val applied = LinkedHashSet<String>(DigitalDetoxStore.readAppliedPackages(appContext)).apply { addAll(batch.succeededPackages) }
+        if (saveConfig) {
+            val prevCfg = DigitalDetoxStore.readConfig(appContext)
+            DigitalDetoxStore.writeConfig(appContext, prevCfg.copy(cleanWhitelist, allowedNotifs, muteEnabled))
+        }
+        DigitalDetoxStore.writeSessionAndApplied(appContext, nextSession, applied)
+        DigitalDetoxStore.syncExpiryAlarm(appContext, endMs)
+        DigitalDetoxLauncherHelper.activateTemporaryDetoxLauncher(appContext)
+        DigitalDetoxStore.notifyStateChanged()
+        Log.i(TAG, "activateSession: endMs=$endMs, whitelist=${cleanWhitelist.size}, suspended=${batch.succeededPackages.size}, failed=${batch.failedPackages.size}, mute=$muteEnabled")
+        return DigitalDetoxActionResult(true, nextSession, suspendedCount = batch.succeededPackages.size, failedCount = batch.failedPackages.size, message = "Digital Detox active (${batch.succeededPackages.size} apps locked, ${cleanWhitelist.size} whitelisted).")
+    }
+
+    internal fun endScheduledDetoxNow(context: Context, nowMs: Long = System.currentTimeMillis()): DigitalDetoxActionResult {
+        val appContext = context.applicationContext
+        synchronized(managerLock) {
+            val state = DigitalDetoxStore.readSessionState(appContext)
+            if (!state.active && DigitalDetoxStore.readAppliedPackages(appContext).isEmpty()) {
+                return DigitalDetoxActionResult(false, state, message = "Digital Detox idle")
+            }
+            DigitalDetoxStore.writeSessionState(appContext, state.copy(active = true, endTimeMs = 1L))
+            return reconcile(appContext, nowMs = nowMs)
+        }
+    }
+
     fun emergencyClearAll(context: Context): DigitalDetoxActionResult {
         val appContext = context.applicationContext
         synchronized(managerLock) {
+            runCatching { DetoxScheduleReconciler.onEmergencyRecoveryTriggered(appContext) }
             val state = DigitalDetoxStore.readSessionState(appContext)
             DigitalDetoxStore.writeSessionState(appContext, state.copy(active = true, endTimeMs = 1L))
             val result = reconcile(appContext, nowMs = System.currentTimeMillis())

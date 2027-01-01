@@ -34,6 +34,10 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                             Log.i(DigitalDetoxManager.TAG, "ScheduleAlarmReceiver: ACTION_DIGITAL_DETOX_EXPIRE fired")
                             DigitalDetoxManager.reconcile(appContext)
                         }
+                        DetoxScheduleReconciler.ACTION_DETOX_SCHEDULE_BOUNDARY -> {
+                            Log.i(DetoxScheduleReconciler.TAG, "ScheduleAlarmReceiver: ACTION_DETOX_SCHEDULE_BOUNDARY fired")
+                            DetoxScheduleReconciler.onBoundaryAlarm(appContext)
+                        }
                         DarkRoomEnforcementHelper.ACTION_DARK_ROOM_SUSPEND_EXPIRE ->
                             DarkRoomEnforcementHelper.reconcileLegacyM18cSuspensions(appContext, "legacy_alarm_expire")
                         PlayStoreLockManager.ACTION_PLAY_UPDATE_WINDOW_START ->

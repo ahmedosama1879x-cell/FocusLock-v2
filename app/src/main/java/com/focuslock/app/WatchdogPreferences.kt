@@ -115,6 +115,7 @@ object WatchdogPreferences {
     internal const val DE_KEY_CHROME_POLICIES_LOCK_ARMED = "chrome_policies_lock_armed"
     internal const val DE_KEY_WEBSITE_BLOCKS_LOCK_ARMED = "website_blocks_lock_armed"
     internal const val DE_KEY_EXPLICIT_SEARCH_LOCK_ARMED = "explicit_search_lock_armed"
+    internal const val DE_KEY_DETOX_SCHEDULES_LOCK_ARMED = "detox_schedules_lock_armed"
     internal const val DE_KEY_WEBSITE_BLOCKS_PERMANENT_ENABLED = "website_blocks_permanent_enabled"
     internal const val DE_KEY_DARK_ROOM_GUARD_ENABLED = "dark_room_guard_enabled"
     internal const val DE_KEY_DARK_ROOM_CARD_LOCK_ARMED = "dark_room_card_lock_armed"
@@ -1874,6 +1875,7 @@ object WatchdogPreferences {
         CooldownManager.LOCK_KEY_CHROME_POLICIES -> DE_KEY_CHROME_POLICIES_LOCK_ARMED
         CooldownManager.LOCK_KEY_WEBSITE_BLOCKS -> DE_KEY_WEBSITE_BLOCKS_LOCK_ARMED
         CooldownManager.LOCK_KEY_EXPLICIT_SEARCH -> DE_KEY_EXPLICIT_SEARCH_LOCK_ARMED
+        CooldownManager.LOCK_KEY_DETOX_SCHEDULES -> DE_KEY_DETOX_SCHEDULES_LOCK_ARMED
         else -> null
     }
 

@@ -61,6 +61,8 @@ object ScheduleManager {
                 .onFailure { Log.w(TAG, "reconcile[$reason]: quick-block reconcile failed", it) }
             runCatching { DigitalDetoxManager.reconcile(appContext) }
                 .onFailure { Log.w(TAG, "reconcile[$reason]: digital-detox reconcile failed", it) }
+            runCatching { DetoxScheduleReconciler.reconcile(appContext, reason) }
+                .onFailure { Log.w(TAG, "reconcile[$reason]: detox-schedule reconcile failed", it) }
             runCatching { DarkRoomGuardManager.syncLifecycle(appContext) }
                 .onFailure { Log.w(TAG, "reconcile[$reason]: dark-room lifecycle sync failed", it) }
 
