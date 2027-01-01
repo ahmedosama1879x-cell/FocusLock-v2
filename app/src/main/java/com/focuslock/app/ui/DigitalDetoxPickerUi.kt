@@ -48,10 +48,12 @@ internal fun DigitalDetoxWhitelistPicker(
     lockSources: DetoxLockSources,
     accent: Color,
     isApplying: Boolean,
-    onTogglePackage: (String) -> Unit
+    onTogglePackage: (String) -> Unit,
+    onAddPackages: (Set<String>) -> Unit = {}
 ) {
     val searchState = remember { mutableStateOf("") }
     val query = searchState.value.trim().lowercase(Locale.ROOT)
+    val installedPkgSet = remember(apps) { apps.mapTo(HashSet()) { it.packageName } }
     val filtered = remember(apps, query) {
         if (query.isEmpty()) apps
         else apps.filter { it.label.lowercase(Locale.ROOT).contains(query) || it.packageName.lowercase(Locale.ROOT).contains(query) }
@@ -70,6 +72,15 @@ internal fun DigitalDetoxWhitelistPicker(
             text = "Phone / Dialer, Alarms & FocusLock stay available automatically.",
             color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace
         )
+        AppGroupQuickApplyRow(enabled = !isApplying, accent = accent) { group ->
+            val allowed = group.packages.filterTo(LinkedHashSet()) { pkg ->
+                pkg in installedPkgSet && DigitalDetoxMath.computeWhitelistPickerStatus(
+                    pkg, lockSources.manualSuspendedPackages,
+                    lockSources.quickBlockActivePackages, lockSources.scheduleActivePackages
+                ) == WhitelistPickerStatus.AVAILABLE
+            }
+            if (allowed.isNotEmpty()) onAddPackages(allowed)
+        }
         OutlinedTextField(
             value = searchState.value,
             onValueChange = { searchState.value = it },
@@ -133,10 +144,12 @@ internal fun DigitalDetoxNotificationPicker(
     accent: Color,
     isApplying: Boolean,
     onResetToWhitelist: () -> Unit,
-    onTogglePackage: (String) -> Unit
+    onTogglePackage: (String) -> Unit,
+    onAddPackages: (Set<String>) -> Unit = {}
 ) {
     val searchState = remember { mutableStateOf("") }
     val query = searchState.value.trim().lowercase(Locale.ROOT)
+    val installedPkgSet = remember(apps) { apps.mapTo(HashSet()) { it.packageName } }
     val filtered = remember(apps, query) {
         if (query.isEmpty()) apps
         else apps.filter { it.label.lowercase(Locale.ROOT).contains(query) || it.packageName.lowercase(Locale.ROOT).contains(query) }
@@ -158,6 +171,10 @@ internal fun DigitalDetoxNotificationPicker(
                 color = accent, fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
                 modifier = Modifier.clickable(enabled = !isApplying, onClick = onResetToWhitelist).padding(start = 8.dp, top = 4.dp, bottom = 4.dp)
             )
+        }
+        AppGroupQuickApplyRow(enabled = !isApplying, accent = accent) { group ->
+            val matched = group.packages.filterTo(LinkedHashSet()) { it in installedPkgSet }
+            if (matched.isNotEmpty()) onAddPackages(matched)
         }
         OutlinedTextField(
             value = searchState.value,

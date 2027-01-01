@@ -271,7 +271,8 @@ fun DigitalDetoxCard(
                     DigitalDetoxWhitelistPicker(
                         apps = selectableAppsState.value, selectedPackages = config.whitelistPackages,
                         lockSources = lockSourcesState.value, accent = accent, isApplying = isApplyingState.value,
-                        onTogglePackage = { pkg -> persistConfig(nextWhitelist = if (pkg in config.whitelistPackages) config.whitelistPackages - pkg else config.whitelistPackages + pkg) }
+                        onTogglePackage = { pkg -> persistConfig(nextWhitelist = if (pkg in config.whitelistPackages) config.whitelistPackages - pkg else config.whitelistPackages + pkg) },
+                        onAddPackages = { pkgs -> persistConfig(nextWhitelist = config.whitelistPackages + pkgs) }
                     )
                 }
 
@@ -308,7 +309,8 @@ fun DigitalDetoxCard(
                             apps = selectableAppsState.value, allowedPackages = config.allowedNotificationPackages,
                             accent = accent, isApplying = isApplyingState.value,
                             onResetToWhitelist = { persistConfig(nextNotifs = config.whitelistPackages, nextCustomized = false) },
-                            onTogglePackage = { pkg -> persistConfig(nextNotifs = if (pkg in config.allowedNotificationPackages) config.allowedNotificationPackages - pkg else config.allowedNotificationPackages + pkg, nextCustomized = true) }
+                            onTogglePackage = { pkg -> persistConfig(nextNotifs = if (pkg in config.allowedNotificationPackages) config.allowedNotificationPackages - pkg else config.allowedNotificationPackages + pkg, nextCustomized = true) },
+                            onAddPackages = { pkgs -> persistConfig(nextNotifs = config.allowedNotificationPackages + pkgs, nextCustomized = true) }
                         )
                     }
                 }

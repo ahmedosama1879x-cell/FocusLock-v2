@@ -48,6 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.focuslock.app.domain.ScheduleMath
 import com.focuslock.app.domain.ScheduleRule
+import com.focuslock.app.ui.AppGroupQuickApplyRow
+import com.focuslock.app.ui.AppGroupsSection
+import com.focuslock.app.ui.CustomTimeInputRow
 import com.focuslock.app.ui.components.AnthemInlayStrip
 import com.focuslock.app.ui.components.PixelLockSprite
 import com.focuslock.app.ui.components.PixelShieldSprite
@@ -282,6 +285,17 @@ internal fun SuspendAppsTab(
                     onScheduleReconciled()
                 },
                 expandRequestNonce = expandOvernightRequestNonce
+            )
+        }
+
+        item(key = "app_groups", contentType = "app_groups") {
+            AppGroupsSection(
+                apps = apps,
+                isDeviceOwner = isDeviceOwner,
+                isBusy = controlsDisabled,
+                defaultAppLockDurationMs = defaultAppLockDurationMs,
+                onShieldGroupApps = { pkgs, dur -> onBatchLockOrRatchetApps(pkgs, dur, true) },
+                onQuickBlockReconciled = onScheduleReconciled
             )
         }
 
@@ -1472,14 +1486,6 @@ private fun formatMinuteOfDay(minuteOfDay: Int): String {
 private fun formatZonedTime(dateTime: ZonedDateTime): String =
     String.format(Locale.US, "%02d:%02d", dateTime.hour, dateTime.minute)
 
-private fun stepMinuteOfDay(current: Int, deltaMinutes: Int, avoidEqualTo: Int): Int {
-    var next = ((current + deltaMinutes) % 1440 + 1440) % 1440
-    if (next == avoidEqualTo) {
-        next = ((next + deltaMinutes) % 1440 + 1440) % 1440
-    }
-    return next
-}
-
 private fun resolvePrimaryScheduleRule(rules: List<ScheduleRule>): ScheduleRule =
     rules.firstOrNull { it.id == SCHEDULE_PRIMARY_ID }
         ?: rules.firstOrNull()
@@ -1895,36 +1901,20 @@ private fun OvernightScheduleCard(
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    ScheduleTimeStepperRow(
-                        label = "Start",
+                    CustomTimeInputRow(
+                        label = "START",
                         minuteOfDay = primaryRule.startMinuteOfDay,
                         enabled = editsEnabled,
-                        onStep = { delta ->
-                            persistRuleUpdate { rule ->
-                                rule.copy(
-                                    startMinuteOfDay = stepMinuteOfDay(
-                                        current = rule.startMinuteOfDay,
-                                        deltaMinutes = delta,
-                                        avoidEqualTo = rule.endMinuteOfDay
-                                    )
-                                )
-                            }
+                        onMinuteOfDayChange = { next ->
+                            persistRuleUpdate { rule -> rule.copy(startMinuteOfDay = next) }
                         }
                     )
-                    ScheduleTimeStepperRow(
-                        label = "End",
+                    CustomTimeInputRow(
+                        label = if (primaryRule.startMinuteOfDay > primaryRule.endMinuteOfDay) "END (+1d)" else "END",
                         minuteOfDay = primaryRule.endMinuteOfDay,
                         enabled = editsEnabled,
-                        onStep = { delta ->
-                            persistRuleUpdate { rule ->
-                                rule.copy(
-                                    endMinuteOfDay = stepMinuteOfDay(
-                                        current = rule.endMinuteOfDay,
-                                        deltaMinutes = delta,
-                                        avoidEqualTo = rule.startMinuteOfDay
-                                    )
-                                )
-                            }
+                        onMinuteOfDayChange = { next ->
+                            persistRuleUpdate { rule -> rule.copy(endMinuteOfDay = next) }
                         }
                     )
                 }
@@ -2021,6 +2011,12 @@ private fun OvernightScheduleCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                    }
+
+                    AppGroupQuickApplyRow(enabled = addTargetsEnabled, accent = TacticalTokens.AccentShield) { group ->
+                        val eligible = sortedAppsForSchedule.mapTo(HashSet()) { it.packageName }
+                        val toAdd = group.packages.filterTo(LinkedHashSet()) { it in eligible }
+                        if (toAdd.isNotEmpty()) persistTargetPackagesUpdate(addPackages = toAdd)
                     }
 
                     if (sortedAppsForSchedule.isEmpty()) {
@@ -2206,69 +2202,5 @@ private fun OvernightScheduleCard(
                 }
             }
         )
-    }
-}
-
-@Composable
-private fun ScheduleTimeStepperRow(
-    label: String,
-    minuteOfDay: Int,
-    enabled: Boolean,
-    onStep: (Int) -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            color = TacticalTokens.TextSecondary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false)
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        OutlinedButton(
-            onClick = { onStep(-30) },
-            enabled = enabled,
-            shape = SuspendControlShape,
-            modifier = Modifier.heightIn(min = TacticalTokens.MinTouchTarget),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-        ) {
-            Text(
-                text = "-30m",
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                softWrap = false
-            )
-        }
-        Text(
-            text = formatMinuteOfDay(minuteOfDay),
-            color = if (enabled) TacticalTokens.TextPrimary else TacticalTokens.TextMuted,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-            softWrap = false
-        )
-        OutlinedButton(
-            onClick = { onStep(30) },
-            enabled = enabled,
-            shape = SuspendControlShape,
-            modifier = Modifier.heightIn(min = TacticalTokens.MinTouchTarget),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-        ) {
-            Text(
-                text = "+30m",
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                softWrap = false
-            )
-        }
     }
 }

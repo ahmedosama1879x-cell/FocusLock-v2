@@ -219,8 +219,18 @@ private fun DetoxScheduleComposer(accent: Color, onCancel: () -> Unit, onSave: (
             singleLine = true, label = { Text("Schedule Label", fontSize = 10.sp) }, modifier = Modifier.fillMaxWidth()
         )
         DetoxWeekdayChipsRow(daysMask.intValue, accent) { day -> daysMask.intValue = DetoxScheduleMath.toggleDayBit(daysMask.intValue, day) }
-        DetoxTimeStepperRow("START", startMin.intValue) { startMin.intValue = it }
-        DetoxTimeStepperRow("END" + if (startMin.intValue > endMin.intValue) " (+1d)" else "", endMin.intValue) { endMin.intValue = it }
+        CustomTimeInputRow(
+            label = "START",
+            minuteOfDay = startMin.intValue,
+            onMinuteOfDayChange = { startMin.intValue = it },
+            accent = accent
+        )
+        CustomTimeInputRow(
+            label = "END" + if (startMin.intValue > endMin.intValue) " (+1d)" else "",
+            minuteOfDay = endMin.intValue,
+            onMinuteOfDayChange = { endMin.intValue = it },
+            accent = accent
+        )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             DetoxPresetChip("CANCEL", TacticalTokens.TextSecondary, Modifier.weight(1f), onCancel)
             DetoxPresetChip("SAVE SCHEDULE", accent, Modifier.weight(1f)) {
@@ -244,21 +254,6 @@ private fun DetoxWeekdayChipsRow(daysMask: Int, accent: Color, onToggleDay: ((Da
             ) {
                 Text(DetoxScheduleMath.dayShortLabel(day), color = if (active) accent else TacticalTokens.TextMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
             }
-        }
-    }
-}
-
-@Composable
-private fun DetoxTimeStepperRow(label: String, minuteOfDay: Int, onChange: (Int) -> Unit) {
-    fun shift(delta: Int) = onChange(((minuteOfDay + delta) % 1440 + 1440) % 1440)
-    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-        Text(label, color = TacticalTokens.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            DetoxPresetChip("-1h", TacticalTokens.TextSecondary) { shift(-60) }
-            DetoxPresetChip("-15m", TacticalTokens.TextSecondary) { shift(-15) }
-            Text(DetoxScheduleMath.formatMinuteOfDay(minuteOfDay), color = TacticalTokens.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(horizontal = 4.dp))
-            DetoxPresetChip("+15m", TacticalTokens.TextSecondary) { shift(15) }
-            DetoxPresetChip("+1h", TacticalTokens.TextSecondary) { shift(60) }
         }
     }
 }
